@@ -102,16 +102,7 @@ The language of a case is the most common language among the files changed by th
 | JavaScript | 21 |
 | Java | 16 |
 | C/C++ | 14 |
-| Other (8 languages, 1 case each) | 8 |
-
-### Cases per repository
-
-| Cases in the repository | Repositories |
-|---|---|
-| 1 | 106 |
-| 2 | 14 |
-| 3 | 10 |
-| 4 or more | 6 |
+| Other | 8 |
 
 ## Source and licenses
 
