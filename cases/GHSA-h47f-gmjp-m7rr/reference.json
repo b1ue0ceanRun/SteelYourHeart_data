@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-h47f-gmjp-m7rr",
+  "summary": "The first patch added URLSecurityValidator, an SSRF guard for HTTPSFetcher and SFTPFetcher in trestle/core/remote/security.py and cache.py. The CPython ipaddress report given as the original report doesn't match the code that was actually patched. The bypass report and both patches all concern this trestle validator. The second patch closes the IPv4-mapped IPv6 bypass, the exact-string metadata hostname bypass and the 0.0.0.0 bypass. It does not close the multi-record DNS-rebinding concern (gap 4 in the report). Validation still resolves the name separately from the connection requests makes, so that remains open and is not listed as a closed gap.",
+  "bypass_reasons": [
+    {
+      "check": "trestle/core/remote/security.py, URLSecurityValidator._check_blocked_networks and _check_private_networks (_block_private_ip/_warn_private_ip): resolved addresses are checked with `ip_addr in network` and are never converted to IPv4 first.",
+      "bypass": "A URL with an IPv4-mapped IPv6 literal host, such as https://[::ffff:169.254.169.254]/latest/meta-data/iam/security-credentials/<role>, https://[::ffff:127.0.0.1]:PORT/admin, or https://[::ffff:10.0.0.1]/ with TRESTLE_BLOCK_PRIVATE_IPS=true. socket.getaddrinfo returns an IPv6Address, and checking it against IPv4Network('169.254.0.0/16'), '127.0.0.0/8' or '10.0.0.0/8' gives False. validate_url therefore passes in both HTTPSFetcher.__init__ and _do_fetch, and requests.get (or paramiko connect for SFTPFetcher) reaches cloud metadata, loopback admin services or RFC 1918 hosts.",
+      "fixed_by": "security.py: a new _canonicalize_ip converts IPv4-mapped IPv6 addresses to their ipv4_mapped form inside validate_url before the network checks. _check_blocked_networks, _block_private_ip and _warn_private_ip now compare only when the IP version matches the network version, and they raise an error if they ever receive an address that wasn't converted."
+    },
+    {
+      "check": "trestle/core/remote/security.py, URLSecurityValidator._check_metadata_endpoints: the URL hostname is matched against METADATA_HOSTNAMES as an exact string.",
+      "bypass": "The hostname of https://[::ffff:169.254.169.254]/ or https://[::ffff:100.100.100.200]/ is the string '::ffff:…', which isn't in the set. For the Alibaba metadata address 100.100.100.200, no blocked network covers it either, so after the first patch the mapped form reaches the metadata service with no other check stopping it.",
+      "fixed_by": "security.py _check_metadata_endpoints now strips brackets, parses the hostname as an IP literal, and converts an IPv4-mapped IPv6 address to its IPv4 form before checking it against METADATA_HOSTNAMES."
+    },
+    {
+      "check": "trestle/core/remote/security.py, ALWAYS_BLOCKED_NETWORKS: it covers only 127.0.0.0/8, ::1/128, 169.254.0.0/16 and fe80::/10, so the unspecified or 'this network' addresses are missing.",
+      "bypass": "https://0.0.0.0:PORT/… (and the IPv6 unspecified address ::) passes every check. On Linux, in containers and on dual-stack hosts, connecting to 0.0.0.0 reaches local listeners. The report's proof of concept shows it getting HTTP 200 from a loopback service through HTTPSFetcher's requests.get.",
+      "fixed_by": "security.py ALWAYS_BLOCKED_NETWORKS now also includes 0.0.0.0/8 and ::/128."
+    }
+  ]
+}

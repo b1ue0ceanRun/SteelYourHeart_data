@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-6hg6-v5c8-fphq",
+  "summary": "The TcpSocketManager change in the second patch is added and then reverted, so it has no net effect. The only change that matters is moving @PluginFactory in SslConfiguration.",
+  "bypass_reasons": [
+    {
+      "check": "log4j-core/src/main/java/org/apache/logging/log4j/core/net/ssl/SslConfiguration.java, createSSLConfiguration(String, KeyStoreConfiguration, TrustStoreConfiguration). This 3-argument factory carries @PluginFactory and always passes verifyHostName=false, so the `isVerifyHostName()` check that the first patch added in SslSocketManager.createSocket never turns on for an XML-configured <Ssl> element.",
+      "bypass": "The appender is configured with a nested `<Ssl verifyHostName=\"true\">` element (Socket, Syslog or SMTP appender) and the log4j2.sslVerifyHostName system property is not set. The plugin builder calls the 3-argument factory, which drops the attribute. SslSocketManager.createSocket then skips setEndpointIdentificationAlgorithm(\"HTTPS\") and SNI, so the TLS handshake accepts any certificate signed by a trusted CA, whatever the hostname. A man-in-the-middle can then intercept or redirect log traffic.",
+      "fixed_by": "The second patch moves @PluginFactory from the 3-argument createSSLConfiguration to the 4-argument createSSLConfiguration(protocol, keyStoreConfig, trustStoreConfig, @PluginAttribute(\"verifyHostName\") boolean). It also removes the plugin annotations from the 3-argument version. The configured verifyHostName attribute now reaches SslConfiguration, so hostname verification is applied in SslSocketManager.createSocket."
+    }
+  ]
+}

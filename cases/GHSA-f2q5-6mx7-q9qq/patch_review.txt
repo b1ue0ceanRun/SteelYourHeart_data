@@ -1,0 +1,45 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/Browsershot.php b/src/Browsershot.php
+--- a/src/Browsershot.php
++++ b/src/Browsershot.php
+@@ -259,7 +259,13 @@ public function setUrl(string $url): static
+     {
+         $url = trim($url);
+ 
+-        $unsupportedProtocols = ['file://', 'file:/', 'file:\\', 'file:\\\\'];
++        $unsupportedProtocols = [
++            'file://',
++            'file:/',
++            'file:\\',
++            'file:\\\\',
++            'view-source',
++        ];
+ 
+         foreach ($unsupportedProtocols as $unsupportedProtocol) {
+             if (str_starts_with(strtolower($url), $unsupportedProtocol)) {
+
+===== src/Browsershot.php:258-280 =====
+    public function setUrl(string $url): static
+    {
+        $url = trim($url);
+
+        $unsupportedProtocols = [
+            'file://',
+            'file:/',
+            'file:\\',
+            'file:\\\\',
+            'view-source',
+        ];
+
+        foreach ($unsupportedProtocols as $unsupportedProtocol) {
+            if (str_starts_with(strtolower($url), $unsupportedProtocol)) {
+                throw FileUrlNotAllowed::make();
+            }
+        }
+
+        $this->url = $url;
+        $this->html = '';
+
+        return $this;
+    }

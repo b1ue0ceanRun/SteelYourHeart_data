@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-rh28-mqj4-8x59",
+  "summary": "The first patch decided whether a column was a Password field by looking only at the livetable's main class ($class, taken from $className). The filter code (livetable_filterProperty) works out the column's class from the request parameter `<column>_class` instead. Because the check and the filter can look at different classes, a password filter can still reach the HQL query. That lets an attacker run a LIKE-based oracle and recover the hash one bit at a time. The second patch resolves the column's class the same way the filter code does, so both now agree.",
+  "bypass_reasons": [
+    {
+      "check": "XWiki/LiveTableResultsMacros.xml, macro gridresultwithfilter_buildQuery, the per-column loop over $collist. The Password check is `$className != '' && $class.get($colname)` followed by `$class.get($colname).classType != 'Password'`, so it only asks whether the column is a Password field of the main livetable class.",
+      "bypass": "Call LiveTableResults with a className whose class has no property called `password` (any normal class), put `password` in collist, and add the request parameters `password_class=XWiki.XWikiUsers` and `password=<guess>`, optionally with `password_match=prefix` or `partial`. `$class.get('password')` is null, so the check falls to the else branch and calls #livetable_addColumnToQuery. That calls #livetable_filterProperty, which reads `password_class` from the request, joins an XWiki.XWikiUsers object via addObjectClause, and adds `upper(prop_password.value) like upper(:...)` against the stored hash. Whether a row comes back (totalrows/rows) tells the attacker if the guess matched, so the salt and hash can be recovered about one bit per request (the report says 768 requests).",
+      "fixed_by": "The second patch, in the same loop of gridresultwithfilter_buildQuery, calls #livetable_getPropertyClassAndType($colname) first. That macro resolves $propClass from the `<colname>_class` request parameter, falling back to $class. The patch then tests `$propClass.get($colname).classType` for 'Password' (and for 'Email' when obfuscation is on) whenever $propType != ''. A column that points at XWikiUsers.password through `_class` is therefore skipped and never reaches the filter query."
+    },
+    {
+      "check": "XWiki/LiveTableResultsMacros.xml, gridresultwithfilter_buildQuery: the first patch only checks the column type when `$className != ''`.",
+      "bypass": "Make a document query, meaning an empty className, so the Password check is skipped entirely. Include `password` in collist with `password_class=XWiki.XWikiUsers` and a filter value. #livetable_filterProperty adds its own BaseObject join (XWikiXWikiUsers_obj) and the LIKE condition on the password StringProperty, so the same bit-by-bit hash oracle works.",
+      "fixed_by": "The second patch removes the `$className != ''` condition. It resolves the property class through #livetable_getPropertyClassAndType, which reads the `_class` request parameter, so the Password and Email type check now applies whatever the className is."
+    }
+  ]
+}

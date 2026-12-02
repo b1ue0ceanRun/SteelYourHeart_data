@@ -1,0 +1,817 @@
+Determine whether the following code contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== tags/1.4.0/backup-backup.php:7-13 =====
+   *  Author URI: https://backupbliss.com/
+   *  Plugin URI: https://backupbliss.com
+   * Text Domain: backup-backup
+   *     Version: 1.4.0
+   * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+  // Exit on direct access
+
+===== tags/1.4.0/backup-backup.php:16-17 =====
+  // Default namespace
+  use BMI\Plugin AS BMI;
+
+===== tags/1.4.0/backup-backup.php:21-27 =====
+    define('BMI_DEBUG', false);
+  }
+  if (!defined('BMI_VERSION')) {
+    define('BMI_VERSION', '1.4.0');
+  }
+  if (!defined('BMI_ROOT_DIR')) {
+    define('BMI_ROOT_DIR', __DIR__);
+
+===== tags/1.4.0/backup-backup.php:51-69 =====
+  // Load plugin after all
+  add_action('plugins_loaded', function () {
+
+    // Global plugin variables
+    require_once BMI_ROOT_DIR . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'constants.php';
+
+    // Initialize backup-migration
+    if (!class_exists('Backup_Migration_Plugin')) {
+
+      // Require initializator
+      require_once BMI_ROOT_DIR . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'initializer.php';
+
+      // Initialize entire plugin
+      $bmi_instance = new BMI\Backup_Migration_Plugin();
+      $bmi_instance->initialize();
+
+    }
+
+  }, 15);
+
+===== tags/1.4.0/includes/ajax.php:3-10 =====
+  // Namespace
+  namespace BMI\Plugin;
+
+  // Exit on direct access
+  if (!defined('ABSPATH')) exit;
+
+  // Uses
+  use BMI\Plugin\Backup_Migration_Plugin as BMP;
+
+===== tags/1.4.0/includes/ajax.php:44-89 =====
+    public function __construct($initializedWithCLI = false) {
+
+      // Return if it's not post
+      if (empty($_POST)) {
+        return;
+      }
+
+      // Sanitize User Input
+      $this->post = BMP::sanitize($_POST);
+      
+      // Check nonce for non PHP CLI usage (ignore while self requested via previously verified nonce to PHP CLI)
+      if (check_ajax_referer('backup-migration-ajax', 'nonce', false) === false && $initializedWithCLI === false) {
+        return wp_send_json_error(['reason' => 'not authorized request']);
+      }
+
+      // Log Handler Call (Verbose)
+      Logger::debug(__("Running POST Function: ", 'backup-backup') . $this->post['f']);
+
+      // Create backup folder
+      if (!file_exists(BMI_BACKUPS)) {
+        mkdir(BMI_BACKUPS, 0755, true);
+      }
+      
+      // Create background logs file
+      $backgroundLogsPath = BMI_CONFIG_DIR . DIRECTORY_SEPARATOR . 'background-errors.log';
+      if (!file_exists($backgroundLogsPath)) {
+        @touch($backgroundLogsPath);
+      }
+
+      // Handle User Request If Known And Sanitize Response
+      if ($this->post['f'] == 'scan-directory') {
+        BMP::res($this->dirSize());
+      } elseif ($this->post['f'] == 'create-backup') {
+        BMP::res($this->prepareAndMakeBackup());
+      } elseif ($this->post['f'] == 'reset-latest') {
+        BMP::res($this->resetLatestLogs());
+      } elseif ($this->post['f'] == 'get-current-backups') {
+        BMP::res($this->getBackupsList());
+      } elseif ($this->post['f'] == 'restore-backup') {
+        BMP::res($this->restoreBackup());
+      } elseif ($this->post['f'] == 'is-running-backup') {
+        BMP::res($this->isRunningBackup());
+      } elseif ($this->post['f'] == 'stop-backup') {
+        BMP::res($this->stopBackup());
+      } elseif ($this->post['f'] == 'download-backup') {
+        BMP::res($this->handleQuickMigration());
+
+===== tags/1.4.0/includes/ajax.php:173-212 =====
+    public function checkIfPHPCliExist(&$logger) {
+
+      if (defined('BMI_CLI_ENABLED')) {
+        if (BMI_CLI_ENABLED === false) {
+          $logger->log(__('PHP CLI is disabled manually, plugin will omit all PHP CLI steps.', 'backup-backup'), 'warn');
+          return false;
+        }
+      }
+
+      $logger->log(__('Looking for PHP CLI executable file.', 'backup-backup'), 'step');
+      require_once BMI_INCLUDES . '/cli/php_cli_finder.php';
+      $checker = new PHPCLICheck();
+      $result = $checker->findPHP();
+
+      if ($result === false) {
+
+        if (!defined('BMI_CLI_ENABLED')) define('BMI_CLI_ENABLED', false);
+        if (!defined('BMI_CLI_EXECUTABLE')) define('BMI_CLI_EXECUTABLE', false);
+        if ($checker->ini_disabled === true) {
+          $logger->log(__('PHP CLI is disabled in your php.ini file, the process may be unstable.', 'backup-backup'), 'warn');
+        } else {
+          $logger->log(__('Could not find proper PHP CLI executable, this process may be unstable.', 'backup-backup'), 'warn');
+        }
+
+        return false;
+
+      } else {
+
+        if (!defined('BMI_CLI_ENABLED')) define('BMI_CLI_ENABLED', true);
+        if (!defined('BMI_CLI_EXECUTABLE')) define('BMI_CLI_EXECUTABLE', $result['executable']);
+
+        $logger->log(__('PHP CLI Filename: ', 'backup-backup') . basename($result['executable']), 'info');
+        $logger->log(__('PHP CLI Version: ', 'backup-backup') . $result['version'] . ' ' . $result['brand'], 'info');
+        $logger->log(__('PHP CLI Memory limit: ', 'backup-backup') . $result['memory'], 'info');
+        $logger->log(__('PHP CLI Execution limit: ', 'backup-backup') . $result['max_exec'], 'info');
+        $logger->log(__('We properly detected PHP CLI executable file.', 'backup-backup'), 'success');
+
+        return $result;
+
+      }
+
+===== tags/1.4.0/includes/ajax.php:1080-1151 =====
+    public function restoreBackup() {
+
+      global $wp_version;
+
+      // Require File Scanner
+      require_once BMI_INCLUDES . '/zipper/zipping.php';
+      require_once BMI_INCLUDES . '/extracter/extract.php';
+      require_once BMI_INCLUDES . '/progress/migration.php';
+      require_once BMI_INCLUDES . '/check/checker.php';
+
+      // Make AutoLogin possible
+      $ip = '127.0.0.1';
+      if (isset($_SERVER['HTTP_CLIENT_IP'])) {
+        $ip = $_SERVER['HTTP_CLIENT_IP'];
+      } else {
+        if (isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+          $ip = $_SERVER['HTTP_X_FORWARDED_FOR'];
+        }
+        if ($ip === false) {
+          if (isset($_SERVER['REMOTE_ADDR'])) $ip = $_SERVER['REMOTE_ADDR'];
+        }
+      }
+      $autoLoginMD = time() . '_' . $ip . '_' . '4u70L051n';
+
+      // Progress & lock file
+      $lock = BMI_BACKUPS . '/.migration_lock';
+      $lock_cli = BMI_BACKUPS . '/.migration_lock_cli';
+      $autologin_file = BMI_BACKUPS . '/.autologin';
+      $lock_cli_end = BMI_BACKUPS . '/.migration_lock_ended';
+      $progress = BMI_BACKUPS . '/latest_migration_progress.log';
+      $cli_last_download = BMI_BACKUPS . '/.cli_download_last';
+
+      $ignoreRunCheck = ((isset($this->post['ignoreRunning']) && $this->post['ignoreRunning'] == 'true') ? true : false);
+      $isCLIRunning = (defined('BMI_USING_CLI_FUNCTIONALITY') && BMI_USING_CLI_FUNCTIONALITY === true) ? true : false;
+      if ($isCLIRunning) $ignoreRunCheck = false;
+
+      if (file_exists($lock) && (time() - filemtime($lock)) < 65 && !$ignoreRunCheck) {
+        return ['status' => 'msg', 'why' => __('The restore process is currently running, please wait till it end or once the lock file expire.', 'backup-backup'), 'level' => 'warning'];
+      }
+
+      // Check if download was via CLI
+      if ($this->post['file'] == '.cli_download' && file_exists($cli_last_download)) {
+        $this->post['file'] = file_get_contents($cli_last_download);
+        if (file_exists($cli_last_download)) @unlink($cli_last_download);
+      }
+
+      // Logs
+      $migration = new MigrationProgress($this->post['remote']);
+      $migration->start();
+
+      if ($ignoreRunCheck) {
+
+        $migration->mute();
+
+      }
+
+      // Check PHP CLI
+      if ((!defined('BMI_USING_CLI_FUNCTIONALITY') || BMI_USING_CLI_FUNCTIONALITY === false) && (!defined('BMI_CLI_REQUEST') || BMI_CLI_REQUEST === false)) {
+
+        $cli_result = $this->checkIfPHPCliExist($migration);
+
+        if ($cli_result !== false) {
+
+          $cliHandler = trailingslashit(sanitize_text_field(BMI_INCLUDES)) . 'cli-handler.php';
+          $backupName = sanitize_text_field($this->post['file']);
+          $remoteType = 'false';
+          if ($this->post['remote'] == 'true' || $this->post['remote'] === true) $remoteType = 'true';
+          if (file_exists($lock_cli_end)) @unlink($lock_cli_end);
+
+          $res = null;
+          @exec(BMI_CLI_EXECUTABLE . ' -f "' . $cliHandler . '" bmi_restore ' . $backupName . ' ' . $remoteType . ' > /dev/null &', $res);
+          $res = implode("\n", $res);
+
+===== tags/1.4.0/includes/ajax.php:1439-1445 =====
+      $progressfile = $progress;
+      $lockfile = $lock;
+
+      $ch = curl_init(str_replace(' ', '%20', rawurldecode($url)));
+      curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+
+      curl_setopt($ch, CURLOPT_FILE, $fp);
+
+===== tags/1.4.0/includes/ajax.php:1496-1506 =====
+      $migration->start();
+
+      $tmp_name = 'backup_' . time() . '.zip';
+      
+      // Missing URL parameter
+      if (!isset($this->post['url'])) {
+        wp_send_json_error();
+      }
+
+      if (defined('BMI_USING_CLI_FUNCTIONALITY') && BMI_USING_CLI_FUNCTIONALITY === true && defined('BMI_CLI_ARGUMENT')) {
+        $url = BMI_CLI_ARGUMENT;
+
+===== tags/1.4.0/includes/ajax.php:1508-1535 =====
+        $url = $this->post['url'];
+      }
+
+      $url = rawurlencode(sanitize_text_field($url)); // or esc_attr but rawurlencode should be fine
+      
+      // Just why not {
+      $url = str_replace('$', '%24', $url);
+      $url = str_replace('`', '%60', $url);
+      $url = str_replace('"', '%22', $url);
+      $url = str_replace('\\', '%5C', $url);
+      $url = str_replace('&amp;', '&', $url);
+      // }
+
+      $dest = BMI_BACKUPS . '/' . $tmp_name;
+      $progress = BMI_BACKUPS . '/latest_migration_progress.log';
+      $cli_lock = BMI_BACKUPS . '/.cli_download_lock';
+
+      if (!defined('BMI_USING_CLI_FUNCTIONALITY') || BMI_USING_CLI_FUNCTIONALITY === false) {
+
+        $cli_result = $this->checkIfPHPCliExist($migration);
+        if ($cli_result !== false) {
+
+          $cliHandler = trailingslashit(sanitize_text_field(BMI_INCLUDES)) . 'cli-handler.php';
+
+          $res = null;
+          @exec(BMI_CLI_EXECUTABLE . ' -f "' . $cliHandler . '" bmi_quick_migration "' . $url . '" > /dev/null &', $res);
+          $res = implode("\n", $res);
+
+
+===== tags/1.4.0/includes/backup-heart.php:28-67 =====
+    }
+  }
+  
+  function bmiQuickEnd($checkFailed = -1) {
+    error_log('Backup failed with end code due to parameter checks: ' . $checkFailed);
+    die("Incorrect parameters (" . $checkFailed . ")." );
+  }
+  
+  // Filter and prevent PHP filter injection
+  function filterChainFix($content) {
+    
+    // Make sure it exist and is string
+    if (!is_string($content)) bmiQuickEnd(1);
+    
+    // Check if it's not larger than max allowed path length (default systems)
+    if (strlen($content) > 256) bmiQuickEnd(2);
+    
+    // Check if the path does not contain "php:"
+    if (strpos($content, "php:")) bmiQuickEnd(3);
+    
+    // Check if the path contain "|", it's not possible to use this character with our backups paths
+    if (strpos($content, "|")) bmiQuickEnd(4);
+    
+    // Check if the directory/file exist otherwise fail
+    if (!(is_dir($content) || file_exists($content))) bmiQuickEnd(5);
+    
+    // Return correct content
+    return $content;
+    
+  }
+  
+  if (!function_exists('str_ends_with')) {
+    function str_ends_with($haystack, $needle) {
+      $needle_len = strlen($needle);
+      return ($needle_len === 0 || 0 === substr_compare($haystack, $needle, -$needle_len));
+    }
+  }
+
+  // Get fields from header
+  if (isFunctionEnabled('getallheaders')) {
+
+===== tags/1.4.0/includes/backup-heart.php:80-132 =====
+    $fields[strtolower($key)] = $value;
+  }
+
+  // Perform path and variable sanitization
+  $fields['content-identy'] = rawurlencode($fields['content-identy']);
+  $fields['content-manifest'] = 'file://' . realpath(dirname($fields['content-manifest'])) . '/bmi_backup_manifest.json';
+  $fields['content-bmitmp'] = 'file://' . realpath(dirname($fields['content-bmitmp'])) . '/tmp';
+  $fields['content-backups'] = 'file://' . realpath(dirname($fields['content-backups'])) . '/backups';
+  $fields['content-name'] = $fields['content-name'];
+  
+  $fields['content-configdir'] = 'file://' . realpath($fields['content-configdir']);
+  $fields['content-dir'] = 'file://' . realpath(dirname($fields['content-dir'])) . '/backup-backup' . '/';
+  $fields['content-abs'] = 'file://' . realpath($fields['content-abs']) . '/';
+
+  $fields['content-content'] = 'file://' . realpath($fields['content-content']) . '/';
+  $fields['content-safelimit'] = intval($fields['content-safelimit']);
+  $fields['content-start'] = floatval($fields['content-start']);
+  $fields['content-dblast'] = intval($fields['content-dblast']);
+  $fields['content-dbit'] = intval($fields['content-dbit']);
+  
+
+  
+  // content-identy, content-manifest, content-bmitmp, content-backups, content-configdir
+  if (preg_match('/BMI\-\d{8}/', $fields['content-identy']) === false || strlen($fields['content-identy']) != 12) bmiQuickEnd(6);
+  if (dirname($fields['content-manifest']) != $fields['content-bmitmp']) bmiQuickEnd(7);
+  if (dirname($fields['content-backups']) != $fields['content-configdir']) bmiQuickEnd(8);
+  
+  // content-bmitmp, content-manifest, content-backups
+  $tmpF = dirname($fields['content-manifest']); $tmpS = dirname($fields['content-bmitmp']); $tmpB = dirname($fields['content-backups']);
+  if (!file_exists($tmpF . '/' . 'index.php') || !file_exists($tmpF . '/' . 'index.html')) bmiQuickEnd(9);
+  if (!file_exists($tmpS . '/' . 'index.php') || !file_exists($tmpS . '/' . 'index.html')) bmiQuickEnd(10);
+  if (!file_exists($tmpB . '/' . 'index.php') || !file_exists($tmpB . '/' . 'index.html')) bmiQuickEnd(11);
+  
+  // content-name
+  $bcknm = $fields['content-name'];
+  if (!(str_ends_with($bcknm, '.tar') || str_ends_with($bcknm, '.zip') || str_ends_with($bcknm, '.gz'))) bmiQuickEnd(12);
+  
+  // content-configdir
+  $wpcDir = dirname($fields['content-configdir']) . '/';
+  if (!file_exists($wpcDir . 'plugins') || !file_exists($wpcDir . 'themes') || !file_exists($wpcDir . 'uploads')) bmiQuickEnd(13);
+  
+  // content-dir
+  if ($fields['content-dir'] != $wpcDir . 'plugins/backup-backup/') bmiQuickEnd(14);
+
+  // content-abs
+  if ($fields['content-abs'] != dirname($wpcDir) . '/') bmiQuickEnd(15);
+  
+  // content-content
+  if (dirname($fields['content-content']) != dirname($wpcDir)) bmiQuickEnd(16);
+
+  // Let other files know that it's CURL request
+  define('BMI_CURL_REQUEST', true);
+  define('BMI_CLI_REQUEST', false);
+
+===== tags/1.4.0/includes/backup-heart.php:193-200 =====
+  // Start output for server
+  ob_start();
+
+  echo 'passed';
+
+  // Catch anything if possible
+  try {
+
+
+===== tags/1.4.0/includes/bypasser.php:106-133 =====
+
+      $this->lock_cli = BMI_BACKUPS . '/.backup_cli_lock';
+      if ($this->it > 1) @touch($this->lock_cli);
+      
+      if ($this->isFunctionEnabled('ini_set')) {
+        ini_set('log_errors', 1);
+        ini_set('error_log', BMI_CONFIG_DIR . '/background-errors.log');
+      }
+
+    }
+    
+    // Make sure it's impossible to unlink some files
+    public function unlinksafe($path) {
+      
+      if (substr($path, 0, 7) == 'file://') {
+        $path = substr($path, 7);
+      }
+      
+      $path = realpath($path);
+      if ($path === false) return;
+      if (strpos($path, 'wp-config.php') !== false) return;
+      
+      @unlink('file://' . $path);
+      
+    }
+
+    // Human size from bytes
+    public static function humanSize($bytes) {
+
+===== tags/1.4.0/includes/bypasser.php:143-164 =====
+    public function send_beat($manual = false, &$logger = null) {
+
+      try {
+        
+        $fofs = 0;
+        if (substr($this->config, 0, 7) == 'file://') $fofs = 7;
+
+        $header = array(
+          // 'Content-Type:Application/x-www-form-urlencoded',
+          'Content-Accept:*/*',
+          'Access-Control-Allow-Origin:*',
+          'Content-ConfigDir:' . substr($this->config, $fofs),
+          'Content-Content:' . substr($this->content, $fofs),
+          'Content-Backups:' . substr($this->backups, $fofs),
+          'Content-Identy:' . $this->identy,
+          'Content-Url:' . $this->url,
+          'Content-Abs:' . substr($this->abs, $fofs),
+          'Content-Dir:' . substr($this->dir, $fofs),
+          'Content-Manifest:' . substr($this->manifest, $fofs),
+          'Content-Name:' . $this->backupname,
+          'Content-Safelimit:' . $this->safelimit,
+          'Content-Start:' . $this->backupstart,
+
+===== tags/1.4.0/includes/bypasser.php:168-174 =====
+          'Content-It:' . $this->it,
+          'Content-Dbit:' . $this->dbit,
+          'Content-Dblast:' . $this->dblast,
+          'Content-Bmitmp:' . substr(BMI_TMP, $fofs),
+          'Content-Browser:' . $this->browserSide ? 'true' : 'false'
+        );
+
+
+===== tags/1.4.0/includes/bypasser.php:214-220 =====
+        }
+
+        curl_close($c);
+        // if (file_exists($ckfile)) $this->unlinksafe($ckfile);
+        if (isset($this->output)) $this->output->end();
+
+      } catch (Exception $e) {
+
+===== tags/1.4.0/includes/bypasser.php:249-278 =====
+      $identyfile = $this->identyfile;
+      $logfile = BMI_TMP . DIRECTORY_SEPARATOR . 'bmi_logs_this_backup.log';
+      $clidata = BMI_TMP . DIRECTORY_SEPARATOR . 'bmi_cli_data.json';
+      if (file_exists($this->fileList)) $this->unlinksafe($this->fileList);
+      if (file_exists($this->dbfile)) $this->unlinksafe($this->dbfile);
+      if (file_exists($this->manifest)) $this->unlinksafe($this->manifest);
+      if (file_exists($logfile)) $this->unlinksafe($logfile);
+      if (file_exists($clidata)) $this->unlinksafe($clidata);
+      if (file_exists($identyfile)) $this->unlinksafe($identyfile);
+      if (file_exists($identyfile . '-running')) $this->unlinksafe($identyfile . '-running');
+      if (file_exists($this->lock_cli)) $this->unlinksafe($this->lock_cli);
+
+      // Remove backup
+      if (file_exists(BMI_BACKUPS . '/.running')) $this->unlinksafe(BMI_BACKUPS . '/.running');
+      if (file_exists(BMI_BACKUPS . '/.abort')) $this->unlinksafe(BMI_BACKUPS . '/.abort');
+
+      // Remove group folder
+      if (file_exists($this->identyFolder)) {
+        $files = glob($this->identyFolder . '/*');
+        foreach ($files as $file) if (is_file($file)) $this->unlinksafe($file);
+        @rmdir($this->identyFolder);
+      }
+
+      // Remove tmp database files
+      if (file_exists($this->db_dir_v2) && is_dir($this->db_dir_v2)) {
+        $files = glob($this->db_dir_v2 . '/*');
+        foreach ($files as $file) if (is_file($file)) $this->unlinksafe($file);
+        if (is_dir($this->db_dir_v2)) @rmdir($this->db_dir_v2);
+      }
+
+
+===== tags/1.4.0/includes/bypasser.php:338-344 =====
+      $this->remove_commons();
+
+      // Remove backup
+      if (file_exists(BMI_BACKUPS . DIRECTORY_SEPARATOR . $this->backupname)) $this->unlinksafe(BMI_BACKUPS . DIRECTORY_SEPARATOR . $this->backupname);
+
+      // Abort step
+      $this->output->log('Aborting backup... ', 'STEP');
+
+===== tags/1.4.0/includes/bypasser.php:427-433 =====
+
+        fclose($file);
+        usleep(100);
+        if (file_exists($this->fileList)) $this->unlinksafe($this->fileList);
+
+      } else {
+
+
+===== tags/1.4.0/includes/bypasser.php:435-441 =====
+
+      }
+
+      if (file_exists($this->fileList)) $this->unlinksafe($this->fileList);
+      $this->output->log('Batches completed...', 'SUCCESS');
+
+    }
+
+===== tags/1.4.0/includes/bypasser.php:449-455 =====
+      $log_file = fopen($logs, 'w');
+                  fwrite($log_file, file_get_contents(BMI_BACKUPS . DIRECTORY_SEPARATOR . 'latest.log'));
+                  fclose($log_file);
+      $files = [substr($logs, 7), substr($this->manifest, 7)];
+
+      return $files;
+
+
+===== tags/1.4.0/includes/bypasser.php:600-606 =====
+                if (file_exists($files[$i]) && is_readable($files[$i]) && !is_link($files[$i])) {
+
+                  // Calculate Path in ZIP
+                  $path = 'wordpress' . DIRECTORY_SEPARATOR . substr($files[$i], strlen(ABSPATH) - 7);
+
+                  // Add the file
+                  $this->_zip->addFile($files[$i], $path);
+
+===== tags/1.4.0/includes/bypasser.php:624-630 =====
+
+                // Remove batch
+                if ($file_list && file_exists($file_list)) {
+                  $this->unlinksafe($file_list);
+                }
+
+              } else {
+
+===== tags/1.4.0/includes/bypasser.php:637-643 =====
+
+              // Remove batch
+              if ($file_list && file_exists($file_list)) {
+                $this->unlinksafe($file_list);
+              }
+
+            }
+
+===== tags/1.4.0/includes/bypasser.php:702-708 =====
+
+            // Final configuration
+            if (sizeof($files) > 0) {
+              $back = $this->_lib->add($files, PCLZIP_OPT_REMOVE_PATH, substr(BMI_TMP, 7) . DIRECTORY_SEPARATOR, PCLZIP_OPT_ADD_TEMP_FILE_ON, PCLZIP_OPT_TEMP_FILE_THRESHOLD, $this->safelimit);
+            }
+            
+            if ($dbLog === false) {
+
+===== tags/1.4.0/includes/bypasser.php:716-722 =====
+
+            // Casual configuration
+            if (sizeof($files) > 0) {
+              $back = $this->_lib->add($files, PCLZIP_OPT_REMOVE_PATH, substr(ABSPATH, 7), PCLZIP_OPT_ADD_PATH, $add_path, PCLZIP_OPT_ADD_TEMP_FILE_ON, PCLZIP_OPT_TEMP_FILE_THRESHOLD, $this->safelimit);
+            }
+
+          }
+
+===== tags/1.4.0/includes/bypasser.php:731-737 =====
+          } else {
+
+            if ($file_list && file_exists($file_list)) {
+              $this->unlinksafe($file_list);
+            }
+
+          }
+
+===== tags/1.4.0/includes/bypasser.php:756-771 =====
+    public function zip_batch() {
+
+      if ($this->it === 1) {
+        
+        $files = [];
+        if (file_exists($this->dbfile)) {
+          $files[] = substr($this->dbfile, 7);
+        } elseif (file_exists($this->db_dir_v2) && is_dir($this->db_dir_v2)) {
+          $this->db_v2_engine = true;
+          $db_files = scandir($this->db_dir_v2);
+          foreach ($db_files as $i => $name) {
+            if (!($name == '.' || $name == '..')) {
+              $files[] = substr($this->db_dir_v2, 7) . DIRECTORY_SEPARATOR . $name;
+            }
+          }
+        }
+
+===== tags/1.4.0/includes/bypasser.php:787-795 =====
+
+      $total_size = 0;
+      $parsed_files = [];
+      
+      $absWo = substr(ABSPATH, 7);
+      $wpcDirWo = substr(WP_CONTENT_DIR, 7);
+
+      for ($i = 0; $i < sizeof($files); ++$i) {
+        if (strlen(trim($files[$i])) <= 1) {
+
+===== tags/1.4.0/includes/bypasser.php:805-813 =====
+
+        $file = null;
+        if ($files[$i][0] . $files[$i][1] . $files[$i][2] === '@1@') {
+          $file = $wpcDirWo . DIRECTORY_SEPARATOR . substr($files[$i], 3);
+        } else if ($files[$i][0] . $files[$i][1] . $files[$i][2] === '@2@') {
+          $file = $absWo . DIRECTORY_SEPARATOR . substr($files[$i], 3);
+        } else {
+          $file = $files[$i];
+        }
+
+===== tags/1.4.0/includes/bypasser.php:868-874 =====
+
+      // Remove lock
+      if (file_exists($this->lock_cli)) {
+        $this->unlinksafe($this->lock_cli);
+      }
+
+      // Send next beat to handle next batch
+
+===== tags/1.4.0/includes/bypasser.php:1011-1023 =====
+
+      return $protocol . $str;
+    }
+    
+    public function isFunctionEnabled($func) {
+      $disabled = explode(',', ini_get('disable_functions'));
+      $isDisabled = in_array($func, $disabled);
+      if (!$isDisabled && function_exists($func)) return true;
+      else return false;
+    }
+
+    // Database batch maker and dumper
+    // We need WP instance for that to get access to wpdb
+
+===== tags/1.4.0/includes/bypasser.php:1064-1070 =====
+
+          $database_file_dir = $this->fixSlashes((dirname($database_file))) . DIRECTORY_SEPARATOR;
+          $better_database_files_dir = $database_file_dir . 'db_tables';
+          $better_database_files_dir = str_replace('file:', 'file://', $better_database_files_dir);
+
+          if (!is_dir($better_database_files_dir)) @mkdir($better_database_files_dir, 0755, true);
+          $db_exporter = new BetterDatabaseExport($better_database_files_dir, $this->output, $this->dbit, intval($this->backupstart));
+
+===== tags/1.4.0/includes/initializer.php:3-4 =====
+  // Namespace
+  namespace BMI\Plugin;
+
+===== tags/1.4.0/includes/initializer.php:31-43 =====
+  class Backup_Migration_Plugin {
+    public function initialize() {
+
+      // Determine which BMI version is used
+      add_action('wp_head', function () {
+        echo '<meta name="bmi-version" content="' . BMI_VERSION . '" />';
+      });
+
+      if (!file_exists(BMI_BACKUPS)) @mkdir(BMI_BACKUPS, 0755, true);
+      if (!file_exists(BMI_STAGING)) @mkdir(BMI_STAGING, 0755, true);
+
+      // Handle PHP CLI functions
+      if (defined('BMI_USING_CLI_FUNCTIONALITY') && BMI_USING_CLI_FUNCTIONALITY === true) {
+
+===== tags/1.4.0/includes/initializer.php:80-161 =====
+        }
+
+        return;
+
+      }
+
+      if (defined('BMI_RESTORE_SECRET') && defined('BMI_POST_CONTINUE_RESTORE') && BMI_POST_CONTINUE_RESTORE === true) {
+        
+        if (!isset($_POST['bmi_restore_secret'])) exit;
+        
+        // Check the secret
+        $bmi_secret_storage = BMI_TMP . DIRECTORY_SEPARATOR . '.restore_secret';
+        if (file_exists($bmi_secret_storage)) {
+          $bmi_saved_secret = file_get_contents($bmi_secret_storage);
+          if ($bmi_saved_secret === $_POST['bmi_restore_secret']) {
+            $bmi_continue_module = true;
+          } else exit;
+        } else exit;
+
+        $_SERVER['HTTP_X_REQUESTED_WITH'] = 'xmlhttprequest';
+        $_POST['f'] = 'continue_restore_process';
+
+        $this->ajax(true);
+
+        return;
+
+      }
+
+      // Hooks
+      register_deactivation_hook(BMI_ROOT_FILE, [&$this, 'deactivation']);
+      register_uninstall_hook(BMI_ROOT_FILE, 'bmi_uninstall_handler');
+
+      // File downloading
+      add_action('init', [&$this, 'handle_downloading']);
+
+      // Additional actions
+      if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'GET') {
+        add_action('wp_loaded', [&$this, 'handle_after_actions'], 1000);
+      }
+      // Handle CRONs
+      add_action('bmi_do_backup_right_now', [&$this, 'handle_cron_backup']);
+      add_action('bmi_handle_cron_check', [&$this, 'handle_cron_check']);
+      add_action('init', [&$this, 'handle_crons']);
+      add_action('init', [&$this, 'include_offline']);
+
+      // Return if CRON time
+      if (function_exists('wp_doing_cron') && wp_doing_cron()) return;
+
+      // Check user permissions
+      $user = get_userdata(get_current_user_id());
+      if (!$user || !$user->roles) return;
+      if (!current_user_can('do_backups') && !in_array('administrator', (array) $user->roles)) return;
+
+      if (Dashboard\bmi_get_config('OTHER:PROMOTIONAL:DISPLAY') != 'true') {
+        
+        // Include our cool banner
+        include_once BMI_INCLUDES . '/banner/misc.php';
+
+        // Review banner
+        if (!is_dir(WP_PLUGIN_DIR . '/backup-backup-pro')) {
+          if (!(class_exists('\Inisev\Subs\Inisev_Review') || class_exists('Inisev\Subs\Inisev_Review') || class_exists('Inisev_Review'))) {
+            require_once BMI_MODULES_DIR . 'review' . DIRECTORY_SEPARATOR . 'review.php';
+          }
+          $review_banner = new \Inisev\Subs\Inisev_Review(BMI_ROOT_FILE, BMI_ROOT_DIR, 'backup-backup', 'Backup & Migration', 'http://bit.ly/3vdk45L', 'backup-migration');
+        }
+
+        // GDrive banner
+        if (!is_dir(WP_PLUGIN_DIR . '/backup-backup-pro')) {
+          if (!(class_exists('\Inisev\Subs\BMI_Banners_GDrive') || class_exists('Inisev\Subs\BMI_Banners_GDrive') || class_exists('BMI_Banners_GDrive'))) {
+            require_once BMI_MODULES_DIR . 'gdrivebanner' . DIRECTORY_SEPARATOR . 'misc.php';
+          }
+          $gdirve_banner = new \Inisev\Subs\BMI_Banners_GDrive('Backup & Migration', 'backup-migration');
+        }
+        
+      }
+
+      // POST Logic
+      if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+        // Register AJAX Handler
+        add_action('wp_ajax_backup_migration', [&$this, 'ajax']);
+
+
+===== tags/1.4.0/includes/initializer.php:306-336 =====
+    public function ajax($cli = false) {
+      if (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest') {
+        if ((isset($_POST['token']) && $_POST['token'] == 'bmi' && isset($_POST['f']) && is_admin()) || $cli) {
+          try {
+            
+            if (gettype($cli) != 'boolean') $cli = false;
+
+            // Extend execution time
+            if ($this->isFunctionEnabled('headers_sent') && $this->isFunctionEnabled('session_status')) {
+              if (!headers_sent() && session_status() === PHP_SESSION_DISABLED) {
+                if ($this->isFunctionEnabled('ignore_user_abort')) @ignore_user_abort(true);
+                if ($this->isFunctionEnabled('set_time_limit')) @set_time_limit(16000);
+                if ($this->isFunctionEnabled('ini_set')) {
+                  @ini_set('max_execution_time', '259200');
+                  @ini_set('max_input_time', '259200');
+                  @ini_set('session.gc_maxlifetime', '1200');
+                }
+              }
+            }
+
+            // May cause issues with auto login
+            // if (strlen(session_id()) > 0) session_write_close();
+
+            if ($this->isFunctionEnabled('register_shutdown_function')) {
+              register_shutdown_function([$this, 'execution_shutdown']);
+            }
+            
+            // Require AJAX Handler
+            require_once BMI_INCLUDES . '/ajax.php';
+            $handler = new BMI_Ajax($cli);
+
+
+===== tags/1.4.0/includes/initializer.php:1363-1388 =====
+    public static function sanitize($data = []) {
+      $array = [];
+
+      if (is_array($data) || is_object($data)) {
+        foreach ($data as $key => $value) {
+          $key = ((is_numeric($key))?intval($key):sanitize_text_field($key));
+
+          if (is_array($value) || is_object($value)) {
+            $array[$key] = Backup_Migration_Plugin::sanitize($value);
+          } else {
+            $array[$key] = sanitize_text_field($value);
+          }
+        }
+      } elseif (is_string($data)) {
+        return sanitize_text_field($data);
+      } elseif (is_bool($data)) {
+        return $data;
+      } elseif (is_null($data)) {
+        return 'false';
+      } else {
+        Logger::log(__("Unknow AJAX Sanitize Type: ", 'backup-backup') . gettype($data));
+        wp_die();
+      }
+
+      return $array;
+    }
+
+===== tags/1.4.0/includes/zipper/src/zip.php:351-357 =====
+      if ((!defined('BMI_USING_CLI_FUNCTIONALITY') || BMI_USING_CLI_FUNCTIONALITY === false) && ($legacy === false || BMI_CLI_ENABLED === true) && sizeof($this->org_files) > 10 && !defined('BMI_CLI_FAILED')) {
+        file_put_contents($database_file_dir . 'bmi_backup_manifest.json', $this->zip_progress->createManifest($dbBackupEngine));
+        $url = plugins_url('') . '/backup-backup/includes/backup-heart.php';
+        $identy = 'BMI-' . rand(10000000, 99999999);
+        $remote_settings = [
+          'identy' => $identy,
+          'manifest' => $database_file_dir . 'bmi_backup_manifest.json',

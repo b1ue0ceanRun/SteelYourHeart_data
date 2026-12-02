@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-5f2f-4p6w-4m29",
+  "summary": "The first patch (3.19.3) widened the serialized-data regex to cover every PHP type and made give_clean() return '' for serialized input. The regex still ran on the raw string, though. URL-encoded or obfuscated payloads therefore got past it. The second patch (3.19.4) URL-decodes the input repeatedly and strips characters outside an allowlist before matching. The material doesn't show where stored values are later decoded or unserialized, so the exact path to unserialize is inferred.",
+  "bypass_reasons": [
+    {
+      "check": "src/Helpers/Utils.php, Utils::containsSerializedDataRegex() (used by Utils::isSerialized(), which give_clean() and the donation-form field validation call). After the first patch it runs the regex on the raw input string with no decoding.",
+      "bypass": "An unauthenticated donor puts a URL-encoded (single or double/multi-level, e.g. %4F%3A8%3A%22...) serialized object in a donation-form field such as firstName. The encoded text doesn't match the a:/O:/s:/i:/b:/d:/N; patterns, so isSerialized() returns false and give_clean() keeps the value instead of blanking it. The value is stored, later decoded back into a real serialized string, and reaches maybe_unserialize()/unserialize(). That is PHP object injection, and the POP chain gives arbitrary file deletion and then RCE.",
+      "fixed_by": "src/Helpers/Utils.php: the new Utils::recursiveUrlDecode() calls urldecode() until the value stops changing. containsSerializedDataRegex() now runs it first, so the regex sees the fully decoded payload."
+    },
+    {
+      "check": "src/Helpers/Utils.php, Utils::containsSerializedDataRegex(). Its patterns need exact contiguous syntax, and `.*` has no /s flag, so it doesn't cross newlines.",
+      "bypass": "A serialized payload with extra characters inserted breaks the regex, so the field is not treated as serialized and is kept. Examples are whitespace or newlines inside the {...} body, a sign character like O:+8:, or other non-structural bytes that are dropped or tolerated later. The obfuscated payload then reaches the same deserialization sink.",
+      "fixed_by": "src/Helpers/Utils.php, containsSerializedDataRegex(): before matching it now runs preg_replace('/[^a-zA-Z0-9:{};\"\\'.\\[\\](),]/', '', $data). This removes every character outside the serialization alphabet, so inserted characters can no longer break the pattern."
+    }
+  ]
+}

@@ -1,0 +1,4204 @@
+The following is a fix for an authentication bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authentication bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/api/backup/router.go b/api/backup/router.go
+--- a/api/backup/router.go
++++ b/api/backup/router.go
+@@ -6,7 +6,7 @@
+ )
+ 
+ func InitRouter(r *gin.RouterGroup) {
+-	r.GET("/backup", middleware.AuthRequired(), CreateBackup)
++	r.GET("/backup", middleware.AuthRequired(), middleware.RequireSecureSession(), CreateBackup)
+ 	r.POST("/restore", middleware.AuthRequired(), middleware.RequireSecureSession(), middleware.EncryptedForm(), RestoreBackup)
+ }
+ 
+@@ -16,10 +16,13 @@ func InitSetupRouter(r *gin.RouterGroup) {
+ 
+ func InitAutoBackupRouter(r *gin.RouterGroup) {
+ 	r.GET("/auto_backup", GetAutoBackupList)
+-	r.POST("/auto_backup", CreateAutoBackup)
+ 	r.GET("/auto_backup/:id", GetAutoBackup)
+-	r.POST("/auto_backup/:id", ModifyAutoBackup)
+-	r.DELETE("/auto_backup/:id", DestroyAutoBackup)
+-	r.PATCH("/auto_backup/:id", RestoreAutoBackup)
+-	r.POST("/auto_backup/test_s3", TestS3Connection)
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.POST("/auto_backup", CreateAutoBackup)
++		o.POST("/auto_backup/:id", ModifyAutoBackup)
++		o.DELETE("/auto_backup/:id", DestroyAutoBackup)
++		o.PATCH("/auto_backup/:id", RestoreAutoBackup)
++		o.POST("/auto_backup/test_s3", TestS3Connection)
++	}
+ }
+diff --git a/api/certificate/router.go b/api/certificate/router.go
+--- a/api/certificate/router.go
++++ b/api/certificate/router.go
+@@ -1,41 +1,56 @@
+ package certificate
+ 
+-import "github.com/gin-gonic/gin"
++import (
++	"github.com/0xJacky/Nginx-UI/internal/middleware"
++	"github.com/gin-gonic/gin"
++)
+ 
+ func InitDNSCredentialRouter(r *gin.RouterGroup) {
+ 	r.GET("dns_credentials", GetDnsCredentialList)
+ 	r.GET("dns_credentials/:id", GetDnsCredential)
+-	r.POST("dns_credentials", AddDnsCredential)
+-	r.POST("dns_credentials/:id", EditDnsCredential)
+-	r.DELETE("dns_credentials/:id", DeleteDnsCredential)
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.POST("dns_credentials", AddDnsCredential)
++		o.POST("dns_credentials/:id", EditDnsCredential)
++		o.DELETE("dns_credentials/:id", DeleteDnsCredential)
++	}
+ }
+ 
+ func InitCertificateRouter(r *gin.RouterGroup) {
+ 	r.GET("certs", GetCertList)
+ 	r.GET("certs/:id", GetCert)
+-	r.POST("certs", AddCert)
+-	r.POST("certs/:id", ModifyCert)
+-	r.DELETE("certs/:id", RemoveCert)
+-	r.POST("cert_import", ImportExistingCert)
+-	r.POST("cert_discover_new", DiscoverNewCerts)
+-	r.PUT("cert_sync", SyncCertificate)
+ 	r.GET("certificate/dns_providers", GetDNSProvidersList)
+ 	r.GET("certificate/dns_provider/:code", GetDNSProvider)
+-	r.POST("self_signed_cert", GenerateSelfSignedCert)
+-	r.POST("self_signed_cert/:id", ModifySelfSignedCert)
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.POST("certs", AddCert)
++		o.POST("certs/:id", ModifyCert)
++		o.DELETE("certs/:id", RemoveCert)
++		o.POST("cert_import", ImportExistingCert)
++		o.POST("cert_discover_new", DiscoverNewCerts)
++		o.PUT("cert_sync", SyncCertificate)
++		o.POST("self_signed_cert", GenerateSelfSignedCert)
++		o.POST("self_signed_cert/:id", ModifySelfSignedCert)
++	}
+ }
+ 
+ func InitCertificateWebSocketRouter(r *gin.RouterGroup) {
+-	r.GET("domain/:name/cert", IssueCert)
+-	r.GET("certs/:id/revoke", RevokeCert)
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.GET("domain/:name/cert", IssueCert)
++		o.GET("certs/:id/revoke", RevokeCert)
++	}
+ }
+ 
+ func InitAcmeUserRouter(r *gin.RouterGroup) {
+ 	r.GET("acme_users", GetAcmeUserList)
+ 	r.GET("acme_users/:id", GetAcmeUser)
+-	r.POST("acme_users", CreateAcmeUser)
+-	r.POST("acme_users/:id", ModifyAcmeUser)
+-	r.POST("acme_users/:id/register", RegisterAcmeUser)
+-	r.DELETE("acme_users/:id", DestroyAcmeUser)
+-	r.PATCH("acme_users/:id", RecoverAcmeUser)
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.POST("acme_users", CreateAcmeUser)
++		o.POST("acme_users/:id", ModifyAcmeUser)
++		o.POST("acme_users/:id/register", RegisterAcmeUser)
++		o.DELETE("acme_users/:id", DestroyAcmeUser)
++		o.PATCH("acme_users/:id", RecoverAcmeUser)
++	}
+ }
+diff --git a/api/dns/router.go b/api/dns/router.go
+--- a/api/dns/router.go
++++ b/api/dns/router.go
+@@ -1,6 +1,7 @@
+ package dns
+ 
+ import (
++	"github.com/0xJacky/Nginx-UI/internal/middleware"
+ 	"github.com/gin-gonic/gin"
+ 
+ 	_ "github.com/0xJacky/Nginx-UI/internal/dns/providers/alidns"
+@@ -13,19 +14,23 @@ func InitRouter(r *gin.RouterGroup) {
+ 	{
+ 		group.GET("/domains", ListDomains)
+ 		group.GET("/domains/:id", GetDomain)
+-		group.POST("/domains", CreateDomain)
+-		group.POST("/domains/:id", UpdateDomain)
+-		group.DELETE("/domains/:id", DeleteDomain)
+ 
+ 		group.GET("/domains/:id/records", ListRecords)
+-		group.POST("/domains/:id/records", CreateRecord)
+-		group.PUT("/domains/:id/records/:record_id", UpdateRecord)
+-		group.DELETE("/domains/:id/records/:record_id", DeleteRecord)
+ 
+ 		group.GET("/domains/:id/ddns", GetDDNSConfig)
+-		group.PUT("/domains/:id/ddns", UpdateDDNSConfig)
+-		group.DELETE("/domains/:id/ddns", DeleteDDNSConfig)
+ 
+ 		group.GET("/ddns", ListDDNSConfig)
++
++		o := group.Group("", middleware.RequireSecureSession())
++		{
++			o.POST("/domains", CreateDomain)
++			o.POST("/domains/:id", UpdateDomain)
++			o.DELETE("/domains/:id", DeleteDomain)
++			o.POST("/domains/:id/records", CreateRecord)
++			o.PUT("/domains/:id/records/:record_id", UpdateRecord)
++			o.DELETE("/domains/:id/records/:record_id", DeleteRecord)
++			o.PUT("/domains/:id/ddns", UpdateDDNSConfig)
++			o.DELETE("/domains/:id/ddns", DeleteDDNSConfig)
++		}
+ 	}
+ }
+diff --git a/api/nginx/router.go b/api/nginx/router.go
+--- a/api/nginx/router.go
++++ b/api/nginx/router.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"github.com/0xJacky/Nginx-UI/api/nginx_log"
++	"github.com/0xJacky/Nginx-UI/internal/middleware"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
+@@ -9,8 +10,6 @@ func InitRouter(r *gin.RouterGroup) {
+ 	r.POST("ngx/build_config", BuildNginxConfig)
+ 	r.POST("ngx/tokenize_config", TokenizeNginxConfig)
+ 	r.POST("ngx/format_code", FormatNginxConfig)
+-	r.POST("nginx/reload", Reload)
+-	r.POST("nginx/restart", Restart)
+ 	r.POST("nginx/test", TestConfig)
+ 	r.POST("nginx/test_namespace", TestConfigWithNamespace)
+ 	r.GET("nginx/status", Status)
+@@ -18,17 +17,23 @@ func InitRouter(r *gin.RouterGroup) {
+ 	r.GET("nginx/detail_status", GetDetailStatus)
+ 	// Get stub_status module status
+ 	r.GET("nginx/stub_status", CheckStubStatus)
+-	// Enable or disable stub_status module
+-	r.POST("nginx/stub_status", ToggleStubStatus)
+ 	r.POST("nginx_log", nginx_log.GetNginxLogPage)
+ 	r.GET("nginx/directives", GetDirectives)
+ 
+ 	// Performance optimization endpoints
+ 	r.GET("nginx/performance", GetPerformanceSettings)
+-	r.POST("nginx/performance", UpdatePerformanceSettings)
+ 
+ 	r.GET("nginx/modules", GetModules)
+-	r.POST("nginx/modules/refresh", RefreshModulesCache)
++
++	o := r.Group("", middleware.RequireSecureSession())
++	{
++		o.POST("nginx/reload", Reload)
++		o.POST("nginx/restart", Restart)
++		// Enable or disable stub_status module
++		o.POST("nginx/stub_status", ToggleStubStatus)
++		o.POST("nginx/performance", UpdatePerformanceSettings)
++		o.POST("nginx/modules/refresh", RefreshModulesCache)
++	}
+ }
+ 
+ func InitWebSocketRouter(r *gin.RouterGroup) {
+diff --git a/api/settings/router.go b/api/settings/router.go
+--- a/api/settings/router.go
++++ b/api/settings/router.go
+@@ -12,5 +12,5 @@ func InitRouter(r *gin.RouterGroup) {
+ 	r.POST("settings", middleware.RequireSecureSession(), SaveSettings)
+ 
+ 	r.GET("settings/auth/banned_ips", GetBanLoginIP)
+-	r.DELETE("settings/auth/banned_ip", RemoveBannedIP)
++	r.DELETE("settings/auth/banned_ip", middleware.RequireSecureSession(), RemoveBannedIP)
+ }
+diff --git a/api/sites/router.go b/api/sites/router.go
+--- a/api/sites/router.go
++++ b/api/sites/router.go
+@@ -11,22 +11,23 @@ func InitRouter(r *gin.RouterGroup) {
+ 
+ 	r.GET("sites", GetSiteList)
+ 	r.GET("sites/:name", GetSite)
+-	r.PUT("sites", BatchUpdateSites)
+-	r.POST("sites/:name/advance", DomainEditByAdvancedMode)
+-	r.POST("auto_cert/:name", AddDomainToAutoCert)
+-	r.DELETE("auto_cert/:name", RemoveDomainFromAutoCert)
+ 
+ 	// site navigation endpoints
+ 	r.GET("site_navigation", GetSiteNavigation)
+ 	r.GET("site_navigation/status", GetSiteNavigationStatus)
+-	r.POST("site_navigation/order", UpdateSiteOrder)
+ 	r.GET("site_navigation/health_check/:id", GetHealthCheck)
+-	r.POST("site_navigation/health_check/:id", UpdateHealthCheck)
+ 	r.POST("site_navigation/test_health_check/:id", TestHealthCheck)
+ 	r.GET("site_navigation_ws", SiteNavigationWebSocket)
+ 
+ 	o := r.Group("", middleware.RequireSecureSession())
+ 	{
++		o.PUT("sites", BatchUpdateSites)
++		o.POST("sites/:name/advance", DomainEditByAdvancedMode)
++		o.POST("auto_cert/:name", AddDomainToAutoCert)
++		o.DELETE("auto_cert/:name", RemoveDomainFromAutoCert)
++		o.POST("site_navigation/order", UpdateSiteOrder)
++		o.POST("site_navigation/health_check/:id", UpdateHealthCheck)
++
+ 		// batch enable sites
+ 		o.POST("sites/batch/enable", BatchEnableSites)
+ 		// batch disable sites
+diff --git a/api/streams/router.go b/api/streams/router.go
+--- a/api/streams/router.go
++++ b/api/streams/router.go
+@@ -8,15 +8,15 @@
+ func InitRouter(r *gin.RouterGroup) {
+ 	r.GET("streams", GetStreams)
+ 	r.GET("streams/:name", GetStream)
+-	r.PUT("streams", BatchUpdateStreams)
+ 	o := r.Group("", middleware.RequireSecureSession())
+ 	{
++		o.PUT("streams", BatchUpdateStreams)
+ 		o.POST("streams/:name", SaveStream)
+ 		o.POST("streams/:name/rename", RenameStream)
+ 		o.POST("streams/:name/enable", EnableStream)
+ 		o.POST("streams/:name/disable", DisableStream)
+ 		o.DELETE("streams/:name", DeleteStream)
+ 		o.POST("streams/:name/duplicate", Duplicate)
++		o.POST("streams/:name/advance", AdvancedEdit)
+ 	}
+-	r.POST("streams/:name/advance", AdvancedEdit)
+ }
+diff --git a/api/terminal/router.go b/api/terminal/router.go
+--- a/api/terminal/router.go
++++ b/api/terminal/router.go
+@@ -1,7 +1,10 @@
+ package terminal
+ 
+-import "github.com/gin-gonic/gin"
++import (
++	"github.com/0xJacky/Nginx-UI/internal/middleware"
++	"github.com/gin-gonic/gin"
++)
+ 
+ func InitRouter(r *gin.RouterGroup) {
+-	r.GET("pty", Pty)
++	r.GET("pty", middleware.RequireSecureSession(), Pty)
+ }
+diff --git a/api/user/casdoor.go b/api/user/casdoor.go
+--- a/api/user/casdoor.go
++++ b/api/user/casdoor.go
+@@ -1,6 +1,10 @@
+ package user
+ 
+ import (
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/subtle"
++	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
+@@ -13,9 +17,15 @@
+ 	"github.com/casdoor/casdoor-go-sdk/casdoorsdk"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/uozi-tech/cosy"
++	cSettings "github.com/uozi-tech/cosy/settings"
+ 	"gorm.io/gorm"
+ )
+ 
++const (
++	casdoorStateCookie = "casdoor_state"
++	casdoorStateMaxAge = 300
++)
++
+ type CasdoorLoginUser struct {
+ 	Code  string `json:"code" binding:"required,max=255"`
+ 	State string `json:"state" binding:"required,max=255"`
+@@ -29,6 +39,10 @@ func CasdoorCallback(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if !validateCasdoorState(c, loginUser.State) {
++		return
++	}
++
+ 	endpoint := settings.CasdoorSettings.Endpoint
+ 	clientId := settings.CasdoorSettings.ClientId
+ 	clientSecret := settings.CasdoorSettings.ClientSecret
+@@ -89,10 +103,41 @@ func CasdoorCallback(c *gin.Context) {
+ 	})
+ }
+ 
++func validateCasdoorState(c *gin.Context, loginState string) bool {
++	state, err := c.Cookie(casdoorStateCookie)
++	if err != nil {
++		c.JSON(http.StatusBadRequest, gin.H{
++			"message": "State cookie not found",
++		})
++		return false
++	}
++
++	if !constantTimeStateEqual(state, loginState) {
++		c.JSON(http.StatusForbidden, gin.H{
++			"message": "State mismatch",
++		})
++		return false
++	}
++
++	setCasdoorStateCookie(c, "", -1)
++	return true
++}
++
++func constantTimeStateEqual(expected, actual string) bool {
++	expectedHash := sha256.Sum256([]byte(expected))
++	actualHash := sha256.Sum256([]byte(actual))
++	return subtle.ConstantTimeCompare(expectedHash[:], actualHash[:]) == 1
++}
++
++func setCasdoorStateCookie(c *gin.Context, value string, maxAge int) {
++	c.SetSameSite(http.SameSiteLaxMode)
++	c.SetCookie(casdoorStateCookie, value, maxAge, "/", "", cSettings.ServerSettings.EnableHTTPS, true)
++}
++
+ func GetCasdoorUri(c *gin.Context) {
+ 	clientId := settings.CasdoorSettings.ClientId
+ 	redirectUri := settings.CasdoorSettings.RedirectUri
+-	state := settings.CasdoorSettings.Application
++	application := settings.CasdoorSettings.Application
+ 
+ 	endpoint := settings.CasdoorSettings.Endpoint
+ 	// feature request #603
+@@ -100,13 +145,23 @@ func GetCasdoorUri(c *gin.Context) {
+ 		endpoint = settings.CasdoorSettings.ExternalUrl
+ 	}
+ 
+-	if endpoint == "" || clientId == "" || redirectUri == "" || state == "" {
++	if endpoint == "" || clientId == "" || redirectUri == "" || application == "" {
+ 		c.JSON(http.StatusOK, gin.H{
+ 			"uri": "",
+ 		})
+ 		return
+ 	}
+ 
++	b := make([]byte, 16)
++	_, err := rand.Read(b)
++	if err != nil {
++		cosy.ErrHandler(c, err)
++		return
++	}
++
++	state := "nginx-ui-casdoor_" + hex.EncodeToString(b)
++	setCasdoorStateCookie(c, state, casdoorStateMaxAge)
++
+ 	encodedRedirectUri := url.QueryEscape(redirectUri)
+ 
+ 	c.JSON(http.StatusOK, gin.H{
+diff --git a/api/user/current_user.go b/api/user/current_user.go
+--- a/api/user/current_user.go
++++ b/api/user/current_user.go
+@@ -11,6 +11,18 @@
+ 	"golang.org/x/crypto/bcrypt"
+ )
+ 
++func verifyCurrentPassword(c *gin.Context, password string) bool {
++	user := api.CurrentUser(c)
++	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
++		c.JSON(http.StatusUnauthorized, gin.H{
++			"message": "Current password is invalid",
++		})
++		return false
++	}
++
++	return true
++}
++
+ func GetCurrentUser(c *gin.Context) {
+ 	user := api.CurrentUser(c)
+ 	c.JSON(http.StatusOK, user)
+@@ -50,8 +62,7 @@ func UpdateCurrentUserPassword(c *gin.Context) {
+ 	}
+ 
+ 	user := api.CurrentUser(c)
+-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(json.OldPassword)); err != nil {
+-		cosy.ErrHandler(c, err)
++	if !verifyCurrentPassword(c, json.OldPassword) {
+ 		return
+ 	}
+ 
+diff --git a/api/user/otp.go b/api/user/otp.go
+--- a/api/user/otp.go
++++ b/api/user/otp.go
+@@ -61,11 +61,16 @@ func EnrollTOTP(c *gin.Context) {
+ 	var twoFA struct {
+ 		Secret   string `json:"secret" binding:"required"`
+ 		Passcode string `json:"passcode" binding:"required"`
++		Password string `json:"password" binding:"required"`
+ 	}
+ 	if !cosy.BindAndValid(c, &twoFA) {
+ 		return
+ 	}
+ 
++	if !verifyCurrentPassword(c, twoFA.Password) {
++		return
++	}
++
+ 	if ok := totp.Validate(twoFA.Passcode, twoFA.Secret); !ok {
+ 		c.JSON(http.StatusNotAcceptable, gin.H{
+ 			"message": "Invalid passcode",
+diff --git a/api/user/passkey.go b/api/user/passkey.go
+--- a/api/user/passkey.go
++++ b/api/user/passkey.go
+@@ -24,6 +24,7 @@
+ )
+ 
+ const passkeyTimeout = 30 * time.Second
++const currentPasswordHeader = "X-Current-Password"
+ 
+ func buildCachePasskeyRegKey(id uint64) string {
+ 	return fmt.Sprintf("passkey-reg-%d", id)
+@@ -36,6 +37,10 @@ func GetPasskeyConfigStatus(c *gin.Context) {
+ }
+ 
+ func BeginPasskeyRegistration(c *gin.Context) {
++	if !verifyCurrentPassword(c, c.GetHeader(currentPasswordHeader)) {
++		return
++	}
++
+ 	u := api.CurrentUser(c)
+ 
+ 	webauthnInstance := passkey.GetInstance()
+diff --git a/api/user/router.go b/api/user/router.go
+--- a/api/user/router.go
++++ b/api/user/router.go
+@@ -32,20 +32,19 @@ func InitUserRouter(r *gin.RouterGroup) {
+ 	r.GET("/2fa_secure_session/passkey", BeginStart2FASecureSessionByPasskey)
+ 	r.POST("/2fa_secure_session/passkey", FinishStart2FASecureSessionByPasskey)
+ 
+-	r.GET("/otp_secret", GenerateTOTP)
+-	r.POST("/otp_enroll", EnrollTOTP)
+-
+-	r.GET("/begin_passkey_register", BeginPasskeyRegistration)
+-	r.POST("/finish_passkey_register", FinishPasskeyRegistration)
+-
+ 	r.GET("/passkeys", GetPasskeyList)
+-	r.POST("/passkeys/:id", UpdatePasskey)
+-	r.DELETE("/passkeys/:id", DeletePasskey)
+ 
+ 	o := r.Group("", middleware.RequireSecureSession())
+ 	{
++		o.GET("/otp_secret", GenerateTOTP)
++		o.POST("/otp_enroll", EnrollTOTP)
+ 		o.GET("/otp_reset", ResetOTP)
+ 
++		o.GET("/begin_passkey_register", BeginPasskeyRegistration)
++		o.POST("/finish_passkey_register", FinishPasskeyRegistration)
++		o.POST("/passkeys/:id", UpdatePasskey)
++		o.DELETE("/passkeys/:id", DeletePasskey)
++
+ 		o.GET("/recovery_codes", ViewRecoveryCodes)
+ 		o.GET("/recovery_codes_generate", GenerateRecoveryCodes)
+ 	}
+diff --git a/api/user/user.go b/api/user/user.go
+--- a/api/user/user.go
++++ b/api/user/user.go
+@@ -1,6 +1,7 @@
+ package user
+ 
+ import (
++	"github.com/0xJacky/Nginx-UI/internal/middleware"
+ 	"github.com/0xJacky/Nginx-UI/internal/user"
+ 	"github.com/0xJacky/Nginx-UI/model"
+ 	"github.com/0xJacky/Nginx-UI/settings"
+@@ -64,5 +65,10 @@ func InitManageUserRouter(g *gin.RouterGroup) {
+ 		})
+ 	})
+ 
++	c.BeforeCreate(middleware.RequireSecureSession())
++	c.BeforeModify(middleware.RequireSecureSession())
++	c.BeforeDestroy(middleware.RequireSecureSession())
++	c.BeforeRecover(middleware.RequireSecureSession())
++
+ 	c.InitRouter(g)
+ }
+diff --git a/app/src/api/otp.ts b/app/src/api/otp.ts
+--- a/app/src/api/otp.ts
++++ b/app/src/api/otp.ts
+@@ -10,8 +10,8 @@ export
+   generate_secret(): Promise<OTPGenerateSecretResponse> {
+     return http.get('/otp_secret')
+   },
+-  enroll_otp(secret: string, passcode: string): Promise<RecoveryCodesResponse> {
+-    return http.post('/otp_enroll', { secret, passcode })
++  enroll_otp(secret: string, passcode: string, password: string): Promise<RecoveryCodesResponse> {
++    return http.post('/otp_enroll', { secret, passcode, password })
+   },
+   reset() {
+     return http.get('/otp_reset')
+diff --git a/app/src/api/passkey.ts b/app/src/api/passkey.ts
+--- a/app/src/api/passkey.ts
++++ b/app/src/api/passkey.ts
+@@ -9,8 +9,12 @@ export
+ }
+ 
+ const passkey = {
+-  begin_registration() {
+-    return http.get('/begin_passkey_register')
++  begin_registration(password: string) {
++    return http.get('/begin_passkey_register', {
++      headers: {
++        'X-Current-Password': password,
++      },
++    })
+   },
+   finish_registration(attestationResponse: RegistrationResponseJSON, passkeyName: string) {
+     return http.post('/finish_passkey_register', attestationResponse, {
+diff --git a/app/src/views/certificate/components/RemoveCert.vue b/app/src/views/certificate/components/RemoveCert.vue
+--- a/app/src/views/certificate/components/RemoveCert.vue
++++ b/app/src/views/certificate/components/RemoveCert.vue
+@@ -1,6 +1,7 @@
+ <script setup lang="ts">
+ import type { Cert } from '@/api/cert'
+ import cert from '@/api/cert'
++import use2FAModal from '@/components/TwoFA/use2FAModal'
+ import { AutoCertState } from '@/constants'
+ import { useWebSocket } from '@/lib/websocket'
+ 
+@@ -13,6 +14,7 @@
+ const emit = defineEmits(['removed'])
+ 
+ const { message } = App.useApp()
++const otpModal = use2FAModal()
+ 
+ const modalVisible = ref(false)
+ const confirmLoading = ref(false)
+@@ -31,7 +33,7 @@ function handleDelete() {
+ }
+ 
+ // Handle confirmation
+-function handleConfirm() {
++async function handleConfirm() {
+   // If revocation is checked but confirmation text is not correct
+   if (shouldRevoke.value && revokeInput.value !== $gettext('Revoke')) {
+     message.error($gettext('Please type "Revoke" to confirm'))
+@@ -41,8 +43,18 @@ function handleConfirm() {
+   confirmLoading.value = true
+ 
+   if (shouldRevoke.value) {
+-    // Revoke certificate using WebSocket
+-    const { ws } = useWebSocket(`/api/certs/${props.id}/revoke`, false)
++    let secureSessionId = ''
++    try {
++      secureSessionId = await otpModal.open()
++    }
++    catch {
++      confirmLoading.value = false
++      return
++    }
++
++    const { ws } = useWebSocket(`/api/certs/${props.id}/revoke`, false, undefined, {
++      'X-Secure-Session-ID': secureSessionId,
++    })
+     const socket = ws.value!
+ 
+     socket.onmessage = m => {
+diff --git a/app/src/views/preference/components/AuthSettings/AddPasskey.vue b/app/src/views/preference/components/AuthSettings/AddPasskey.vue
+--- a/app/src/views/preference/components/AuthSettings/AddPasskey.vue
++++ b/app/src/views/preference/components/AuthSettings/AddPasskey.vue
+@@ -9,6 +9,7 @@
+ 
+ const user = useUserStore()
+ const passkeyName = ref('')
++const password = ref('')
+ const addPasskeyModelOpen = ref(false)
+ const passkeyEnabled = ref(false)
+ 
+@@ -16,7 +17,7 @@
+ async function registerPasskey() {
+   regLoading.value = true
+   try {
+-    const optionsJSON = await passkey.begin_registration()
++    const optionsJSON = await passkey.begin_registration(password.value)
+ 
+     const attestationResponse = await startRegistration({ optionsJSON })
+ 
+@@ -26,6 +27,7 @@ async
+ 
+     message.success($gettext('Register passkey successfully'))
+     addPasskeyModelOpen.value = false
++    password.value = ''
+ 
+     user.passkeyRawId = attestationResponse.rawId
+   }
+@@ -37,6 +39,7 @@ async
+ function addPasskey() {
+   addPasskeyModelOpen.value = true
+   passkeyName.value = ''
++  password.value = ''
+ }
+ 
+ passkey.get_config_status().then(r => {
+@@ -58,7 +61,7 @@ function addPasskey() {
+       :closable="!passkeyEnabled"
+       :footer="passkeyEnabled ? undefined : false"
+       :confirm-loading="regLoading"
+-      :ok-button-props="{ disabled: !passkeyName }"
++      :ok-button-props="{ disabled: !passkeyName || !password }"
+       @ok="registerPasskey"
+     >
+       <AForm
+@@ -81,6 +84,12 @@ function addPasskey() {
+         <AFormItem :label="$gettext('Name')">
+           <AInput v-model:value="passkeyName" />
+         </AFormItem>
++        <AFormItem :label="$gettext('Current Password')">
++          <AInputPassword
++            v-model:value="password"
++            autocomplete="current-password"
++          />
++        </AFormItem>
+       </AForm>
+       <div v-else>
+         <AAlert
+diff --git a/app/src/views/preference/components/AuthSettings/TOTP.vue b/app/src/views/preference/components/AuthSettings/TOTP.vue
+--- a/app/src/views/preference/components/AuthSettings/TOTP.vue
++++ b/app/src/views/preference/components/AuthSettings/TOTP.vue
+@@ -23,6 +23,7 @@
+ const generatedUrl = ref('')
+ const secret = ref('')
+ const passcode = ref('')
++const password = ref('')
+ const refOtp = useTemplateRef('refOtp')
+ 
+ function clickEnable2FA() {
+@@ -34,13 +35,21 @@ function generateSecret() {
+   otp.generate_secret().then(r => {
+     secret.value = r.secret
+     generatedUrl.value = r.url
++    password.value = ''
+     refOtp.value?.clearInput()
+   })
+ }
+ 
+ function enroll(code: string) {
+-  otp.enroll_otp(secret.value, code).then(r => {
++  if (!password.value) {
++    message.error($gettext('Please enter your current password'))
++    refOtp.value?.clearInput()
++    return
++  }
++
++  otp.enroll_otp(secret.value, code, password.value).then(r => {
+     enrolling.value = false
++    password.value = ''
+     recoveryCodes.value = r.codes
+     emit('refresh')
+     message.success($gettext('Enable 2FA successfully'))
+@@ -118,6 +127,14 @@ function reset2FA() {
+         </div>
+ 
+         <div>
++          <AForm layout="vertical">
++            <AFormItem :label="$gettext('Current Password')">
++              <AInputPassword
++                v-model:value="password"
++                autocomplete="current-password"
++              />
++            </AFormItem>
++          </AForm>
+           <p>{{ $gettext('Input the code from the app:') }}</p>
+           <OTPInput
+             ref="refOtp"
+diff --git a/app/src/views/site/site_edit/components/Cert/ObtainCert.vue b/app/src/views/site/site_edit/components/Cert/ObtainCert.vue
+--- a/app/src/views/site/site_edit/components/Cert/ObtainCert.vue
++++ b/app/src/views/site/site_edit/components/Cert/ObtainCert.vue
+@@ -64,6 +64,8 @@ function issueCert() {
+     data.value.key_type,
+   ).then(resolveCert).catch(() => {
+     // The live log already shows the issuance failure details.
++    modalClosable.value = true
++    issuingCert.value = false
+   })
+ }
+ 
+diff --git a/app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue b/app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue
+--- a/app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue
++++ b/app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue
+@@ -2,6 +2,7 @@
+ import type { Ref } from 'vue'
+ import type { AutoCertOptions } from '@/api/auto_cert'
+ import type { CertificateResult } from '@/api/cert'
++import use2FAModal from '@/components/TwoFA/use2FAModal'
+ import { useWebSocket } from '@/lib/websocket'
+ import { useSiteEditorStore } from '../SiteEditor/store'
+ 
+@@ -14,6 +15,7 @@
+ 
+ const editorStore = useSiteEditorStore()
+ const { issuingCert } = storeToRefs(editorStore)
++const otpModal = use2FAModal()
+ 
+ const progressStrokeColor = {
+   from: '#108ee9',
+@@ -36,6 +38,8 @@ function log(msg: string) {
+ }
+ 
+ async function issue_cert(config_name: string, server_name: string[], key_type: string) {
++  const secureSessionId = await otpModal.open()
++
+   return new Promise<CertificateResult>((resolve, reject) => {
+     progressStatus.value = 'active'
+     modalClosable.value = false
+@@ -45,7 +49,9 @@ async
+ 
+     log($gettext('Getting the certificate, please wait...'))
+ 
+-    const { ws } = useWebSocket(`/api/domain/${config_name}/cert`, false)
++    const { ws } = useWebSocket(`/api/domain/${config_name}/cert`, false, undefined, {
++      'X-Secure-Session-ID': secureSessionId,
++    })
+     const socket = ws.value!
+ 
+     socket.onopen = () => {
+diff --git a/internal/backup/auto_backup.go b/internal/backup/auto_backup.go
+--- a/internal/backup/auto_backup.go
++++ b/internal/backup/auto_backup.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"fmt"
+ 	"os"
++	pathpkg "path"
+ 	"path/filepath"
+ 	"strings"
+ 	"time"
+@@ -150,14 +151,9 @@ func createEncryptedBackup(autoBackup *model.AutoBackup) (*ExecutionResult, erro
+ 	filename := fmt.Sprintf("%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+ 
+ 	// Determine output path based on storage type
+-	var outputPath string
+-	if autoBackup.StorageType == model.StorageTypeS3 {
+-		// For S3 storage, create temporary file
+-		tempDir := os.TempDir()
+-		outputPath = filepath.Join(tempDir, filename)
+-	} else {
+-		// For local storage, use the configured storage path
+-		outputPath = filepath.Join(autoBackup.StoragePath, filename)
++	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+ 	// Create backup using the main backup function
+@@ -207,14 +203,9 @@ func createCustomDirectoryBackup(autoBackup *model.AutoBackup) (*ExecutionResult
+ 	filename := fmt.Sprintf("custom_dir_%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+ 
+ 	// Determine output path based on storage type
+-	var outputPath string
+-	if autoBackup.StorageType == model.StorageTypeS3 {
+-		// For S3 storage, create temporary file
+-		tempDir := os.TempDir()
+-		outputPath = filepath.Join(tempDir, filename)
+-	} else {
+-		// For local storage, use the configured storage path
+-		outputPath = filepath.Join(autoBackup.StoragePath, filename)
++	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
++	if err != nil {
++		return nil, err
+ 	}
+ 
+ 	// Create unencrypted ZIP archive of the custom directory
+@@ -262,6 +253,113 @@ func writeKeyFile(keyPath, aesKey, aesIv string) error {
+ 	return nil
+ }
+ 
++func buildAutoBackupOutputPath(autoBackup *model.AutoBackup, filename string) (string, error) {
++	baseDir := autoBackup.StoragePath
++	if autoBackup.StorageType == model.StorageTypeS3 {
++		baseDir = os.TempDir()
++	}
++
++	return resolveAutoBackupOutputPath(baseDir, filename)
++}
++
++func resolveAutoBackupOutputPath(baseDir, filename string) (string, error) {
++	if strings.TrimSpace(baseDir) == "" {
++		return "", cosy.WrapErrorWithParams(ErrInvalidPath, "storage path cannot be empty")
++	}
++
++	if err := validateAutoBackupFilename(filename); err != nil {
++		return "", err
++	}
++
++	cleanBaseDir := filepath.Clean(baseDir)
++	outputPath := filepath.Join(cleanBaseDir, filename)
++
++	baseDirAbs, err := filepath.Abs(cleanBaseDir)
++	if err != nil {
++		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve storage path %s: %v", baseDir, err))
++	}
++
++	outputPathAbs, err := filepath.Abs(outputPath)
++	if err != nil {
++		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve backup path %s: %v", outputPath, err))
++	}
++
++	if !isPathInsideBaseDir(baseDirAbs, outputPathAbs) {
++		return "", cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename,
++			fmt.Sprintf("backup path %s is outside storage path %s", outputPathAbs, baseDirAbs))
++	}
++
++	return outputPath, nil
++}
++
++func validateAutoBackupName(name string) error {
++	filenamePart := strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
++	if filenamePart == "" {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "name cannot be empty")
++	}
++
++	return validateAutoBackupFilename(filenamePart)
++}
++
++func validateAutoBackupFilename(filename string) error {
++	if strings.TrimSpace(filename) == "" {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be empty")
++	}
++	if filename == "." {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be current directory")
++	}
++	if filename != strings.TrimSpace(filename) {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains leading or trailing whitespace")
++	}
++	if strings.Contains(filename, "\x00") {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains null byte")
++	}
++	if filepath.IsAbs(filename) || pathpkg.IsAbs(filename) {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be relative")
++	}
++	if hasWindowsDrivePrefix(filename) {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows drive prefix")
++	}
++	if strings.HasPrefix(filename, `\\`) {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows UNC prefix")
++	}
++	if strings.ContainsAny(filename, `/\`) {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain path separators")
++	}
++	if strings.Contains(filename, "..") {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain directory traversal")
++	}
++	if filepath.Clean(filename) != filename || pathpkg.Clean(filename) != filename {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename changes after cleaning")
++	}
++	if filepath.Base(filename) != filename || pathpkg.Base(filename) != filename {
++		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be a base name")
++	}
++
++	return nil
++}
++
++func hasWindowsDrivePrefix(value string) bool {
++	if len(value) < 2 || value[1] != ':' {
++		return false
++	}
++
++	first := value[0]
++	return (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
++}
++
++func isPathInsideBaseDir(baseDir, targetPath string) bool {
++	relPath, err := filepath.Rel(baseDir, targetPath)
++	if err != nil {
++		return false
++	}
++
++	return relPath != "." &&
++		!filepath.IsAbs(relPath) &&
++		relPath != ".." &&
++		!strings.HasPrefix(relPath, ".."+string(os.PathSeparator))
++}
++
+ // updateBackupStatus updates the backup status in the database.
+ // This function provides a centralized way to update backup execution status.
+ //
+@@ -436,6 +534,12 @@ func cleanupLocalBackupFiles(result *ExecutionResult) error {
+ // Returns:
+ //   - error: CosyError if validation fails, nil if configuration is valid
+ func ValidateAutoBackupConfig(config *model.AutoBackup) error {
++	if config.Name != "" {
++		if err := validateAutoBackupName(config.Name); err != nil {
++			return err
++		}
++	}
++
+ 	// Validate backup path for custom directory backup type
+ 	if config.BackupType == model.BackupTypeCustomDir {
+ 		if config.BackupPath == "" {
+diff --git a/internal/backup/errors.go b/internal/backup/errors.go
+--- a/internal/backup/errors.go
++++ b/internal/backup/errors.go
+@@ -84,6 +84,7 @@
+ 	ErrAutoBackupWriteFile          = e.New(4907, "Failed to write backup file: {0}")
+ 	ErrAutoBackupWriteKeyFile       = e.New(4908, "Failed to write security key file: {0}")
+ 	ErrAutoBackupS3Upload           = e.New(4909, "S3 upload failed: {0}")
++	ErrAutoBackupInvalidFilename    = e.New(4917, "Invalid auto backup filename: {0}")
+ 
+ 	ErrInvalidPath            = e.New(4910, "Invalid path: {0}")
+ 	ErrPathNotInGrantedAccess = e.New(4911, "Path not in granted access paths: {0}. Add it to [backup] GrantedAccessPath in app.ini and restart.")
+diff --git a/internal/config/validation.go b/internal/config/validation.go
+--- a/internal/config/validation.go
++++ b/internal/config/validation.go
+@@ -1,7 +1,6 @@
+ package config
+ 
+ import (
+-	"bytes"
+ 	"path/filepath"
+ 	"strings"
+ 	"unicode"
+@@ -145,6 +144,8 @@
+ 	"js_set":                            {},
+ 	"js_shared_dict_zone":               {},
+ 	"js_var":                            {},
++	"lua_package_cpath":                 {},
++	"lua_package_path":                  {},
+ 	"perl":                              {},
+ 	"perl_modules":                      {},
+ 	"perl_require":                      {},
+@@ -157,6 +158,24 @@
+ 	"ngx_http_perl_module.so",
+ }
+ 
++type nginxConfigTokenKind int
++
++const (
++	nginxConfigTokenWord nginxConfigTokenKind = iota
++	nginxConfigTokenSymbol
++)
++
++type nginxConfigToken struct {
++	kind   nginxConfigTokenKind
++	value  string
++	symbol rune
++}
++
++type nginxConfigLexer struct {
++	content []byte
++	offset  int
++}
++
+ func ValidateConfigFile(path string, content string) error {
+ 	if err := ValidateConfigFilename(path); err != nil {
+ 		return err
+@@ -246,66 +265,167 @@ func ValidateConfigContentBytes(content []byte) error {
+ }
+ 
+ func ValidateConfigDirectives(content []byte) error {
+-	for _, line := range bytes.Split(content, []byte("\n")) {
+-		trimmed := strings.TrimSpace(string(line))
+-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
++	lexer := &nginxConfigLexer{content: content}
++	statement := make([]string, 0, 4)
++
++	for {
++		token, ok := lexer.nextToken()
++		if !ok {
++			return validateConfigStatement(statement)
++		}
++
++		if token.kind == nginxConfigTokenWord {
++			statement = append(statement, token.value)
+ 			continue
+ 		}
+ 
+-		directive := firstDirectiveToken(trimmed)
+-		if directive == "" {
++		switch token.symbol {
++		case ';', '{':
++			if err := validateConfigStatement(statement); err != nil {
++				return err
++			}
++			statement = statement[:0]
++		case '}':
++			statement = statement[:0]
++		}
++	}
++}
++
++func validateConfigStatement(statement []string) error {
++	if len(statement) == 0 {
++		return nil
++	}
++
++	directive := strings.ToLower(statement[0])
++	if directive == "" {
++		return nil
++	}
++
++	if directive == "user" && configuresRootWorkers(statement) {
++		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "user root")
++	}
++
++	if directive == "load_module" && loadsRestrictedDynamicModule(statement) {
++		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "load_module")
++	}
++
++	if isBlockedConfigDirective(directive) {
++		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, directive)
++	}
++
++	return nil
++}
++
++func (lexer *nginxConfigLexer) nextToken() (nginxConfigToken, bool) {
++	for lexer.offset < len(lexer.content) {
++		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
++		if unicode.IsSpace(r) {
++			lexer.offset += size
+ 			continue
+ 		}
+ 
+-		if directive == "user" && configuresRootWorkers(trimmed) {
+-			return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "user root")
++		if r == '#' {
++			lexer.skipComment()
++			continue
+ 		}
+ 
+-		if directive == "load_module" && loadsRestrictedDynamicModule(trimmed) {
+-			return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "load_module")
++		if r == ';' || r == '{' || r == '}' {
++			lexer.offset += size
++			return nginxConfigToken{kind: nginxConfigTokenSymbol, symbol: r}, true
+ 		}
+ 
+-		if _, blocked := blockedConfigDirectives[directive]; blocked {
+-			return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, directive)
++		if r == '"' || r == '\'' {
++			return lexer.readQuotedToken(r, size), true
+ 		}
++
++		return lexer.readUnquotedToken(), true
+ 	}
+ 
+-	return nil
++	return nginxConfigToken{}, false
++}
++
++func (lexer *nginxConfigLexer) skipComment() {
++	for lexer.offset < len(lexer.content) {
++		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
++		lexer.offset += size
++		if r == '\n' || r == '\r' {
++			return
++		}
++	}
++}
++
++func (lexer *nginxConfigLexer) readQuotedToken(quote rune, quoteSize int) nginxConfigToken {
++	var builder strings.Builder
++	lexer.offset += quoteSize
++
++	for lexer.offset < len(lexer.content) {
++		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
++		lexer.offset += size
++
++		if r == quote {
++			break
++		}
++
++		if r == '\\' && lexer.offset < len(lexer.content) {
++			escaped, escapedSize := utf8.DecodeRune(lexer.content[lexer.offset:])
++			lexer.offset += escapedSize
++			builder.WriteRune(escaped)
++			continue
++		}
++
++		builder.WriteRune(r)
++	}
++
++	return nginxConfigToken{kind: nginxConfigTokenWord, value: builder.String()}
+ }
+ 
+-func firstDirectiveToken(line string) string {
+-	end := 0
+-	for end < len(line) {
+-		ch := line[end]
+-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+-			end++
++func (lexer *nginxConfigLexer) readUnquotedToken() nginxConfigToken {
++	var builder strings.Builder
++
++	for lexer.offset < len(lexer.content) {
++		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
++		if unicode.IsSpace(r) || r == ';' || r == '{' || r == '}' || r == '#' {
++			break
++		}
++
++		lexer.offset += size
++		if r == '\\' && lexer.offset < len(lexer.content) {
++			escaped, escapedSize := utf8.DecodeRune(lexer.content[lexer.offset:])
++			lexer.offset += escapedSize
++			builder.WriteRune(escaped)
+ 			continue
+ 		}
+-		break
++
++		builder.WriteRune(r)
+ 	}
+ 
+-	if end == 0 {
+-		return ""
++	return nginxConfigToken{kind: nginxConfigTokenWord, value: builder.String()}
++}
++
++func isBlockedConfigDirective(directive string) bool {
++	if strings.HasPrefix(directive, "js_") || strings.HasPrefix(directive, "perl_") {
++		return true
+ 	}
+ 
+-	return strings.ToLower(line[:end])
++	_, blocked := blockedConfigDirectives[directive]
++	return blocked
+ }
+ 
+-func configuresRootWorkers(line string) bool {
+-	fields := strings.Fields(line)
+-	if len(fields) < 2 {
++func configuresRootWorkers(statement []string) bool {
++	if len(statement) < 2 {
+ 		return false
+ 	}
+ 
+-	userValue := strings.Trim(fields[1], ";\"'")
+-	return strings.EqualFold(userValue, "root")
++	return strings.EqualFold(statement[1], "root")
+ }
+ 
+-func loadsRestrictedDynamicModule(line string) bool {
+-	lowerLine := strings.ToLower(line)
+-	for _, moduleName := range blockedDynamicModules {
+-		if strings.Contains(lowerLine, moduleName) {
+-			return true
++func loadsRestrictedDynamicModule(statement []string) bool {
++	for _, token := range statement[1:] {
++		lowerToken := strings.ToLower(token)
++		for _, moduleName := range blockedDynamicModules {
++			if strings.Contains(lowerToken, strings.ToLower(moduleName)) {
++				return true
++			}
+ 		}
+ 	}
+ 
+diff --git a/internal/middleware/secure_session.go b/internal/middleware/secure_session.go
+--- a/internal/middleware/secure_session.go
++++ b/internal/middleware/secure_session.go
+@@ -57,7 +57,7 @@ func RequireSecureSession() gin.HandlerFunc {
+ 			return
+ 		}
+ 		cUser := u.(*model.User)
+-		if !cUser.EnabledOTP() {
++		if !userNeedsSecureSession(cUser) {
+ 			c.Next()
+ 			return
+ 		}
+@@ -82,3 +82,15 @@ func RequireSecureSession() gin.HandlerFunc {
+ 		})
+ 	}
+ }
++
++func userNeedsSecureSession(cUser *model.User) bool {
++	if cUser.EnabledOTP() || cUser.EnabledTwoFA {
++		return true
++	}
++
++	if cUser.ID == 0 || model.UseDB() == nil {
++		return false
++	}
++
++	return cUser.EnabledPasskey()
++}
+diff --git a/internal/user/cache.go b/internal/user/cache.go
+--- a/internal/user/cache.go
++++ b/internal/user/cache.go
+@@ -17,7 +17,7 @@
+ 	tokenCachePrefix      = "auth_token:"
+ 	shortTokenCachePrefix = "short_token:"
+ 	userCachePrefix       = "user:"
+-	
++
+ 	// Cache TTL
+ 	tokenCacheTTL = 24 * time.Hour
+ )
+@@ -44,7 +44,7 @@ type UserCacheData struct {
+ // InitTokenCache loads all active tokens into cache on startup
+ func InitTokenCache(ctx context.Context) {
+ 	logger.Info("Initializing token cache...")
+-	
++
+ 	q := query.AuthToken
+ 	authTokens, err := q.Where(q.ExpiredAt.Gte(time.Now().Unix())).Find()
+ 	if err != nil {
+@@ -76,7 +76,7 @@ func InitTokenCache(ctx context.Context) {
+ 			shortTokenKey := shortTokenCachePrefix + authToken.ShortToken
+ 			cache.Set(shortTokenKey, cacheData, tokenCacheTTL)
+ 		}
+-		
++
+ 		loaded++
+ 	}
+ 
+@@ -189,7 +189,7 @@ func CacheUser(user *model.User) {
+ 		User:     user,
+ 		CachedAt: time.Now(),
+ 	}
+-	
++
+ 	cache.Set(userKey, cacheData, tokenCacheTTL)
+ }
+ 
+@@ -232,10 +232,29 @@ func InvalidateTokenCache(token string) {
+ 			cache.Del(shortTokenCachePrefix + tokenData.ShortToken)
+ 		}
+ 	}
+-	
++
+ 	cache.Del(tokenKey)
+ }
+ 
++// InvalidateShortTokenCache removes short token data from cache.
++func InvalidateShortTokenCache(shortToken string) {
++	if shortToken == "" {
++		return
++	}
++
++	cacheMutex.Lock()
++	defer cacheMutex.Unlock()
++
++	shortTokenKey := shortTokenCachePrefix + shortToken
++	if data, found := cache.Get(shortTokenKey); found {
++		if tokenData, ok := data.(*TokenCacheData); ok && tokenData.Token != "" {
++			cache.Del(tokenCachePrefix + tokenData.Token)
++		}
++	}
++
++	cache.Del(shortTokenKey)
++}
++
+ // InvalidateUserCache removes user from cache
+ func InvalidateUserCache(userID uint64) {
+ 	cacheMutex.Lock()
+@@ -251,10 +270,10 @@ func ClearExpiredTokens() {
+ 	defer cacheMutex.Unlock()
+ 
+ 	now := time.Now().Unix()
+-	
++
+ 	// Note: ristretto doesn't provide a way to iterate over all keys
+ 	// Expired tokens will be removed when accessed via GetCachedTokenData/GetCachedShortTokenData
+ 	// or when the cache reaches capacity limits
+-	
++
+ 	logger.Debug(fmt.Sprintf("Cache cleanup completed at %d", now))
+-}
+\ No newline at end of file
++}
+diff --git a/internal/user/user.go b/internal/user/user.go
+--- a/internal/user/user.go
++++ b/internal/user/user.go
+@@ -32,6 +32,10 @@ func GetUser(name string) (user *model.User, err error) {
+ }
+ 
+ func DeleteToken(token string) {
++	if token == "" {
++		return
++	}
++
+ 	// Remove from cache first
+ 	InvalidateTokenCache(token)
+ 
+@@ -40,6 +44,23 @@ func DeleteToken(token string) {
+ 	_, _ = q.Where(q.Token.Eq(token)).Delete()
+ }
+ 
++func DeleteShortToken(shortToken string) {
++	if shortToken == "" {
++		return
++	}
++
++	InvalidateShortTokenCache(shortToken)
++
++	db := model.UseDB()
++	if db == nil {
++		return
++	}
++
++	if err := db.Where("short_token = ?", shortToken).Delete(&model.AuthToken{}).Error; err != nil {
++		logger.Error(err)
++	}
++}
++
+ func DeleteUserTokens(userID uint64) {
+ 	if userID == 0 {
+ 		return
+@@ -62,6 +83,9 @@ func DeleteUserTokens(userID uint64) {
+ 		if authToken.Token != "" {
+ 			InvalidateTokenCache(authToken.Token)
+ 		}
++		if authToken.ShortToken != "" {
++			InvalidateShortTokenCache(authToken.ShortToken)
++		}
+ 	}
+ 
+ 	if err := db.Where("user_id = ?", userID).Delete(&model.AuthToken{}).Error; err != nil {
+@@ -134,7 +158,11 @@ func GetTokenUserByShortToken(shortToken string) (*model.User, bool) {
+ 	}
+ 
+ 	if authToken.ExpiredAt < time.Now().Unix() {
+-		DeleteToken(authToken.Token)
++		if authToken.Token != "" {
++			DeleteToken(authToken.Token)
++		} else {
++			DeleteShortToken(authToken.ShortToken)
++		}
+ 		return nil, false
+ 	}
+ 
+diff --git a/mcp/config/config_add.go b/mcp/config/config_add.go
+--- a/mcp/config/config_add.go
++++ b/mcp/config/config_add.go
+@@ -64,6 +64,11 @@ func handleNginxConfigAdd(ctx context.Context, request mcpgo.CallToolRequest) (*
+ 		return nil, err
+ 	}
+ 
++	err = config.ValidateConfigFile(path, content)
++	if err != nil {
++		return nil, err
++	}
++
+ 	if !overwrite && helper.FileExists(path) {
+ 		return nil, ErrFileAlreadyExists
+ 	}
+diff --git a/mcp/router.go b/mcp/router.go
+--- a/mcp/router.go
++++ b/mcp/router.go
+@@ -1,18 +1,103 @@
+ package mcp
+ 
+ import (
+-	"github.com/0xJacky/Nginx-UI/internal/mcp"
++	"bytes"
++	"encoding/json"
++	"io"
++
++	internalmcp "github.com/0xJacky/Nginx-UI/internal/mcp"
+ 	"github.com/0xJacky/Nginx-UI/internal/middleware"
+ 	"github.com/gin-gonic/gin"
+ )
+ 
++var sensitiveMCPTools = map[string]struct{}{
++	"nginx_config_add":    {},
++	"nginx_config_enable": {},
++	"nginx_config_mkdir":  {},
++	"nginx_config_modify": {},
++	"nginx_config_rename": {},
++	"reload_nginx":        {},
++	"restart_nginx":       {},
++}
++
++type mcpToolCallProbe struct {
++	Method string `json:"method"`
++	Params struct {
++		Name string `json:"name"`
++	} `json:"params"`
++}
++
+ func InitRouter(r *gin.Engine) {
+-	r.Any("/mcp", middleware.IPWhiteList(), middleware.AuthRequired(),
++	r.Any("/mcp", middleware.IPWhiteList(), middleware.AuthRequired(), requireSecureSessionForSensitiveMCPTools(),
+ 		func(c *gin.Context) {
+-			mcp.ServeHTTP(c)
++			internalmcp.ServeHTTP(c)
+ 		})
+-	r.Any("/mcp_message", middleware.IPWhiteList(), middleware.AuthRequired(),
++	r.Any("/mcp_message", middleware.IPWhiteList(), middleware.AuthRequired(), requireSecureSessionForSensitiveMCPTools(),
+ 		func(c *gin.Context) {
+-			mcp.ServeHTTP(c)
++			internalmcp.ServeHTTP(c)
+ 		})
+ }
++
++func requireSecureSessionForSensitiveMCPTools() gin.HandlerFunc {
++	requireSecureSession := middleware.RequireSecureSession()
++
++	return func(c *gin.Context) {
++		if c.Request.Body == nil {
++			c.Next()
++			return
++		}
++
++		body, err := io.ReadAll(c.Request.Body)
++		if err != nil {
++			c.AbortWithStatusJSON(400, gin.H{
++				"message": "Failed to read request body",
++			})
++			return
++		}
++		c.Request.Body = io.NopCloser(bytes.NewReader(body))
++
++		if !mcpRequestNeedsSecureSession(body) {
++			c.Next()
++			return
++		}
++
++		requireSecureSession(c)
++	}
++}
++
++func mcpRequestNeedsSecureSession(body []byte) bool {
++	body = bytes.TrimSpace(body)
++	if len(body) == 0 {
++		return false
++	}
++
++	if body[0] == '[' {
++		var messages []mcpToolCallProbe
++		if err := json.Unmarshal(body, &messages); err != nil {
++			return false
++		}
++
++		for _, message := range messages {
++			if mcpMessageNeedsSecureSession(message) {
++				return true
++			}
++		}
++		return false
++	}
++
++	var message mcpToolCallProbe
++	if err := json.Unmarshal(body, &message); err != nil {
++		return false
++	}
++
++	return mcpMessageNeedsSecureSession(message)
++}
++
++func mcpMessageNeedsSecureSession(message mcpToolCallProbe) bool {
++	if message.Method != "tools/call" {
++		return false
++	}
++
++	_, ok := sensitiveMCPTools[message.Params.Name]
++	return ok
++}
+
+===== api/backup/router.go:6-12 =====
+)
+
+func InitRouter(r *gin.RouterGroup) {
+	r.GET("/backup", middleware.AuthRequired(), middleware.RequireSecureSession(), CreateBackup)
+	r.POST("/restore", middleware.AuthRequired(), middleware.RequireSecureSession(), middleware.EncryptedForm(), RestoreBackup)
+}
+
+
+===== api/backup/router.go:16-28 =====
+
+func InitAutoBackupRouter(r *gin.RouterGroup) {
+	r.GET("/auto_backup", GetAutoBackupList)
+	r.GET("/auto_backup/:id", GetAutoBackup)
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.POST("/auto_backup", CreateAutoBackup)
+		o.POST("/auto_backup/:id", ModifyAutoBackup)
+		o.DELETE("/auto_backup/:id", DestroyAutoBackup)
+		o.PATCH("/auto_backup/:id", RestoreAutoBackup)
+		o.POST("/auto_backup/test_s3", TestS3Connection)
+	}
+}
+
+===== api/certificate/router.go:1-56 =====
+package certificate
+
+import (
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/gin-gonic/gin"
+)
+
+func InitDNSCredentialRouter(r *gin.RouterGroup) {
+	r.GET("dns_credentials", GetDnsCredentialList)
+	r.GET("dns_credentials/:id", GetDnsCredential)
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.POST("dns_credentials", AddDnsCredential)
+		o.POST("dns_credentials/:id", EditDnsCredential)
+		o.DELETE("dns_credentials/:id", DeleteDnsCredential)
+	}
+}
+
+func InitCertificateRouter(r *gin.RouterGroup) {
+	r.GET("certs", GetCertList)
+	r.GET("certs/:id", GetCert)
+	r.GET("certificate/dns_providers", GetDNSProvidersList)
+	r.GET("certificate/dns_provider/:code", GetDNSProvider)
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.POST("certs", AddCert)
+		o.POST("certs/:id", ModifyCert)
+		o.DELETE("certs/:id", RemoveCert)
+		o.POST("cert_import", ImportExistingCert)
+		o.POST("cert_discover_new", DiscoverNewCerts)
+		o.PUT("cert_sync", SyncCertificate)
+		o.POST("self_signed_cert", GenerateSelfSignedCert)
+		o.POST("self_signed_cert/:id", ModifySelfSignedCert)
+	}
+}
+
+func InitCertificateWebSocketRouter(r *gin.RouterGroup) {
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.GET("domain/:name/cert", IssueCert)
+		o.GET("certs/:id/revoke", RevokeCert)
+	}
+}
+
+func InitAcmeUserRouter(r *gin.RouterGroup) {
+	r.GET("acme_users", GetAcmeUserList)
+	r.GET("acme_users/:id", GetAcmeUser)
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.POST("acme_users", CreateAcmeUser)
+		o.POST("acme_users/:id", ModifyAcmeUser)
+		o.POST("acme_users/:id/register", RegisterAcmeUser)
+		o.DELETE("acme_users/:id", DestroyAcmeUser)
+		o.PATCH("acme_users/:id", RecoverAcmeUser)
+	}
+}
+
+===== api/cluster/namespace.go:114-144 =====
+func ReloadNginx(c *gin.Context) {
+	var json struct {
+		NodeIDs []uint64 `json:"node_ids" binding:"required"`
+	}
+
+	if !cosy.BindAndValid(c, &json) {
+		return
+	}
+
+	go syncReload(json.NodeIDs)
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+	})
+}
+
+func RestartNginx(c *gin.Context) {
+	var json struct {
+		NodeIDs []uint64 `json:"node_ids" binding:"required"`
+	}
+
+	if !cosy.BindAndValid(c, &json) {
+		return
+	}
+
+	go syncRestart(json.NodeIDs)
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+	})
+}
+
+===== api/cluster/nginx.go:20-72 =====
+// syncReload handle reload nginx on remote nodes
+func syncReload(nodeIDs []uint64) {
+	if len(nodeIDs) == 0 {
+		return
+	}
+
+	n := query.Node
+	nodes, err := n.Where(n.ID.In(nodeIDs...)).Find()
+	if err != nil {
+		logger.Error("Failed to get nodes:", err)
+		return
+	}
+
+	wg := &sync.WaitGroup{}
+	wg.Add(len(nodes))
+
+	for _, node := range nodes {
+		go func(node *model.Node) {
+			defer func() {
+				if err := recover(); err != nil {
+					buf := make([]byte, 1024)
+					runtime.Stack(buf, false)
+					logger.Errorf("%s\n%s", err, buf)
+				}
+			}()
+			defer wg.Done()
+
+			client := resty.New()
+			client.SetBaseURL(node.URL)
+			resp, err := client.R().
+				SetHeader("X-Node-Secret", node.Token).
+				Post("/api/nginx/reload")
+			if err != nil {
+				notification.Error("Reload Remote Nginx Error", "", err.Error())
+				return
+			}
+			if resp.StatusCode() != http.StatusOK {
+				notification.Error("Reload Remote Nginx Error",
+					"Reload Nginx on %{node} failed, response: %{resp}", syncResult{
+						Node: node.Name,
+						Resp: resp.String(),
+					})
+				return
+			}
+			notification.Success("Reload Remote Nginx Success",
+				"Reload Nginx on %{node} successfully", syncResult{
+					Node: node.Name,
+				})
+		}(node)
+	}
+
+	wg.Wait()
+}
+
+===== api/cluster/node.go:51-80 =====
+func AddNode(c *gin.Context) {
+	cosy.Core[model.Node](c).SetValidRules(gin.H{
+		"name":    "required",
+		"url":     "required,url",
+		"token":   "required",
+		"enabled": "omitempty,boolean",
+	}).ExecutedHook(func(c *cosy.Ctx[model.Node]) {
+		cache.InvalidateNodeCache()
+		go analytic.RestartRetrieveNodesStatus()
+	}).Create()
+}
+
+func EditNode(c *gin.Context) {
+	cosy.Core[model.Node](c).SetValidRules(gin.H{
+		"name":    "required",
+		"url":     "required,url",
+		"token":   "required",
+		"enabled": "omitempty,boolean",
+	}).ExecutedHook(func(c *cosy.Ctx[model.Node]) {
+		cache.InvalidateNodeCache()
+		go analytic.RestartRetrieveNodesStatus()
+	}).Modify()
+}
+
+func DeleteNode(c *gin.Context) {
+	cosy.Core[model.Node](c).
+		ExecutedHook(func(c *cosy.Ctx[model.Node]) {
+			cache.InvalidateNodeCache()
+			go analytic.RestartRetrieveNodesStatus()
+		}).Destroy()
+
+===== api/cluster/router.go:1-27 =====
+package cluster
+
+import "github.com/gin-gonic/gin"
+
+func InitRouter(r *gin.RouterGroup) {
+	// Node
+	r.GET("nodes", GetNodeList)
+	r.POST("nodes/load_from_settings", LoadNodeFromSettings)
+	nodeGroup := r.Group("nodes")
+	{
+		nodeGroup.GET("/:id", GetNode)
+		nodeGroup.POST("", AddNode)
+		nodeGroup.POST("/:id", EditNode)
+		nodeGroup.DELETE("/:id", DeleteNode)
+	}
+
+	r.POST("nodes/reload_nginx", ReloadNginx)
+	r.POST("nodes/restart_nginx", RestartNginx)
+
+	r.GET("namespaces", GetNamespaceList)
+	r.GET("namespaces/:id", GetNamespace)
+	r.POST("namespaces", AddNamespace)
+	r.POST("namespaces/:id", ModifyNamespace)
+	r.DELETE("namespaces/:id", DeleteNamespace)
+	r.POST("namespaces/:id/recover", RecoverNamespace)
+	r.POST("namespaces/order", UpdateNamespacesOrder)
+}
+
+===== api/dns/router.go:1-10 =====
+package dns
+
+import (
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/gin-gonic/gin"
+
+	_ "github.com/0xJacky/Nginx-UI/internal/dns/providers/alidns"
+	_ "github.com/0xJacky/Nginx-UI/internal/dns/providers/cloudflare"
+	_ "github.com/0xJacky/Nginx-UI/internal/dns/providers/tencentcloud"
+)
+
+===== api/dns/router.go:12-36 =====
+func InitRouter(r *gin.RouterGroup) {
+	group := r.Group("/dns")
+	{
+		group.GET("/domains", ListDomains)
+		group.GET("/domains/:id", GetDomain)
+
+		group.GET("/domains/:id/records", ListRecords)
+
+		group.GET("/domains/:id/ddns", GetDDNSConfig)
+
+		group.GET("/ddns", ListDDNSConfig)
+
+		o := group.Group("", middleware.RequireSecureSession())
+		{
+			o.POST("/domains", CreateDomain)
+			o.POST("/domains/:id", UpdateDomain)
+			o.DELETE("/domains/:id", DeleteDomain)
+			o.POST("/domains/:id/records", CreateRecord)
+			o.PUT("/domains/:id/records/:record_id", UpdateRecord)
+			o.DELETE("/domains/:id/records/:record_id", DeleteRecord)
+			o.PUT("/domains/:id/ddns", UpdateDDNSConfig)
+			o.DELETE("/domains/:id/ddns", DeleteDDNSConfig)
+		}
+	}
+}
+
+===== api/nginx/router.go:1-39 =====
+package nginx
+
+import (
+	"github.com/0xJacky/Nginx-UI/api/nginx_log"
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/gin-gonic/gin"
+)
+
+func InitRouter(r *gin.RouterGroup) {
+	r.POST("ngx/build_config", BuildNginxConfig)
+	r.POST("ngx/tokenize_config", TokenizeNginxConfig)
+	r.POST("ngx/format_code", FormatNginxConfig)
+	r.POST("nginx/test", TestConfig)
+	r.POST("nginx/test_namespace", TestConfigWithNamespace)
+	r.GET("nginx/status", Status)
+	// Get detailed Nginx status information, including connection count, process information, etc. (Issue #850)
+	r.GET("nginx/detail_status", GetDetailStatus)
+	// Get stub_status module status
+	r.GET("nginx/stub_status", CheckStubStatus)
+	r.POST("nginx_log", nginx_log.GetNginxLogPage)
+	r.GET("nginx/directives", GetDirectives)
+
+	// Performance optimization endpoints
+	r.GET("nginx/performance", GetPerformanceSettings)
+
+	r.GET("nginx/modules", GetModules)
+
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.POST("nginx/reload", Reload)
+		o.POST("nginx/restart", Restart)
+		// Enable or disable stub_status module
+		o.POST("nginx/stub_status", ToggleStubStatus)
+		o.POST("nginx/performance", UpdatePerformanceSettings)
+		o.POST("nginx/modules/refresh", RefreshModulesCache)
+	}
+}
+
+func InitWebSocketRouter(r *gin.RouterGroup) {
+
+===== api/settings/router.go:8-16 =====
+func InitRouter(r *gin.RouterGroup) {
+	r.GET("settings/server/name", GetServerName)
+	r.GET("settings", GetSettings)
+	r.GET("settings/protected", middleware.RequireSecureSession(), GetProtectedSetting)
+	r.POST("settings", middleware.RequireSecureSession(), SaveSettings)
+
+	r.GET("settings/auth/banned_ips", GetBanLoginIP)
+	r.DELETE("settings/auth/banned_ip", middleware.RequireSecureSession(), RemoveBannedIP)
+}
+
+===== api/sites/router.go:8-50 =====
+func InitRouter(r *gin.RouterGroup) {
+	// Initialize WebSocket notifications for site checking
+	InitWebSocketNotifications()
+
+	r.GET("sites", GetSiteList)
+	r.GET("sites/:name", GetSite)
+
+	// site navigation endpoints
+	r.GET("site_navigation", GetSiteNavigation)
+	r.GET("site_navigation/status", GetSiteNavigationStatus)
+	r.GET("site_navigation/health_check/:id", GetHealthCheck)
+	r.POST("site_navigation/test_health_check/:id", TestHealthCheck)
+	r.GET("site_navigation_ws", SiteNavigationWebSocket)
+
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.PUT("sites", BatchUpdateSites)
+		o.POST("sites/:name/advance", DomainEditByAdvancedMode)
+		o.POST("auto_cert/:name", AddDomainToAutoCert)
+		o.DELETE("auto_cert/:name", RemoveDomainFromAutoCert)
+		o.POST("site_navigation/order", UpdateSiteOrder)
+		o.POST("site_navigation/health_check/:id", UpdateHealthCheck)
+
+		// batch enable sites
+		o.POST("sites/batch/enable", BatchEnableSites)
+		// batch disable sites
+		o.POST("sites/batch/disable", BatchDisableSites)
+		// rename site
+		o.POST("sites/:name/rename", RenameSite)
+		// enable site
+		o.POST("sites/:name/enable", EnableSite)
+		// disable site
+		o.POST("sites/:name/disable", DisableSite)
+		// save site
+		o.POST("sites/:name", SaveSite)
+		// delete site
+		o.DELETE("sites/:name", DeleteSite)
+		// duplicate site
+		o.POST("sites/:name/duplicate", DuplicateSite)
+		// enable maintenance mode for site
+		o.POST("sites/:name/maintenance", EnableMaintenanceSite)
+	}
+}
+
+===== api/streams/router.go:8-22 =====
+func InitRouter(r *gin.RouterGroup) {
+	r.GET("streams", GetStreams)
+	r.GET("streams/:name", GetStream)
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.PUT("streams", BatchUpdateStreams)
+		o.POST("streams/:name", SaveStream)
+		o.POST("streams/:name/rename", RenameStream)
+		o.POST("streams/:name/enable", EnableStream)
+		o.POST("streams/:name/disable", DisableStream)
+		o.DELETE("streams/:name", DeleteStream)
+		o.POST("streams/:name/duplicate", Duplicate)
+		o.POST("streams/:name/advance", AdvancedEdit)
+	}
+}
+
+===== api/terminal/router.go:1-10 =====
+package terminal
+
+import (
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/gin-gonic/gin"
+)
+
+func InitRouter(r *gin.RouterGroup) {
+	r.GET("pty", middleware.RequireSecureSession(), Pty)
+}
+
+===== api/user/casdoor.go:1-31 =====
+package user
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/0xJacky/Nginx-UI/internal/user"
+	"github.com/0xJacky/Nginx-UI/settings"
+	"github.com/casdoor/casdoor-go-sdk/casdoorsdk"
+	"github.com/gin-gonic/gin"
+	"github.com/uozi-tech/cosy"
+	cSettings "github.com/uozi-tech/cosy/settings"
+	"gorm.io/gorm"
+)
+
+const (
+	casdoorStateCookie = "casdoor_state"
+	casdoorStateMaxAge = 300
+)
+
+type CasdoorLoginUser struct {
+	Code  string `json:"code" binding:"required,max=255"`
+	State string `json:"state" binding:"required,max=255"`
+
+===== api/user/casdoor.go:34-172 =====
+func CasdoorCallback(c *gin.Context) {
+	var loginUser CasdoorLoginUser
+
+	ok := cosy.BindAndValid(c, &loginUser)
+	if !ok {
+		return
+	}
+
+	if !validateCasdoorState(c, loginUser.State) {
+		return
+	}
+
+	endpoint := settings.CasdoorSettings.Endpoint
+	clientId := settings.CasdoorSettings.ClientId
+	clientSecret := settings.CasdoorSettings.ClientSecret
+	certificatePath := settings.CasdoorSettings.CertificatePath
+	organization := settings.CasdoorSettings.Organization
+	application := settings.CasdoorSettings.Application
+	if endpoint == "" || clientId == "" || clientSecret == "" || certificatePath == "" ||
+		organization == "" || application == "" {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"message": "Casdoor is not configured",
+		})
+		return
+	}
+
+	certBytes, err := os.ReadFile(certificatePath)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	casdoorsdk.InitConfig(endpoint, clientId, clientSecret, string(certBytes), organization, application)
+
+	token, err := casdoorsdk.GetOAuthToken(loginUser.Code, loginUser.State)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	claims, err := casdoorsdk.ParseJwtToken(token.AccessToken)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	u, err := user.GetUser(claims.Name)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"message": "User not exist",
+			})
+		} else {
+			cosy.ErrHandler(c, err)
+		}
+		return
+	}
+
+	userToken, err := user.GenerateJWT(u)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	middleware.EnsureSecureSessionCookie(c)
+
+	c.JSON(http.StatusOK, LoginResponse{
+		Message:            "ok",
+		AccessTokenPayload: userToken,
+	})
+}
+
+func validateCasdoorState(c *gin.Context, loginState string) bool {
+	state, err := c.Cookie(casdoorStateCookie)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "State cookie not found",
+		})
+		return false
+	}
+
+	if !constantTimeStateEqual(state, loginState) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"message": "State mismatch",
+		})
+		return false
+	}
+
+	setCasdoorStateCookie(c, "", -1)
+	return true
+}
+
+func constantTimeStateEqual(expected, actual string) bool {
+	expectedHash := sha256.Sum256([]byte(expected))
+	actualHash := sha256.Sum256([]byte(actual))
+	return subtle.ConstantTimeCompare(expectedHash[:], actualHash[:]) == 1
+}
+
+func setCasdoorStateCookie(c *gin.Context, value string, maxAge int) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(casdoorStateCookie, value, maxAge, "/", "", cSettings.ServerSettings.EnableHTTPS, true)
+}
+
+func GetCasdoorUri(c *gin.Context) {
+	clientId := settings.CasdoorSettings.ClientId
+	redirectUri := settings.CasdoorSettings.RedirectUri
+	application := settings.CasdoorSettings.Application
+
+	endpoint := settings.CasdoorSettings.Endpoint
+	// feature request #603
+	if settings.CasdoorSettings.ExternalUrl != "" {
+		endpoint = settings.CasdoorSettings.ExternalUrl
+	}
+
+	if endpoint == "" || clientId == "" || redirectUri == "" || application == "" {
+		c.JSON(http.StatusOK, gin.H{
+			"uri": "",
+		})
+		return
+	}
+
+	b := make([]byte, 16)
+	_, err := rand.Read(b)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	state := "nginx-ui-casdoor_" + hex.EncodeToString(b)
+	setCasdoorStateCookie(c, state, casdoorStateMaxAge)
+
+	encodedRedirectUri := url.QueryEscape(redirectUri)
+
+	c.JSON(http.StatusOK, gin.H{
+		"uri": fmt.Sprintf(
+			"%s/login/oauth/authorize?client_id=%s&response_type=code&redirect_uri=%s&state=%s&scope=read",
+			endpoint, clientId, encodedRedirectUri, state),
+	})
+}
+
+===== api/user/current_user.go:11-28 =====
+	"golang.org/x/crypto/bcrypt"
+)
+
+func verifyCurrentPassword(c *gin.Context, password string) bool {
+	user := api.CurrentUser(c)
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": "Current password is invalid",
+		})
+		return false
+	}
+
+	return true
+}
+
+func GetCurrentUser(c *gin.Context) {
+	user := api.CurrentUser(c)
+	c.JSON(http.StatusOK, user)
+
+===== api/user/current_user.go:54-90 =====
+func UpdateCurrentUserPassword(c *gin.Context) {
+	var json struct {
+		OldPassword string `json:"old_password" binding:"required"`
+		NewPassword string `json:"new_password" binding:"required"`
+	}
+
+	if !cosy.BindAndValid(c, &json) {
+		return
+	}
+
+	user := api.CurrentUser(c)
+	if !verifyCurrentPassword(c, json.OldPassword) {
+		return
+	}
+
+	user.Password = json.NewPassword
+
+	pwdBytes, err := bcrypt.GenerateFromPassword([]byte(user.Password), bcrypt.DefaultCost)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	db := cosy.UseDB(c)
+	err = db.Where("id = ?", user.ID).Updates(&model.User{
+		Password: string(pwdBytes),
+	}).Error
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	internalUser.DeleteUserTokens(user.ID)
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+	})
+}
+
+===== api/user/otp.go:45-112 =====
+func EnrollTOTP(c *gin.Context) {
+	cUser := api.CurrentUser(c)
+	if cUser.EnabledOTP() {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "User already enrolled",
+		})
+		return
+	}
+
+	if settings.NodeSettings.Demo {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "This feature is disabled in demo mode",
+		})
+		return
+	}
+
+	var twoFA struct {
+		Secret   string `json:"secret" binding:"required"`
+		Passcode string `json:"passcode" binding:"required"`
+		Password string `json:"password" binding:"required"`
+	}
+	if !cosy.BindAndValid(c, &twoFA) {
+		return
+	}
+
+	if !verifyCurrentPassword(c, twoFA.Password) {
+		return
+	}
+
+	if ok := totp.Validate(twoFA.Passcode, twoFA.Secret); !ok {
+		c.JSON(http.StatusNotAcceptable, gin.H{
+			"message": "Invalid passcode",
+		})
+		return
+	}
+
+	ciphertext, err := crypto.AesEncrypt([]byte(twoFA.Secret))
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	u := query.User
+	_, err = u.Where(u.ID.Eq(cUser.ID)).Update(u.OTPSecret, ciphertext)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	t := time.Now().Unix()
+	codes, err := generateRecoveryCodes(16)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	recoveryCodes := model.RecoveryCodes{Codes: codes, LastViewed: &t}
+	cUser.RecoveryCodes = recoveryCodes
+	_, err = u.Where(u.ID.Eq(cUser.ID)).Updates(cUser)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, RecoveryCodesResponse{
+		Message:       "ok",
+		RecoveryCodes: recoveryCodes,
+	})
+}
+
+===== api/user/passkey.go:1-30 =====
+package user
+
+import (
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/0xJacky/Nginx-UI/api"
+	"github.com/0xJacky/Nginx-UI/internal/cache"
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/0xJacky/Nginx-UI/internal/passkey"
+	"github.com/0xJacky/Nginx-UI/internal/user"
+	"github.com/0xJacky/Nginx-UI/model"
+	"github.com/0xJacky/Nginx-UI/query"
+	"github.com/gin-gonic/gin"
+	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
+	"github.com/spf13/cast"
+	"github.com/uozi-tech/cosy"
+	"github.com/uozi-tech/cosy/logger"
+	"gorm.io/gorm"
+)
+
+const passkeyTimeout = 30 * time.Second
+const currentPasswordHeader = "X-Current-Password"
+
+func buildCachePasskeyRegKey(id uint64) string {
+	return fmt.Sprintf("passkey-reg-%d", id)
+
+===== api/user/passkey.go:37-56 =====
+}
+
+func BeginPasskeyRegistration(c *gin.Context) {
+	if !verifyCurrentPassword(c, c.GetHeader(currentPasswordHeader)) {
+		return
+	}
+
+	u := api.CurrentUser(c)
+
+	webauthnInstance := passkey.GetInstance()
+
+	options, sessionData, err := webauthnInstance.BeginRegistration(u)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	cache.Set(buildCachePasskeyRegKey(u.ID), sessionData, passkeyTimeout)
+
+	c.JSON(http.StatusOK, options.Response)
+}
+
+===== api/user/router.go:28-56 =====
+func InitUserRouter(r *gin.RouterGroup) {
+	r.GET("/2fa_status", Get2FAStatus)
+	r.GET("/2fa_secure_session/status", SecureSessionStatus)
+	r.POST("/2fa_secure_session/otp", Start2FASecureSessionByOTP)
+	r.GET("/2fa_secure_session/passkey", BeginStart2FASecureSessionByPasskey)
+	r.POST("/2fa_secure_session/passkey", FinishStart2FASecureSessionByPasskey)
+
+	r.GET("/passkeys", GetPasskeyList)
+
+	o := r.Group("", middleware.RequireSecureSession())
+	{
+		o.GET("/otp_secret", GenerateTOTP)
+		o.POST("/otp_enroll", EnrollTOTP)
+		o.GET("/otp_reset", ResetOTP)
+
+		o.GET("/begin_passkey_register", BeginPasskeyRegistration)
+		o.POST("/finish_passkey_register", FinishPasskeyRegistration)
+		o.POST("/passkeys/:id", UpdatePasskey)
+		o.DELETE("/passkeys/:id", DeletePasskey)
+
+		o.GET("/recovery_codes", ViewRecoveryCodes)
+		o.GET("/recovery_codes_generate", GenerateRecoveryCodes)
+	}
+
+	r.GET("/user", GetCurrentUser)
+	r.POST("/user", middleware.RequireSecureSession(), UpdateCurrentUser)
+	r.POST("/user/password", middleware.RequireSecureSession(), UpdateCurrentUserPassword)
+	r.POST("/user/language", UpdateCurrentUserLanguage)
+}
+
+===== api/user/user.go:1-12 =====
+package user
+
+import (
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/0xJacky/Nginx-UI/internal/user"
+	"github.com/0xJacky/Nginx-UI/model"
+	"github.com/0xJacky/Nginx-UI/settings"
+	"github.com/gin-gonic/gin"
+	"github.com/spf13/cast"
+	"github.com/uozi-tech/cosy"
+	"golang.org/x/crypto/bcrypt"
+)
+
+===== api/user/user.go:32-74 =====
+func InitManageUserRouter(g *gin.RouterGroup) {
+	c := cosy.Api[model.User]("users")
+
+	c.CreateHook(func(c *cosy.Ctx[model.User]) {
+		c.BeforeDecodeHook(encryptPassword)
+	})
+
+	c.ModifyHook(func(c *cosy.Ctx[model.User]) {
+		c.BeforeDecodeHook(func(ctx *cosy.Ctx[model.User]) {
+			if settings.NodeSettings.Demo && ctx.ID == 1 {
+				ctx.AbortWithError(user.ErrChangeInitUserPwdInDemo)
+			}
+		})
+		c.BeforeDecodeHook(encryptPassword)
+		c.ExecutedHook(func(ctx *cosy.Ctx[model.User]) {
+			user.InvalidateUserCache(ctx.ID)
+
+			if ctx.Payload["password"] != nil {
+				user.DeleteUserTokens(ctx.ID)
+				return
+			}
+
+			if status, ok := ctx.Payload["status"]; ok && !cast.ToBool(status) {
+				user.DeleteUserTokens(ctx.ID)
+			}
+		})
+	})
+
+	c.DestroyHook(func(c *cosy.Ctx[model.User]) {
+		c.BeforeExecuteHook(func(ctx *cosy.Ctx[model.User]) {
+			if ctx.ID == 1 {
+				ctx.AbortWithError(user.ErrCannotRemoveInitUser)
+			}
+		})
+	})
+
+	c.BeforeCreate(middleware.RequireSecureSession())
+	c.BeforeModify(middleware.RequireSecureSession())
+	c.BeforeDestroy(middleware.RequireSecureSession())
+	c.BeforeRecover(middleware.RequireSecureSession())
+
+	c.InitRouter(g)
+}
+
+===== app/src/api/otp.ts:10-17 =====
+  generate_secret(): Promise<OTPGenerateSecretResponse> {
+    return http.get('/otp_secret')
+  },
+  enroll_otp(secret: string, passcode: string, password: string): Promise<RecoveryCodesResponse> {
+    return http.post('/otp_enroll', { secret, passcode, password })
+  },
+  reset() {
+    return http.get('/otp_reset')
+
+===== app/src/api/passkey.ts:9-20 =====
+}
+
+const passkey = {
+  begin_registration(password: string) {
+    return http.get('/begin_passkey_register', {
+      headers: {
+        'X-Current-Password': password,
+      },
+    })
+  },
+  finish_registration(attestationResponse: RegistrationResponseJSON, passkeyName: string) {
+    return http.post('/finish_passkey_register', attestationResponse, {
+
+===== app/src/views/certificate/components/RemoveCert.vue:1-29 =====
+<script setup lang="ts">
+import type { Cert } from '@/api/cert'
+import cert from '@/api/cert'
+import use2FAModal from '@/components/TwoFA/use2FAModal'
+import { AutoCertState } from '@/constants'
+import { useWebSocket } from '@/lib/websocket'
+
+const props = defineProps<{
+  id: number
+  disabled?: boolean
+  certificate?: Cert // Certificate full information
+}>()
+
+const emit = defineEmits(['removed'])
+
+const { message } = App.useApp()
+const otpModal = use2FAModal()
+
+const modalVisible = ref(false)
+const confirmLoading = ref(false)
+const shouldRevoke = ref(false)
+const revokeInput = ref('')
+
+// Check if it's a managed certificate (auto_cert === AutoCertState.Enable)
+const isManagedCertificate = computed(() => {
+  return props.certificate?.auto_cert === AutoCertState.Enable
+})
+
+// Handle certificate deletion
+
+===== app/src/views/certificate/components/RemoveCert.vue:33-95 =====
+}
+
+// Handle confirmation
+async function handleConfirm() {
+  // If revocation is checked but confirmation text is not correct
+  if (shouldRevoke.value && revokeInput.value !== $gettext('Revoke')) {
+    message.error($gettext('Please type "Revoke" to confirm'))
+    return
+  }
+
+  confirmLoading.value = true
+
+  if (shouldRevoke.value) {
+    let secureSessionId = ''
+    try {
+      secureSessionId = await otpModal.open()
+    }
+    catch {
+      confirmLoading.value = false
+      return
+    }
+
+    const { ws } = useWebSocket(`/api/certs/${props.id}/revoke`, false, undefined, {
+      'X-Secure-Session-ID': secureSessionId,
+    })
+    const socket = ws.value!
+
+    socket.onmessage = m => {
+      const response = JSON.parse(m.data)
+
+      if (response.status === 'success') {
+        message.success($gettext('Certificate removed successfully'))
+        // Close modal and refresh list
+        modalVisible.value = false
+        confirmLoading.value = false
+        emit('removed')
+      }
+      else if (response.status === 'error') {
+        message.error(response.message || $gettext('Failed to revoke certificate'))
+        confirmLoading.value = false
+      }
+    }
+
+    socket.onerror = () => {
+      message.error($gettext('WebSocket connection error'))
+      confirmLoading.value = false
+    }
+  }
+  else {
+    // Only remove certificate from database
+    cert.deleteItem(props.id).then(() => {
+      message.success($gettext('Certificate removed successfully'))
+      modalVisible.value = false
+      confirmLoading.value = false
+      emit('removed')
+    }).catch(error => {
+      message.error(error.message || $gettext('Failed to delete certificate'))
+      confirmLoading.value = false
+    })
+  }
+}
+
+// Handle modal cancel
+
+===== app/src/views/preference/components/AuthSettings/AddPasskey.vue:1-37 =====
+<script setup lang="ts">
+import { startRegistration } from '@simplewebauthn/browser'
+import passkey from '@/api/passkey'
+import { useUserStore } from '@/pinia'
+
+const emit = defineEmits(['created'])
+
+const { message } = App.useApp()
+
+const user = useUserStore()
+const passkeyName = ref('')
+const password = ref('')
+const addPasskeyModelOpen = ref(false)
+const passkeyEnabled = ref(false)
+
+const regLoading = ref(false)
+async function registerPasskey() {
+  regLoading.value = true
+  try {
+    const optionsJSON = await passkey.begin_registration(password.value)
+
+    const attestationResponse = await startRegistration({ optionsJSON })
+
+    await passkey.finish_registration(attestationResponse, passkeyName.value)
+
+    emit('created')
+
+    message.success($gettext('Register passkey successfully'))
+    addPasskeyModelOpen.value = false
+    password.value = ''
+
+    user.passkeyRawId = attestationResponse.rawId
+  }
+  finally {
+    regLoading.value = false
+  }
+}
+
+===== app/src/views/preference/components/AuthSettings/AddPasskey.vue:39-127 =====
+function addPasskey() {
+  addPasskeyModelOpen.value = true
+  passkeyName.value = ''
+  password.value = ''
+}
+
+passkey.get_config_status().then(r => {
+  passkeyEnabled.value = r.status
+})
+</script>
+
+<template>
+  <div>
+    <AButton @click="addPasskey">
+      {{ $gettext('Add a passkey') }}
+    </AButton>
+    <AModal
+      v-model:open="addPasskeyModelOpen"
+      :title="$gettext('Add a passkey')"
+      centered
+      :mask="false"
+      :mask-closable="!passkeyEnabled"
+      :closable="!passkeyEnabled"
+      :footer="passkeyEnabled ? undefined : false"
+      :confirm-loading="regLoading"
+      :ok-button-props="{ disabled: !passkeyName || !password }"
+      @ok="registerPasskey"
+    >
+      <AForm
+        v-if="passkeyEnabled"
+        layout="vertical"
+      >
+        <div>
+          <AAlert
+            class="mb-4"
+            :message="$gettext('Tips')"
+            type="info"
+          >
+            <template #description>
+              <p>{{ $gettext('Please enter a name for the passkey you wish to create and click the OK button below.') }}</p>
+              <p>{{ $gettext('If your browser supports WebAuthn Passkey, a dialog box will appear.') }}</p>
+              <p>{{ $gettext('Follow the instructions in the dialog to complete the passkey registration process.') }}</p>
+            </template>
+          </AAlert>
+        </div>
+        <AFormItem :label="$gettext('Name')">
+          <AInput v-model:value="passkeyName" />
+        </AFormItem>
+        <AFormItem :label="$gettext('Current Password')">
+          <AInputPassword
+            v-model:value="password"
+            autocomplete="current-password"
+          />
+        </AFormItem>
+      </AForm>
+      <div v-else>
+        <AAlert
+          class="mb-4"
+          :message="$gettext('Warning')"
+          type="warning"
+          show-icon
+        >
+          <template #description>
+            <p>{{ $gettext('You have not configured the settings of Webauthn, so you cannot add a passkey.') }}</p>
+            <p>
+              {{ $gettext('To ensure security, Webauthn configuration cannot be added through the UI. '
+                + 'Please manually configure the following in the app.ini configuration file and restart Nginx UI.') }}
+            </p>
+            <pre>[webauthn]
+# This is the display name
+RPDisplayName = Nginx UI
+# The domain name of Nginx UI
+RPID          = localhost
+# The list of origin addresses
+RPOrigins     = http://localhost:3002</pre>
+            <p>{{ $gettext('Afterwards, refresh this page and click add passkey again.') }}</p>
+            <p>
+              {{ $gettext(`Due to the security policies of some browsers, you cannot use passkeys on non-HTTPS websites, except when running on localhost.`) }}
+            </p>
+          </template>
+        </AAlert>
+      </div>
+    </AModal>
+  </div>
+</template>
+
+<style scoped lang="less">
+
+</style>
+
+===== app/src/views/preference/components/AuthSettings/TOTP.vue:1-29 =====
+<script setup lang="ts">
+import type { RecoveryCode } from '@/api/recovery'
+import { CheckCircleOutlined } from '@ant-design/icons-vue'
+import { UseClipboard } from '@vueuse/components'
+import otp from '@/api/otp'
+import OTPInput from '@/components/OTPInput'
+import { use2FAModal } from '@/components/TwoFA'
+
+const { status = false } = defineProps<{
+  status?: boolean
+}>()
+
+const emit = defineEmits<{
+  refresh: [void]
+}>()
+
+const { message } = App.useApp()
+
+const recoveryCodes = defineModel<RecoveryCode[]>('recoveryCodes')
+
+const enrolling = ref(false)
+const resetting = ref(false)
+const generatedUrl = ref('')
+const secret = ref('')
+const passcode = ref('')
+const password = ref('')
+const refOtp = useTemplateRef('refOtp')
+
+function clickEnable2FA() {
+
+===== app/src/views/preference/components/AuthSettings/TOTP.vue:34-61 =====
+function generateSecret() {
+  otp.generate_secret().then(r => {
+    secret.value = r.secret
+    generatedUrl.value = r.url
+    password.value = ''
+    refOtp.value?.clearInput()
+  })
+}
+
+function enroll(code: string) {
+  if (!password.value) {
+    message.error($gettext('Please enter your current password'))
+    refOtp.value?.clearInput()
+    return
+  }
+
+  otp.enroll_otp(secret.value, code, password.value).then(r => {
+    enrolling.value = false
+    password.value = ''
+    recoveryCodes.value = r.codes
+    emit('refresh')
+    message.success($gettext('Enable 2FA successfully'))
+  }).catch(() => {
+    refOtp.value?.clearInput()
+  })
+}
+
+const otpModal = use2FAModal()
+
+===== app/src/views/preference/components/AuthSettings/TOTP.vue:63-154 =====
+function reset2FA() {
+  otpModal.open().then(() => {
+    otp.reset().then(() => {
+      resetting.value = false
+      recoveryCodes.value = undefined
+      emit('refresh')
+      clickEnable2FA()
+    })
+  })
+}
+</script>
+
+<template>
+  <div>
+    <h3>{{ $gettext('TOTP') }}</h3>
+    <p>{{ $gettext('TOTP is a two-factor authentication method that uses a time-based one-time password algorithm.') }}</p>
+    <p>{{ $gettext('To enable it, you need to install the Google or Microsoft Authenticator app on your mobile phone.') }}</p>
+    <p>{{ $gettext('Scan the QR code with your mobile phone to add the account to the app.') }}</p>
+    <AAlert v-if="!status" type="warning" :message="$gettext('Current account is not enabled TOTP.')" class="mb-2" show-icon />
+    <div v-else>
+      <p><CheckCircleOutlined class="mr-2 text-green-600" />{{ $gettext('Current account is enabled TOTP.') }}</p>
+    </div>
+
+    <AButton
+      v-if="!status && !enrolling"
+      type="primary"
+      ghost
+      @click="clickEnable2FA"
+    >
+      {{ $gettext('Enable TOTP') }}
+    </AButton>
+    <APopconfirm
+      v-if="status && !resetting"
+      :title="$gettext('Are you sure to reset 2FA?')"
+      @confirm="reset2FA"
+    >
+      <AButton
+        v-if="status && !resetting"
+        type="primary"
+        ghost
+      >
+        {{ $gettext('Reset 2FA') }}
+      </AButton>
+    </APopconfirm>
+
+    <template v-if="enrolling">
+      <div class="flex flex-col items-center">
+        <div class="mt-4 mb-2">
+          <AQrcode
+            v-if="generatedUrl"
+            :value="generatedUrl"
+            :size="256"
+          />
+          <div class="w-64 flex justify-center mt-2">
+            <UseClipboard v-slot="{ copy, copied }">
+              <ATooltip @click="() => copy(secret)">
+                <template #title>
+                  {{ copied ? $gettext('Secret has been copied')
+                    : $gettext('Click to copy') }}
+                </template>
+                {{ $gettext('Or enter the secret: %{secret}', { secret }) }}
+              </ATooltip>
+            </UseClipboard>
+          </div>
+        </div>
+
+        <div>
+          <AForm layout="vertical">
+            <AFormItem :label="$gettext('Current Password')">
+              <AInputPassword
+                v-model:value="password"
+                autocomplete="current-password"
+              />
+            </AFormItem>
+          </AForm>
+          <p>{{ $gettext('Input the code from the app:') }}</p>
+          <OTPInput
+            ref="refOtp"
+            v-model="passcode"
+            @on-complete="enroll"
+          />
+        </div>
+      </div>
+    </template>
+  </div>
+</template>
+
+<style scoped lang="less">
+:deep(.ant-input-group.ant-input-group-compact) {
+  display: flex;
+}
+</style>
+
+===== app/src/views/site/site_edit/components/Cert/ObtainCert.vue:52-71 =====
+function issueCert() {
+  const live = refObtainCertLive.value
+  if (!live) {
+    modalClosable.value = true
+    issuingCert.value = false
+    message.error($gettext('Certificate issuance component is not ready'))
+    return
+  }
+
+  live.issue_cert(
+    props.configName,
+    name.value.trim().split(' '),
+    data.value.key_type,
+  ).then(resolveCert).catch(() => {
+    // The live log already shows the issuance failure details.
+    modalClosable.value = true
+    issuingCert.value = false
+  })
+}
+
+
+===== app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue:1-28 =====
+<script setup lang="ts">
+import type { Ref } from 'vue'
+import type { AutoCertOptions } from '@/api/auto_cert'
+import type { CertificateResult } from '@/api/cert'
+import use2FAModal from '@/components/TwoFA/use2FAModal'
+import { useWebSocket } from '@/lib/websocket'
+import { useSiteEditorStore } from '../SiteEditor/store'
+
+const props = defineProps<{
+  options: AutoCertOptions
+}>()
+
+const modalVisible = defineModel<boolean>('modalVisible')
+const modalClosable = defineModel<boolean>('modalClosable')
+
+const editorStore = useSiteEditorStore()
+const { issuingCert } = storeToRefs(editorStore)
+const otpModal = use2FAModal()
+
+const progressStrokeColor = {
+  from: '#108ee9',
+  to: '#87d068',
+}
+
+const progressPercent = ref(0)
+const progressStatus = ref('active') as Ref<'success' | 'active' | 'normal' | 'exception'>
+
+const logContainer = useTemplateRef('logContainer')
+
+===== app/src/views/site/site_edit/components/Cert/ObtainCertLive.vue:38-145 =====
+}
+
+async function issue_cert(config_name: string, server_name: string[], key_type: string) {
+  const secureSessionId = await otpModal.open()
+
+  return new Promise<CertificateResult>((resolve, reject) => {
+    progressStatus.value = 'active'
+    modalClosable.value = false
+    modalVisible.value = true
+    progressPercent.value = 0
+    logContainer.value!.innerHTML = ''
+
+    log($gettext('Getting the certificate, please wait...'))
+
+    const { ws } = useWebSocket(`/api/domain/${config_name}/cert`, false, undefined, {
+      'X-Secure-Session-ID': secureSessionId,
+    })
+    const socket = ws.value!
+
+    socket.onopen = () => {
+      socket.send(JSON.stringify({
+        server_name,
+        ...props.options,
+        key_type,
+      }))
+    }
+
+    socket.onmessage = async m => {
+      const r = JSON.parse(m.data)
+
+      log(T(r))
+
+      switch (r.status) {
+        case 'success':
+          modalClosable.value = true
+          issuingCert.value = false
+
+          if (r.ssl_certificate !== undefined && r.ssl_certificate_key !== undefined) {
+            progressStatus.value = 'success'
+            progressPercent.value = 100
+            resolve({
+              ssl_certificate: r.ssl_certificate,
+              ssl_certificate_key: r.ssl_certificate_key,
+              key_type: r.key_type,
+            })
+          }
+          break
+        case 'error':
+          modalClosable.value = true
+          progressStatus.value = 'exception'
+          issuingCert.value = false
+          reject($gettext('Fail to obtain certificate'))
+          break
+        default:
+          // If it is a nginx ui log, increase the percent.
+          if (r.message.includes('[Nginx UI]'))
+            progressPercent.value += 8
+          break
+      }
+    }
+  })
+}
+
+defineExpose({
+  issue_cert,
+})
+</script>
+
+<template>
+  <div>
+    <AProgress
+      :stroke-color="progressStrokeColor"
+      :percent="progressPercent"
+      :status="progressStatus"
+    />
+
+    <div
+      ref="logContainer"
+      class="issue-cert-log-container"
+    />
+  </div>
+</template>
+
+<style lang="less">
+.dark {
+  .issue-cert-log-container {
+    background-color: rgba(0, 0, 0, 0.84);
+  }
+}
+
+.issue-cert-log-container {
+  height: 320px;
+  overflow: scroll;
+  background-color: #f3f3f3;
+  border-radius: 4px;
+  margin-top: 15px;
+  padding: 10px;
+
+  p {
+    font-size: 12px;
+    line-height: 1.3;
+  }
+}
+</style>
+
+<style scoped lang="less">
+
+</style>
+
+===== internal/backup/auto_backup.go:1-19 =====
+package backup
+
+import (
+	"context"
+	"fmt"
+	"os"
+	pathpkg "path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/0xJacky/Nginx-UI/internal/notification"
+	"github.com/0xJacky/Nginx-UI/model"
+	"github.com/0xJacky/Nginx-UI/query"
+	"github.com/uozi-tech/cosy"
+	"github.com/uozi-tech/cosy/logger"
+)
+
+// ExecutionResult contains the result of a backup execution
+
+===== internal/backup/auto_backup.go:139-230 =====
+// createEncryptedBackup creates an encrypted backup for Nginx/Nginx UI configurations.
+// This function handles all configuration backup types that require encryption.
+//
+// Parameters:
+//   - autoBackup: The auto backup configuration
+//   - backupPrefix: Prefix for the backup filename
+//
+// Returns:
+//   - BackupExecutionResult: Result containing file paths
+//   - error: CosyError if backup creation fails
+func createEncryptedBackup(autoBackup *model.AutoBackup) (*ExecutionResult, error) {
+	// Generate unique filename with timestamp
+	filename := fmt.Sprintf("%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+
+	// Determine output path based on storage type
+	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create backup using the main backup function
+	backupResult, err := Backup()
+	if err != nil {
+		return nil, cosy.WrapErrorWithParams(ErrBackupNginx, err.Error())
+	}
+
+	// Write encrypted backup content to file
+	if err := writeBackupFile(outputPath, backupResult.BackupContent); err != nil {
+		return nil, err
+	}
+
+	// Create and write encryption key file
+	keyPath := outputPath + ".key"
+	if err := writeKeyFile(keyPath, backupResult.AESKey, backupResult.AESIv); err != nil {
+		return nil, err
+	}
+
+	return &ExecutionResult{
+		FilePath: outputPath,
+		KeyPath:  keyPath,
+	}, nil
+}
+
+// createCustomDirectoryBackup creates an unencrypted backup of a custom directory.
+// This function handles custom directory backups which are stored as plain ZIP files.
+//
+// Parameters:
+//   - autoBackup: The auto backup configuration
+//
+// Returns:
+//   - BackupExecutionResult: Result containing file paths
+//   - error: CosyError if backup creation fails
+func createCustomDirectoryBackup(autoBackup *model.AutoBackup) (*ExecutionResult, error) {
+	// Validate that backup path is specified for custom directory backup
+	if autoBackup.BackupPath == "" {
+		return nil, ErrAutoBackupPathRequired
+	}
+
+	// Validate backup source path
+	if err := ValidateBackupPath(autoBackup.BackupPath); err != nil {
+		return nil, err
+	}
+
+	// Generate unique filename with timestamp
+	filename := fmt.Sprintf("custom_dir_%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+
+	// Determine output path based on storage type
+	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create unencrypted ZIP archive of the custom directory
+	if err := createZipArchive(outputPath, autoBackup.BackupPath); err != nil {
+		return nil, cosy.WrapErrorWithParams(ErrCreateZipArchive, err.Error())
+	}
+
+	return &ExecutionResult{
+		FilePath: outputPath,
+		KeyPath:  "", // No key file for unencrypted backups
+	}, nil
+}
+
+// writeBackupFile writes backup content to the specified file path with proper permissions.
+// This function ensures backup files are created with secure permissions.
+//
+// Parameters:
+//   - filePath: Destination file path
+//   - content: Backup content to write
+//
+// Returns:
+//   - error: CosyError if file writing fails
+
+===== internal/backup/auto_backup.go:238-372 =====
+// writeKeyFile writes encryption key information to a key file.
+// This function creates a key file containing AES key and IV for encrypted backups.
+//
+// Parameters:
+//   - keyPath: Path for the key file
+//   - aesKey: Base64 encoded AES key
+//   - aesIv: Base64 encoded AES initialization vector
+//
+// Returns:
+//   - error: CosyError if key file writing fails
+func writeKeyFile(keyPath, aesKey, aesIv string) error {
+	keyContent := fmt.Sprintf("%s:%s", aesKey, aesIv)
+	if err := os.WriteFile(keyPath, []byte(keyContent), 0600); err != nil {
+		return cosy.WrapErrorWithParams(ErrAutoBackupWriteKeyFile, err.Error())
+	}
+	return nil
+}
+
+func buildAutoBackupOutputPath(autoBackup *model.AutoBackup, filename string) (string, error) {
+	baseDir := autoBackup.StoragePath
+	if autoBackup.StorageType == model.StorageTypeS3 {
+		baseDir = os.TempDir()
+	}
+
+	return resolveAutoBackupOutputPath(baseDir, filename)
+}
+
+func resolveAutoBackupOutputPath(baseDir, filename string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, "storage path cannot be empty")
+	}
+
+	if err := validateAutoBackupFilename(filename); err != nil {
+		return "", err
+	}
+
+	cleanBaseDir := filepath.Clean(baseDir)
+	outputPath := filepath.Join(cleanBaseDir, filename)
+
+	baseDirAbs, err := filepath.Abs(cleanBaseDir)
+	if err != nil {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve storage path %s: %v", baseDir, err))
+	}
+
+	outputPathAbs, err := filepath.Abs(outputPath)
+	if err != nil {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve backup path %s: %v", outputPath, err))
+	}
+
+	if !isPathInsideBaseDir(baseDirAbs, outputPathAbs) {
+		return "", cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename,
+			fmt.Sprintf("backup path %s is outside storage path %s", outputPathAbs, baseDirAbs))
+	}
+
+	return outputPath, nil
+}
+
+func validateAutoBackupName(name string) error {
+	filenamePart := strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
+	if filenamePart == "" {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "name cannot be empty")
+	}
+
+	return validateAutoBackupFilename(filenamePart)
+}
+
+func validateAutoBackupFilename(filename string) error {
+	if strings.TrimSpace(filename) == "" {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be empty")
+	}
+	if filename == "." {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be current directory")
+	}
+	if filename != strings.TrimSpace(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains leading or trailing whitespace")
+	}
+	if strings.Contains(filename, "\x00") {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains null byte")
+	}
+	if filepath.IsAbs(filename) || pathpkg.IsAbs(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be relative")
+	}
+	if hasWindowsDrivePrefix(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows drive prefix")
+	}
+	if strings.HasPrefix(filename, `\\`) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows UNC prefix")
+	}
+	if strings.ContainsAny(filename, `/\`) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain path separators")
+	}
+	if strings.Contains(filename, "..") {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain directory traversal")
+	}
+	if filepath.Clean(filename) != filename || pathpkg.Clean(filename) != filename {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename changes after cleaning")
+	}
+	if filepath.Base(filename) != filename || pathpkg.Base(filename) != filename {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be a base name")
+	}
+
+	return nil
+}
+
+func hasWindowsDrivePrefix(value string) bool {
+	if len(value) < 2 || value[1] != ':' {
+		return false
+	}
+
+	first := value[0]
+	return (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+}
+
+func isPathInsideBaseDir(baseDir, targetPath string) bool {
+	relPath, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return false
+	}
+
+	return relPath != "." &&
+		!filepath.IsAbs(relPath) &&
+		relPath != ".." &&
+		!strings.HasPrefix(relPath, ".."+string(os.PathSeparator))
+}
+
+// updateBackupStatus updates the backup status in the database.
+// This function provides a centralized way to update backup execution status.
+//
+// Parameters:
+//   - id: Auto backup configuration ID
+//   - status: New backup status
+//   - errorMsg: Error message (empty for successful backups)
+//
+// Returns:
+//   - error: Database error if update fails
+
+===== internal/backup/auto_backup.go:528-579 =====
+// ValidateAutoBackupConfig performs comprehensive validation of auto backup configuration.
+// This function centralizes all validation logic for both creation and modification.
+//
+// Parameters:
+//   - config: Auto backup configuration to validate
+//
+// Returns:
+//   - error: CosyError if validation fails, nil if configuration is valid
+func ValidateAutoBackupConfig(config *model.AutoBackup) error {
+	if config.Name != "" {
+		if err := validateAutoBackupName(config.Name); err != nil {
+			return err
+		}
+	}
+
+	// Validate backup path for custom directory backup type
+	if config.BackupType == model.BackupTypeCustomDir {
+		if config.BackupPath == "" {
+			return ErrAutoBackupPathRequired
+		}
+
+		// Use centralized path validation from backup package
+		if err := ValidateBackupPath(config.BackupPath); err != nil {
+			return err
+		}
+	}
+
+	// Validate storage path using centralized validation
+	if config.StorageType == model.StorageTypeLocal && config.StoragePath != "" {
+		if err := ValidateStoragePath(config.StoragePath); err != nil {
+			return err
+		}
+	}
+
+	// Validate S3 configuration if storage type is S3
+	if config.StorageType == model.StorageTypeS3 {
+		if err := ValidateS3Config(config); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ValidateS3Config validates S3 storage configuration completeness.
+// This function ensures all required S3 fields are provided when S3 storage is selected.
+//
+// Parameters:
+//   - config: Auto backup configuration with S3 settings
+//
+// Returns:
+//   - error: CosyError if S3 configuration is incomplete, nil if valid
+
+===== internal/backup/errors.go:1-96 =====
+package backup
+
+import (
+	"github.com/uozi-tech/cosy"
+)
+
+var (
+	e = cosy.NewErrorScope("backup")
+
+	ErrCreateTempDir     = e.New(4002, "Failed to create temporary directory")
+	ErrCreateTempSubDir  = e.New(4003, "Failed to create temporary subdirectory")
+	ErrBackupNginxUI     = e.New(4004, "Failed to backup Nginx UI files: {0}")
+	ErrBackupNginx       = e.New(4005, "Failed to backup Nginx config files: {0}")
+	ErrCreateHashFile    = e.New(4006, "Failed to create hash info file: {0}")
+	ErrEncryptNginxUIDir = e.New(4007, "Failed to encrypt Nginx UI directory: {0}")
+	ErrEncryptNginxDir   = e.New(4008, "Failed to encrypt Nginx directory: {0}")
+	ErrCreateZipArchive  = e.New(4009, "Failed to create zip archive: {0}")
+	ErrGenerateAESKey    = e.New(4011, "Failed to generate AES key: {0}")
+	ErrGenerateIV        = e.New(4012, "Failed to generate initialization vector: {0}")
+	ErrCreateBackupFile  = e.New(4013, "Failed to create backup file: {0}")
+	ErrCleanupTempDir    = e.New(4014, "Failed to cleanup temporary directory: {0}")
+	ErrCreateManifest    = e.New(4015, "Failed to create backup manifest: {0}")
+	ErrCreateManifestSig = e.New(4016, "Failed to create backup manifest signature: {0}")
+
+	ErrConfigPathEmpty     = e.New(4101, "Config path is empty")
+	ErrCopyConfigFile      = e.New(4102, "Failed to copy config file: {0}")
+	ErrCopyDBFile          = e.New(4104, "Failed to copy database file: {0}")
+	ErrCalculateHash       = e.New(4105, "Failed to calculate hash: {0}")
+	ErrNginxConfigDirEmpty = e.New(4106, "Nginx config directory is not set")
+	ErrCopyNginxConfigDir  = e.New(4107, "Failed to copy Nginx config directory: {0}")
+	ErrReadSymlink         = e.New(4108, "Failed to read symlink: {0}")
+
+	ErrReadFile           = e.New(4201, "Failed to read file: {0}")
+	ErrEncryptFile        = e.New(4202, "Failed to encrypt file: {0}")
+	ErrWriteEncryptedFile = e.New(4203, "Failed to write encrypted file: {0}")
+	ErrEncryptData        = e.New(4204, "Failed to encrypt data: {0}")
+	ErrDecryptData        = e.New(4205, "Failed to decrypt data: {0}")
+	ErrInvalidPadding     = e.New(4206, "Invalid padding in decrypted data")
+
+	ErrCreateZipFile   = e.New(4301, "Failed to create zip file: {0}")
+	ErrCreateZipEntry  = e.New(4302, "Failed to create zip entry: {0}")
+	ErrOpenSourceFile  = e.New(4303, "Failed to open source file: {0}")
+	ErrCreateZipHeader = e.New(4304, "Failed to create zip header: {0}")
+	ErrCopyContent     = e.New(4305, "Failed to copy file content: {0}")
+
+	ErrCreateRestoreDir     = e.New(4501, "Failed to create restore directory: {0}")
+	ErrExtractArchive       = e.New(4505, "Failed to extract archive: {0}")
+	ErrDecryptNginxUIDir    = e.New(4506, "Failed to decrypt Nginx UI directory: {0}")
+	ErrDecryptNginxDir      = e.New(4507, "Failed to decrypt Nginx directory: {0}")
+	ErrVerifyHashes         = e.New(4508, "Failed to verify hashes: {0}")
+	ErrRestoreNginxConfigs  = e.New(4509, "Failed to restore Nginx configs: {0}")
+	ErrBackupFileNotFound   = e.New(4511, "Backup file not found: {0}")
+	ErrInvalidSecurityToken = e.New(4512, "Invalid security token format")
+	ErrInvalidAESKey        = e.New(4513, "Invalid AES key format: {0}")
+	ErrInvalidAESIV         = e.New(4514, "Invalid AES IV format: {0}")
+
+	ErrOpenZipFile     = e.New(4601, "Failed to open zip file: {0}")
+	ErrCreateDir       = e.New(4602, "Failed to create directory: {0}")
+	ErrCreateParentDir = e.New(4603, "Failed to create parent directory: {0}")
+	ErrCreateFile      = e.New(4604, "Failed to create file: {0}")
+	ErrOpenZipEntry    = e.New(4605, "Failed to open zip entry: {0}")
+	ErrCreateSymlink   = e.New(4606, "Failed to create symbolic link: {0}")
+	ErrInvalidFilePath = e.New(4607, "Invalid file path: {0}")
+
+	ErrReadEncryptedFile  = e.New(4701, "Failed to read encrypted file: {0}")
+	ErrDecryptFile        = e.New(4702, "Failed to decrypt file: {0}")
+	ErrWriteDecryptedFile = e.New(4703, "Failed to write decrypted file: {0}")
+
+	ErrReadHashFile       = e.New(4801, "Failed to read hash info file: {0}")
+	ErrCalculateUIHash    = e.New(4802, "Failed to calculate Nginx UI hash: {0}")
+	ErrCalculateNginxHash = e.New(4803, "Failed to calculate Nginx hash: {0}")
+	ErrReadManifest       = e.New(4804, "Failed to read backup manifest: {0}")
+	ErrReadManifestSig    = e.New(4805, "Failed to read backup manifest signature: {0}")
+	ErrInvalidManifest    = e.New(4806, "Invalid backup manifest: {0}")
+	ErrInvalidManifestSig = e.New(4807, "Invalid backup manifest signature")
+	ErrBackupIntegrity    = e.New(4808, "Backup integrity verification failed")
+	ErrUnsupportedFormat  = e.New(4809, "This backup uses an unsupported legacy format. Please create a new backup with a newer version before restoring.")
+	ErrMissingManifest    = e.New(4810, "Backup manifest is missing required file entry: {0}")
+	ErrSigningKeyMissing  = e.New(4811, "Backup signing key is unavailable")
+
+	ErrAutoBackupPathRequired       = e.New(4903, "Backup path is required for custom directory backup")
+	ErrAutoBackupS3ConfigIncomplete = e.New(4904, "S3 configuration is incomplete: missing {0}")
+	ErrAutoBackupUnsupportedType    = e.New(4905, "Unsupported backup type: {0}")
+	ErrAutoBackupWriteFile          = e.New(4907, "Failed to write backup file: {0}")
+	ErrAutoBackupWriteKeyFile       = e.New(4908, "Failed to write security key file: {0}")
+	ErrAutoBackupS3Upload           = e.New(4909, "S3 upload failed: {0}")
+	ErrAutoBackupInvalidFilename    = e.New(4917, "Invalid auto backup filename: {0}")
+
+	ErrInvalidPath            = e.New(4910, "Invalid path: {0}")
+	ErrPathNotInGrantedAccess = e.New(4911, "Path not in granted access paths: {0}. Add it to [backup] GrantedAccessPath in app.ini and restart.")
+	ErrBackupPathNotExist     = e.New(4912, "Backup path does not exist: {0}")
+	ErrBackupPathAccess       = e.New(4913, "Cannot access backup path {0}: {1}")
+	ErrBackupPathNotDirectory = e.New(4914, "Backup path is not a directory: {0}")
+	ErrCreateStorageDir       = e.New(4915, "Failed to create storage directory {0}: {1}")
+	ErrStoragePathAccess      = e.New(4916, "Cannot access storage path {0}: {1}")
+)
+
+===== internal/config/validation.go:1-181 =====
+package config
+
+import (
+	"path/filepath"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/uozi-tech/cosy"
+)
+
+var allowedConfigBaseNames = map[string]struct{}{
+	"nginx.conf":     {},
+	"mime.types":     {},
+	"fastcgi_params": {},
+	"fastcgi.conf":   {},
+	"scgi_params":    {},
+	"uwsgi_params":   {},
+	"proxy_params":   {},
+	"koi-utf":        {},
+	"koi-win":        {},
+	"win-utf":        {},
+}
+
+var managedConfigDirs = map[string]struct{}{
+	"sites-available":   {},
+	"sites-enabled":     {},
+	"streams-available": {},
+	"streams-enabled":   {},
+}
+
+// Keep managed site/stream names flexible for common host-based naming such as
+// example.com, while still rejecting obviously unsafe non-config extensions.
+var blockedManagedConfigExtensions = map[string]struct{}{
+	".html":   {},
+	".htm":    {},
+	".css":    {},
+	".js":     {},
+	".jsx":    {},
+	".ts":     {},
+	".tsx":    {},
+	".json":   {},
+	".xml":    {},
+	".svg":    {},
+	".map":    {},
+	".woff":   {},
+	".woff2":  {},
+	".ttf":    {},
+	".eot":    {},
+	".otf":    {},
+	".png":    {},
+	".jpg":    {},
+	".jpeg":   {},
+	".gif":    {},
+	".ico":    {},
+	".webp":   {},
+	".bmp":    {},
+	".tiff":   {},
+	".avif":   {},
+	".zip":    {},
+	".tar":    {},
+	".gz":     {},
+	".bz2":    {},
+	".xz":     {},
+	".rar":    {},
+	".7z":     {},
+	".pdf":    {},
+	".doc":    {},
+	".docx":   {},
+	".xls":    {},
+	".xlsx":   {},
+	".ppt":    {},
+	".pptx":   {},
+	".mp3":    {},
+	".mp4":    {},
+	".avi":    {},
+	".mov":    {},
+	".wmv":    {},
+	".flv":    {},
+	".webm":   {},
+	".ogg":    {},
+	".wav":    {},
+	".exe":    {},
+	".dll":    {},
+	".so":     {},
+	".dylib":  {},
+	".bin":    {},
+	".py":     {},
+	".rb":     {},
+	".php":    {},
+	".java":   {},
+	".go":     {},
+	".rs":     {},
+	".c":      {},
+	".cpp":    {},
+	".h":      {},
+	".hpp":    {},
+	".sh":     {},
+	".bat":    {},
+	".ps1":    {},
+	".db":     {},
+	".sqlite": {},
+	".sql":    {},
+	".csv":    {},
+	".yml":    {},
+	".yaml":   {},
+	".toml":   {},
+	".md":     {},
+	".txt":    {},
+	".log":    {},
+	".lock":   {},
+	".pl":     {},
+}
+
+var blockedConfigDirectives = map[string]struct{}{
+	"js_access":                         {},
+	"js_body_filter":                    {},
+	"js_content":                        {},
+	"js_fetch_buffer_size":              {},
+	"js_fetch_ciphers":                  {},
+	"js_fetch_keepalive":                {},
+	"js_fetch_keepalive_requests":       {},
+	"js_fetch_keepalive_time":           {},
+	"js_fetch_keepalive_timeout":        {},
+	"js_fetch_max_response_buffer_size": {},
+	"js_fetch_protocols":                {},
+	"js_fetch_proxy":                    {},
+	"js_fetch_timeout":                  {},
+	"js_fetch_trusted_certificate":      {},
+	"js_fetch_verify":                   {},
+	"js_fetch_verify_depth":             {},
+	"js_filter":                         {},
+	"js_header_filter":                  {},
+	"js_import":                         {},
+	"js_include":                        {},
+	"js_load_http_native_module":        {},
+	"js_load_stream_native_module":      {},
+	"js_path":                           {},
+	"js_periodic":                       {},
+	"js_preload_object":                 {},
+	"js_preread":                        {},
+	"js_set":                            {},
+	"js_shared_dict_zone":               {},
+	"js_var":                            {},
+	"lua_package_cpath":                 {},
+	"lua_package_path":                  {},
+	"perl":                              {},
+	"perl_modules":                      {},
+	"perl_require":                      {},
+	"perl_set":                          {},
+}
+
+var blockedDynamicModules = []string{
+	"ngx_http_js_module.so",
+	"ngx_stream_js_module.so",
+	"ngx_http_perl_module.so",
+}
+
+type nginxConfigTokenKind int
+
+const (
+	nginxConfigTokenWord nginxConfigTokenKind = iota
+	nginxConfigTokenSymbol
+)
+
+type nginxConfigToken struct {
+	kind   nginxConfigTokenKind
+	value  string
+	symbol rune
+}
+
+type nginxConfigLexer struct {
+	content []byte
+	offset  int
+}
+
+func ValidateConfigFile(path string, content string) error {
+	if err := ValidateConfigFilename(path); err != nil {
+		return err
+
+===== internal/config/validation.go:265-433 =====
+}
+
+func ValidateConfigDirectives(content []byte) error {
+	lexer := &nginxConfigLexer{content: content}
+	statement := make([]string, 0, 4)
+
+	for {
+		token, ok := lexer.nextToken()
+		if !ok {
+			return validateConfigStatement(statement)
+		}
+
+		if token.kind == nginxConfigTokenWord {
+			statement = append(statement, token.value)
+			continue
+		}
+
+		switch token.symbol {
+		case ';', '{':
+			if err := validateConfigStatement(statement); err != nil {
+				return err
+			}
+			statement = statement[:0]
+		case '}':
+			statement = statement[:0]
+		}
+	}
+}
+
+func validateConfigStatement(statement []string) error {
+	if len(statement) == 0 {
+		return nil
+	}
+
+	directive := strings.ToLower(statement[0])
+	if directive == "" {
+		return nil
+	}
+
+	if directive == "user" && configuresRootWorkers(statement) {
+		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "user root")
+	}
+
+	if directive == "load_module" && loadsRestrictedDynamicModule(statement) {
+		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, "load_module")
+	}
+
+	if isBlockedConfigDirective(directive) {
+		return cosy.WrapErrorWithParams(ErrConfigDirectiveNotAllowed, directive)
+	}
+
+	return nil
+}
+
+func (lexer *nginxConfigLexer) nextToken() (nginxConfigToken, bool) {
+	for lexer.offset < len(lexer.content) {
+		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
+		if unicode.IsSpace(r) {
+			lexer.offset += size
+			continue
+		}
+
+		if r == '#' {
+			lexer.skipComment()
+			continue
+		}
+
+		if r == ';' || r == '{' || r == '}' {
+			lexer.offset += size
+			return nginxConfigToken{kind: nginxConfigTokenSymbol, symbol: r}, true
+		}
+
+		if r == '"' || r == '\'' {
+			return lexer.readQuotedToken(r, size), true
+		}
+
+		return lexer.readUnquotedToken(), true
+	}
+
+	return nginxConfigToken{}, false
+}
+
+func (lexer *nginxConfigLexer) skipComment() {
+	for lexer.offset < len(lexer.content) {
+		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
+		lexer.offset += size
+		if r == '\n' || r == '\r' {
+			return
+		}
+	}
+}
+
+func (lexer *nginxConfigLexer) readQuotedToken(quote rune, quoteSize int) nginxConfigToken {
+	var builder strings.Builder
+	lexer.offset += quoteSize
+
+	for lexer.offset < len(lexer.content) {
+		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
+		lexer.offset += size
+
+		if r == quote {
+			break
+		}
+
+		if r == '\\' && lexer.offset < len(lexer.content) {
+			escaped, escapedSize := utf8.DecodeRune(lexer.content[lexer.offset:])
+			lexer.offset += escapedSize
+			builder.WriteRune(escaped)
+			continue
+		}
+
+		builder.WriteRune(r)
+	}
+
+	return nginxConfigToken{kind: nginxConfigTokenWord, value: builder.String()}
+}
+
+func (lexer *nginxConfigLexer) readUnquotedToken() nginxConfigToken {
+	var builder strings.Builder
+
+	for lexer.offset < len(lexer.content) {
+		r, size := utf8.DecodeRune(lexer.content[lexer.offset:])
+		if unicode.IsSpace(r) || r == ';' || r == '{' || r == '}' || r == '#' {
+			break
+		}
+
+		lexer.offset += size
+		if r == '\\' && lexer.offset < len(lexer.content) {
+			escaped, escapedSize := utf8.DecodeRune(lexer.content[lexer.offset:])
+			lexer.offset += escapedSize
+			builder.WriteRune(escaped)
+			continue
+		}
+
+		builder.WriteRune(r)
+	}
+
+	return nginxConfigToken{kind: nginxConfigTokenWord, value: builder.String()}
+}
+
+func isBlockedConfigDirective(directive string) bool {
+	if strings.HasPrefix(directive, "js_") || strings.HasPrefix(directive, "perl_") {
+		return true
+	}
+
+	_, blocked := blockedConfigDirectives[directive]
+	return blocked
+}
+
+func configuresRootWorkers(statement []string) bool {
+	if len(statement) < 2 {
+		return false
+	}
+
+	return strings.EqualFold(statement[1], "root")
+}
+
+func loadsRestrictedDynamicModule(statement []string) bool {
+	for _, token := range statement[1:] {
+		lowerToken := strings.ToLower(token)
+		for _, moduleName := range blockedDynamicModules {
+			if strings.Contains(lowerToken, strings.ToLower(moduleName)) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+===== internal/middleware/secure_session.go:52-96 =====
+func RequireSecureSession() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		u, ok := c.Get("user")
+		if !ok {
+			c.Next()
+			return
+		}
+		cUser := u.(*model.User)
+		if !userNeedsSecureSession(cUser) {
+			c.Next()
+			return
+		}
+		ssid := c.GetHeader("X-Secure-Session-ID")
+		if ssid == "" {
+			ssid = c.Query("X-Secure-Session-ID")
+		}
+		if ssid == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"message": "Secure Session ID is empty",
+			})
+			return
+		}
+
+		if user.VerifySecureSessionID(ssid, cUser.ID) {
+			c.Next()
+			return
+		}
+
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+			"message": "Secure Session ID is invalid",
+		})
+	}
+}
+
+func userNeedsSecureSession(cUser *model.User) bool {
+	if cUser.EnabledOTP() || cUser.EnabledTwoFA {
+		return true
+	}
+
+	if cUser.ID == 0 || model.UseDB() == nil {
+		return false
+	}
+
+	return cUser.EnabledPasskey()
+}
+
+===== internal/user/cache.go:1-25 =====
+package user
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/0xJacky/Nginx-UI/internal/cache"
+	"github.com/0xJacky/Nginx-UI/model"
+	"github.com/0xJacky/Nginx-UI/query"
+	"github.com/uozi-tech/cosy/logger"
+)
+
+const (
+	// Cache key prefixes
+	tokenCachePrefix      = "auth_token:"
+	shortTokenCachePrefix = "short_token:"
+	userCachePrefix       = "user:"
+
+	// Cache TTL
+	tokenCacheTTL = 24 * time.Hour
+)
+
+// TokenCacheData stores token information in cache
+
+===== internal/user/cache.go:44-86 =====
+// InitTokenCache loads all active tokens into cache on startup
+func InitTokenCache(ctx context.Context) {
+	logger.Info("Initializing token cache...")
+
+	q := query.AuthToken
+	authTokens, err := q.Where(q.ExpiredAt.Gte(time.Now().Unix())).Find()
+	if err != nil {
+		logger.Error("Failed to load auth tokens:", err)
+		return
+	}
+
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	loaded := 0
+	for _, authToken := range authTokens {
+		cacheData := &TokenCacheData{
+			UserID:     authToken.UserID,
+			Token:      authToken.Token,
+			ShortToken: authToken.ShortToken,
+			ExpiredAt:  authToken.ExpiredAt,
+			CreatedAt:  time.Now(),
+		}
+
+		// Cache by token
+		if authToken.Token != "" {
+			tokenKey := tokenCachePrefix + authToken.Token
+			cache.Set(tokenKey, cacheData, tokenCacheTTL)
+		}
+
+		// Cache by short token
+		if authToken.ShortToken != "" {
+			shortTokenKey := shortTokenCachePrefix + authToken.ShortToken
+			cache.Set(shortTokenKey, cacheData, tokenCacheTTL)
+		}
+
+		loaded++
+	}
+
+	logger.Info(fmt.Sprintf("Loaded %d auth tokens into cache", loaded))
+}
+
+// CacheToken stores a token in cache
+
+===== internal/user/cache.go:178-196 =====
+// CacheUser stores user data in cache
+func CacheUser(user *model.User) {
+	if user == nil {
+		return
+	}
+
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	userKey := fmt.Sprintf("%s%d", userCachePrefix, user.ID)
+	cacheData := &UserCacheData{
+		User:     user,
+		CachedAt: time.Now(),
+	}
+
+	cache.Set(userKey, cacheData, tokenCacheTTL)
+}
+
+// GetCachedUser retrieves user data from cache
+
+===== internal/user/cache.go:223-260 =====
+// InvalidateTokenCache removes token from cache
+func InvalidateTokenCache(token string) {
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	// Try to get token data first to also remove short token
+	tokenKey := tokenCachePrefix + token
+	if data, found := cache.Get(tokenKey); found {
+		if tokenData, ok := data.(*TokenCacheData); ok && tokenData.ShortToken != "" {
+			cache.Del(shortTokenCachePrefix + tokenData.ShortToken)
+		}
+	}
+
+	cache.Del(tokenKey)
+}
+
+// InvalidateShortTokenCache removes short token data from cache.
+func InvalidateShortTokenCache(shortToken string) {
+	if shortToken == "" {
+		return
+	}
+
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	shortTokenKey := shortTokenCachePrefix + shortToken
+	if data, found := cache.Get(shortTokenKey); found {
+		if tokenData, ok := data.(*TokenCacheData); ok && tokenData.Token != "" {
+			cache.Del(tokenCachePrefix + tokenData.Token)
+		}
+	}
+
+	cache.Del(shortTokenKey)
+}
+
+// InvalidateUserCache removes user from cache
+func InvalidateUserCache(userID uint64) {
+	cacheMutex.Lock()
+
+===== internal/user/cache.go:267-279 =====
+// ClearExpiredTokens removes expired tokens from cache
+func ClearExpiredTokens() {
+	cacheMutex.Lock()
+	defer cacheMutex.Unlock()
+
+	now := time.Now().Unix()
+
+	// Note: ristretto doesn't provide a way to iterate over all keys
+	// Expired tokens will be removed when accessed via GetCachedTokenData/GetCachedShortTokenData
+	// or when the cache reaches capacity limits
+
+	logger.Debug(fmt.Sprintf("Cache cleanup completed at %d", now))
+}
+
+===== internal/user/user.go:32-94 =====
+}
+
+func DeleteToken(token string) {
+	if token == "" {
+		return
+	}
+
+	// Remove from cache first
+	InvalidateTokenCache(token)
+
+	// Remove from database
+	q := query.AuthToken
+	_, _ = q.Where(q.Token.Eq(token)).Delete()
+}
+
+func DeleteShortToken(shortToken string) {
+	if shortToken == "" {
+		return
+	}
+
+	InvalidateShortTokenCache(shortToken)
+
+	db := model.UseDB()
+	if db == nil {
+		return
+	}
+
+	if err := db.Where("short_token = ?", shortToken).Delete(&model.AuthToken{}).Error; err != nil {
+		logger.Error(err)
+	}
+}
+
+func DeleteUserTokens(userID uint64) {
+	if userID == 0 {
+		return
+	}
+
+	InvalidateUserCache(userID)
+
+	db := model.UseDB()
+	if db == nil {
+		return
+	}
+
+	var authTokens []model.AuthToken
+	if err := db.Where("user_id = ?", userID).Find(&authTokens).Error; err != nil {
+		logger.Error(err)
+		return
+	}
+
+	for _, authToken := range authTokens {
+		if authToken.Token != "" {
+			InvalidateTokenCache(authToken.Token)
+		}
+		if authToken.ShortToken != "" {
+			InvalidateShortTokenCache(authToken.ShortToken)
+		}
+	}
+
+	if err := db.Where("user_id = ?", userID).Delete(&model.AuthToken{}).Error; err != nil {
+		logger.Error(err)
+	}
+}
+
+===== internal/user/user.go:142-173 =====
+func GetTokenUserByShortToken(shortToken string) (*model.User, bool) {
+	if shortToken == "" {
+		return nil, false
+	}
+
+	// Try to get from cache first
+	if tokenData, found := GetCachedShortTokenData(shortToken); found {
+		return getActiveUserByID(tokenData.UserID)
+	}
+
+	// Not in cache, load from database
+	db := model.UseDB()
+	var authToken model.AuthToken
+	err := db.Where("short_token = ?", shortToken).First(&authToken).Error
+	if err != nil {
+		return nil, false
+	}
+
+	if authToken.ExpiredAt < time.Now().Unix() {
+		if authToken.Token != "" {
+			DeleteToken(authToken.Token)
+		} else {
+			DeleteShortToken(authToken.ShortToken)
+		}
+		return nil, false
+	}
+
+	// Cache the token data
+	CacheToken(&authToken)
+
+	return getActiveUserByID(authToken.UserID)
+}
+
+===== mcp/config/config_add.go:34-125 =====
+func handleNginxConfigAdd(ctx context.Context, request mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+	args := request.GetArguments()
+	name := mcp.GetString(args, "name")
+	content := mcp.GetString(args, "content")
+	baseDir := mcp.GetString(args, "base_dir")
+	overwrite := mcp.GetBool(args, "overwrite")
+
+	if name == "" {
+		return nil, fmt.Errorf("argument 'name' is required")
+	}
+	if _, exists := args["content"]; !exists || args["content"] == nil {
+		return nil, fmt.Errorf("argument 'content' is required")
+	}
+
+	// Convert sync_node_ids from []interface{} to []uint64
+	syncNodeIdsInterface := mcp.GetSlice(args, "sync_node_ids")
+	syncNodeIds := make([]uint64, 0)
+	for _, id := range syncNodeIdsInterface {
+		if idFloat, ok := id.(float64); ok {
+			syncNodeIds = append(syncNodeIds, uint64(idFloat))
+		}
+	}
+
+	dir, err := config.ResolveConfPath(baseDir)
+	if err != nil {
+		return nil, err
+	}
+
+	path, err := config.ResolveConfPath(baseDir, name)
+	if err != nil {
+		return nil, err
+	}
+
+	err = config.ValidateConfigFile(path, content)
+	if err != nil {
+		return nil, err
+	}
+
+	if !overwrite && helper.FileExists(path) {
+		return nil, ErrFileAlreadyExists
+	}
+
+	// Check if the directory exists, if not, create it
+	if !helper.FileExists(dir) {
+		err := os.MkdirAll(dir, 0755)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	err = os.WriteFile(path, []byte(content), 0644)
+	if err != nil {
+		return nil, err
+	}
+
+	res := nginx.Control(nginx.Reload)
+	if res.IsError() {
+		return nil, res.GetError()
+	}
+
+	q := query.Config
+	_, err = q.Where(q.Filepath.Eq(path)).Delete()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := &model.Config{
+		Name:          name,
+		Filepath:      path,
+		SyncNodeIds:   syncNodeIds,
+		SyncOverwrite: overwrite,
+	}
+
+	err = q.Create(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	err = config.SyncToRemoteServer(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	result := map[string]interface{}{
+		"name":      name,
+		"content":   content,
+		"file_path": path,
+	}
+
+	jsonResult, _ := json.Marshal(result)
+	return mcpgo.NewToolResultText(string(jsonResult)), nil
+}
+
+===== mcp/router.go:1-103 =====
+package mcp
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+
+	internalmcp "github.com/0xJacky/Nginx-UI/internal/mcp"
+	"github.com/0xJacky/Nginx-UI/internal/middleware"
+	"github.com/gin-gonic/gin"
+)
+
+var sensitiveMCPTools = map[string]struct{}{
+	"nginx_config_add":    {},
+	"nginx_config_enable": {},
+	"nginx_config_mkdir":  {},
+	"nginx_config_modify": {},
+	"nginx_config_rename": {},
+	"reload_nginx":        {},
+	"restart_nginx":       {},
+}
+
+type mcpToolCallProbe struct {
+	Method string `json:"method"`
+	Params struct {
+		Name string `json:"name"`
+	} `json:"params"`
+}
+
+func InitRouter(r *gin.Engine) {
+	r.Any("/mcp", middleware.IPWhiteList(), middleware.AuthRequired(), requireSecureSessionForSensitiveMCPTools(),
+		func(c *gin.Context) {
+			internalmcp.ServeHTTP(c)
+		})
+	r.Any("/mcp_message", middleware.IPWhiteList(), middleware.AuthRequired(), requireSecureSessionForSensitiveMCPTools(),
+		func(c *gin.Context) {
+			internalmcp.ServeHTTP(c)
+		})
+}
+
+func requireSecureSessionForSensitiveMCPTools() gin.HandlerFunc {
+	requireSecureSession := middleware.RequireSecureSession()
+
+	return func(c *gin.Context) {
+		if c.Request.Body == nil {
+			c.Next()
+			return
+		}
+
+		body, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.AbortWithStatusJSON(400, gin.H{
+				"message": "Failed to read request body",
+			})
+			return
+		}
+		c.Request.Body = io.NopCloser(bytes.NewReader(body))
+
+		if !mcpRequestNeedsSecureSession(body) {
+			c.Next()
+			return
+		}
+
+		requireSecureSession(c)
+	}
+}
+
+func mcpRequestNeedsSecureSession(body []byte) bool {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return false
+	}
+
+	if body[0] == '[' {
+		var messages []mcpToolCallProbe
+		if err := json.Unmarshal(body, &messages); err != nil {
+			return false
+		}
+
+		for _, message := range messages {
+			if mcpMessageNeedsSecureSession(message) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var message mcpToolCallProbe
+	if err := json.Unmarshal(body, &message); err != nil {
+		return false
+	}
+
+	return mcpMessageNeedsSecureSession(message)
+}
+
+func mcpMessageNeedsSecureSession(message mcpToolCallProbe) bool {
+	if message.Method != "tools/call" {
+		return false
+	}
+
+	_, ok := sensitiveMCPTools[message.Params.Name]
+	return ok
+}
+
+===== router/routers.go:61-112 =====
+	root := r.Group("/api", middleware.IPWhiteList())
+	{
+		public.InitRouter(root)
+		crypto.InitPublicRouter(root)
+		user.InitAuthRouter(root)
+		license.InitRouter(root)
+
+		system.InitPublicRouter(root)
+		backup.InitRouter(root)
+
+		setup := root.Group("/setup", middleware.SetupAuthRequired())
+		{
+			system.InitSetupRouter(setup)
+			backup.InitSetupRouter(setup)
+		}
+
+		// Local-only routes (no proxy) - authorization required
+		local := root.Group("/", middleware.AuthRequired())
+		{
+			llm.InitLocalRouter(local)
+		}
+
+		// Authorization required (HTTP, no proxy) - token endpoint
+		user.InitTokenRouter(local)
+
+		// Authorization required and not websocket request
+		g := root.Group("/", middleware.AuthRequired(), middleware.Proxy())
+		{
+			debug.InitRouter(g)
+			user.InitUserRouter(g)
+			analytic.InitRouter(g)
+			user.InitManageUserRouter(g)
+			nginx.InitRouter(g)
+			sites.InitRouter(g)
+			streams.InitRouter(g)
+			config.InitRouter(g)
+			template.InitRouter(g)
+			certificate.InitCertificateRouter(g)
+			certificate.InitDNSCredentialRouter(g)
+			certificate.InitAcmeUserRouter(g)
+			dnsapi.InitRouter(g)
+			system.InitPrivateRouter(g)
+			settings.InitRouter(g)
+			llm.InitRouter(g)
+			cluster.InitRouter(g)
+			notification.InitRouter(g)
+			external_notify.InitRouter(g)
+			backup.InitAutoBackupRouter(g)
+			nginxLog.InitRouter(g)
+			upstream.InitHTTPRouter(g)
+			g.GET("/geolite/status", geolite.GetStatus)
+		}

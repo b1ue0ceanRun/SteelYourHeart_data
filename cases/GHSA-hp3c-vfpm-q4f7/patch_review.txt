@@ -1,0 +1,1635 @@
+The following is a fix for an SQL injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable SQL injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts b/packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts
+--- a/packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts
++++ b/packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts
+@@ -89,7 +89,7 @@ async
+ export function formatColumns(columns: string) {
+ 	return columns
+ 		.split(',')
+-		.map((column) => `[${column.trim()}]`)
++		.map((column) => escapeIdentifier(column.trim()))
+ 		.join(', ');
+ }
+ 
+@@ -114,14 +114,30 @@ export
+ 	return new mssql.ConnectionPool(config);
+ }
+ 
+-const escapeTableName = (table: string) => {
++export function escapeIdentifier(identifier: string) {
++	if (identifier.startsWith('[') && identifier.endsWith(']')) {
++		identifier = identifier.slice(1, -1);
++	}
++
++	return `[${identifier.replaceAll(']', ']]')}]`;
++}
++
++export function escapeTableName(table: string) {
+ 	table = table.trim();
+ 	if (table.startsWith('[') && table.endsWith(']')) {
+-		return table;
+-	} else {
+-		return `[${table}]`;
++		return (
++			table
++				// remove outer brackets
++				.slice(1, -1)
++				// split by inner parts, for example when database name is provided in form of [db].[dbo].[receipts]
++				.split('].[')
++				.map((part) => escapeIdentifier(`[${part}]`))
++				.join('.')
++		);
+ 	}
+-};
++
++	return escapeIdentifier(table);
++}
+ 
+ const MSSQL_PARAMETER_LIMIT = 2100;
+ 
+@@ -182,11 +198,12 @@ async
+ 				const columns = columnString.split(',').map((column) => column.trim());
+ 
+ 				const setValues: string[] = [];
+-				const condition = `${item.updateKey} = @condition`;
+-				request.input('condition', item[item.updateKey as string]);
++				const updateKey = item.updateKey as string;
++				const condition = `${escapeIdentifier(updateKey)} = @condition`;
++				request.input('condition', item[updateKey]);
+ 
+ 				for (const [index, col] of columns.entries()) {
+-					setValues.push(`[${col}] = @v${index}`);
++					setValues.push(`${escapeIdentifier(col)} = @v${index}`);
+ 					request.input(`v${index}`, item[col]);
+ 				}
+ 
+@@ -221,7 +238,7 @@ async
+ 
+ 					const query = `DELETE FROM ${escapeTableName(
+ 						table,
+-					)} WHERE [${deleteKey}] IN (${valuesPlaceholder.join(', ')});`;
++					)} WHERE ${escapeIdentifier(deleteKey)} IN (${valuesPlaceholder.join(', ')});`;
+ 
+ 					return await request.query(query);
+ 				});
+diff --git a/packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts b/packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts
+--- a/packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts
++++ b/packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts
+@@ -1,7 +1,46 @@
+-import type { INodeProperties } from 'n8n-workflow';
++import type { INodeProperties, INodePropertyOptions } from 'n8n-workflow';
+ 
+ import { BATCH_MODE, SINGLE } from '../helpers/interfaces';
+ 
++export const operatorOptions: INodePropertyOptions[] = [
++	{
++		name: 'Equal',
++		value: 'equal',
++	},
++	{
++		name: 'Not Equal',
++		value: '!=',
++	},
++	{
++		name: 'Like',
++		value: 'LIKE',
++	},
++	{
++		name: 'Greater Than',
++		value: '>',
++	},
++	{
++		name: 'Less Than',
++		value: '<',
++	},
++	{
++		name: 'Greater Than Or Equal',
++		value: '>=',
++	},
++	{
++		name: 'Less Than Or Equal',
++		value: '<=',
++	},
++	{
++		name: 'Is Null',
++		value: 'IS NULL',
++	},
++	{
++		name: 'Is Not Null',
++		value: 'IS NOT NULL',
++	},
++];
++
+ export const tableRLC: INodeProperties = {
+ 	displayName: 'Table',
+ 	name: 'table',
+@@ -257,44 +296,7 @@
+ 					description:
+ 						"The operator to check the column against. When using 'LIKE' operator percent sign ( %) matches zero or more characters, underscore ( _ ) matches any single character.",
+ 					// eslint-disable-next-line n8n-nodes-base/node-param-options-type-unsorted-items
+-					options: [
+-						{
+-							name: 'Equal',
+-							value: 'equal',
+-						},
+-						{
+-							name: 'Not Equal',
+-							value: '!=',
+-						},
+-						{
+-							name: 'Like',
+-							value: 'LIKE',
+-						},
+-						{
+-							name: 'Greater Than',
+-							value: '>',
+-						},
+-						{
+-							name: 'Less Than',
+-							value: '<',
+-						},
+-						{
+-							name: 'Greater Than Or Equal',
+-							value: '>=',
+-						},
+-						{
+-							name: 'Less Than Or Equal',
+-							value: '<=',
+-						},
+-						{
+-							name: 'Is Null',
+-							value: 'IS NULL',
+-						},
+-						{
+-							name: 'Is Not Null',
+-							value: 'IS NOT NULL',
+-						},
+-					],
++					options: operatorOptions,
+ 					default: 'equal',
+ 				},
+ 				{
+diff --git a/packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts b/packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts
+--- a/packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts
++++ b/packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts
+@@ -1,20 +1,10 @@
+-import type {
+-	IDataObject,
+-	IExecuteFunctions,
+-	INodeExecutionData,
+-	INodeProperties,
+-} from 'n8n-workflow';
++import type { IExecuteFunctions, INodeExecutionData, INodeProperties } from 'n8n-workflow';
+ import { NodeOperationError } from 'n8n-workflow';
+ 
+ import { updateDisplayOptions } from '@utils/utilities';
+ 
+-import type {
+-	QueryRunner,
+-	QueryValues,
+-	QueryWithValues,
+-	WhereClause,
+-} from '../../helpers/interfaces';
+-import { addWhereClauses, escapeSqlIdentifier } from '../../helpers/utils';
++import type { QueryRunner, QueryValues, QueryWithValues } from '../../helpers/interfaces';
++import { addWhereClauses, escapeSqlIdentifier, getWhereClauses } from '../../helpers/utils';
+ import {
+ 	optionsCollection,
+ 	selectRowsFixedCollection,
+@@ -105,8 +95,7 @@ async
+ 		}
+ 
+ 		if (deleteCommand === 'delete') {
+-			const whereClauses =
+-				((this.getNodeParameter('where', i, []) as IDataObject).values as WhereClause[]) || [];
++			const whereClauses = getWhereClauses(this, i);
+ 
+ 			const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+ 
+diff --git a/packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts b/packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts
+--- a/packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts
++++ b/packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts
+@@ -7,14 +7,13 @@
+ 
+ import { updateDisplayOptions } from '@utils/utilities';
+ 
+-import type {
+-	QueryRunner,
+-	QueryValues,
+-	QueryWithValues,
+-	SortRule,
+-	WhereClause,
+-} from '../../helpers/interfaces';
+-import { addSortRules, addWhereClauses, escapeSqlIdentifier } from '../../helpers/utils';
++import type { QueryRunner, QueryValues, QueryWithValues, SortRule } from '../../helpers/interfaces';
++import {
++	addSortRules,
++	addWhereClauses,
++	escapeSqlIdentifier,
++	getWhereClauses,
++} from '../../helpers/utils';
+ import {
+ 	optionsCollection,
+ 	sortFixedCollection,
+@@ -98,8 +97,7 @@ async
+ 
+ 		let values: QueryValues = [];
+ 
+-		const whereClauses =
+-			((this.getNodeParameter('where', i, []) as IDataObject).values as WhereClause[]) || [];
++		const whereClauses = getWhereClauses(this, i);
+ 
+ 		const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+ 
+diff --git a/packages/nodes-base/nodes/MySql/v2/helpers/utils.ts b/packages/nodes-base/nodes/MySql/v2/helpers/utils.ts
+--- a/packages/nodes-base/nodes/MySql/v2/helpers/utils.ts
++++ b/packages/nodes-base/nodes/MySql/v2/helpers/utils.ts
+@@ -19,6 +19,7 @@
+ } from './interfaces';
+ import { BATCH_MODE } from './interfaces';
+ import { generatePairedItemData } from '../../../../utils/utilities';
++import { operatorOptions } from '../actions/common.descriptions';
+ 
+ export function escapeSqlIdentifier(identifier: string): string {
+ 	const parts = identifier.match(/(`[^`]*`|[^.`]+)/g) ?? [];
+@@ -547,8 +548,8 @@ export
+ 
+ 	rules.forEach((rule, index) => {
+ 		const endWith = index === rules.length - 1 ? '' : ',';
+-
+-		orderByQuery += ` ${escapeSqlIdentifier(rule.column)} ${rule.direction}${endWith}`;
++		const direction = rule.direction === 'ASC' ? 'ASC' : 'DESC';
++		orderByQuery += ` ${escapeSqlIdentifier(rule.column)} ${direction}${endWith}`;
+ 	});
+ 
+ 	return [`${query}${orderByQuery}`, replacements.concat(...values)];
+@@ -575,3 +576,34 @@ export
+ 
+ 	return returnData;
+ }
++
++// operations use 'equal' instead of '=' because of the way expressions are handled
++// manually add '=' to allow entering it instead of 'equal'
++const conditionSet = new Set(operatorOptions.map((option) => option.value)).add('=');
++
++export const isWhereClause = (clause: unknown): clause is WhereClause => {
++	if (typeof clause !== 'object' || clause === null) return false;
++	if (!('column' in clause)) return false;
++	if (
++		!('condition' in clause) ||
++		typeof clause.condition !== 'string' ||
++		!conditionSet.has(clause.condition)
++	)
++		return false;
++	return true;
++};
++
++export const getWhereClauses = (ctx: IExecuteFunctions, itemIndex: number): WhereClause[] => {
++	const whereClauses = ctx.getNodeParameter('where', itemIndex, []) as IDataObject;
++	const whereClausesValues = whereClauses.values as unknown[];
++	if (!Array.isArray(whereClausesValues)) {
++		return [];
++	}
++	const someInvalid = whereClausesValues.some((clause) => !isWhereClause(clause));
++	if (someInvalid) {
++		throw new NodeOperationError(ctx.getNode(), 'Invalid where clause', {
++			itemIndex,
++		});
++	}
++	return whereClausesValues as WhereClause[];
++};
+diff --git a/packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts b/packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts
+--- a/packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts
++++ b/packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts
+@@ -1,4 +1,43 @@
+-import type { INodeProperties } from 'n8n-workflow';
++import type { INodeProperties, INodePropertyOptions } from 'n8n-workflow';
++
++export const operatorOptions: INodePropertyOptions[] = [
++	{
++		name: 'Equal',
++		value: 'equal',
++	},
++	{
++		name: 'Not Equal',
++		value: '!=',
++	},
++	{
++		name: 'Like',
++		value: 'LIKE',
++	},
++	{
++		name: 'Greater Than',
++		value: '>',
++	},
++	{
++		name: 'Less Than',
++		value: '<',
++	},
++	{
++		name: 'Greater Than Or Equal',
++		value: '>=',
++	},
++	{
++		name: 'Less Than Or Equal',
++		value: '<=',
++	},
++	{
++		name: 'Is Null',
++		value: 'IS NULL',
++	},
++	{
++		name: 'Is Not Null',
++		value: 'IS NOT NULL',
++	},
++];
+ 
+ export const optionsCollection: INodeProperties = {
+ 	displayName: 'Options',
+@@ -241,44 +280,7 @@
+ 					description:
+ 						"The operator to check the column against. When using 'LIKE' operator percent sign ( %) matches zero or more characters, underscore ( _ ) matches any single character.",
+ 					// eslint-disable-next-line n8n-nodes-base/node-param-options-type-unsorted-items
+-					options: [
+-						{
+-							name: 'Equal',
+-							value: 'equal',
+-						},
+-						{
+-							name: 'Not Equal',
+-							value: '!=',
+-						},
+-						{
+-							name: 'Like',
+-							value: 'LIKE',
+-						},
+-						{
+-							name: 'Greater Than',
+-							value: '>',
+-						},
+-						{
+-							name: 'Less Than',
+-							value: '<',
+-						},
+-						{
+-							name: 'Greater Than Or Equal',
+-							value: '>=',
+-						},
+-						{
+-							name: 'Less Than Or Equal',
+-							value: '<=',
+-						},
+-						{
+-							name: 'Is Null',
+-							value: 'IS NULL',
+-						},
+-						{
+-							name: 'Is Not Null',
+-							value: 'IS NOT NULL',
+-						},
+-					],
++					options: operatorOptions,
+ 					default: 'equal',
+ 				},
+ 				{
+diff --git a/packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts b/packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts
+--- a/packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts
++++ b/packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts
+@@ -1,9 +1,4 @@
+-import type {
+-	IDataObject,
+-	IExecuteFunctions,
+-	INodeExecutionData,
+-	INodeProperties,
+-} from 'n8n-workflow';
++import type { IExecuteFunctions, INodeExecutionData, INodeProperties } from 'n8n-workflow';
+ import { NodeOperationError } from 'n8n-workflow';
+ 
+ import { updateDisplayOptions } from '@utils/utilities';
+@@ -14,9 +9,8 @@
+ 	QueriesRunner,
+ 	QueryValues,
+ 	QueryWithValues,
+-	WhereClause,
+ } from '../../helpers/interfaces';
+-import { addWhereClauses } from '../../helpers/utils';
++import { addWhereClauses, getWhereClauses } from '../../helpers/utils';
+ import {
+ 	combineConditionsCollection,
+ 	optionsCollection,
+@@ -130,8 +124,7 @@ async
+ 		}
+ 
+ 		if (deleteCommand === 'delete') {
+-			const whereClauses =
+-				((this.getNodeParameter('where', i, []) as IDataObject).values as WhereClause[]) || [];
++			const whereClauses = getWhereClauses(this, i);
+ 
+ 			const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+ 
+diff --git a/packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts b/packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts
+--- a/packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts
++++ b/packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts
+@@ -1,8 +1,9 @@
+-import type {
+-	IDataObject,
+-	IExecuteFunctions,
+-	INodeExecutionData,
+-	INodeProperties,
++import {
++	tryToParseNumber,
++	type IDataObject,
++	type IExecuteFunctions,
++	type INodeExecutionData,
++	type INodeProperties,
+ } from 'n8n-workflow';
+ 
+ import { updateDisplayOptions } from '@utils/utilities';
+@@ -14,9 +15,13 @@
+ 	QueryValues,
+ 	QueryWithValues,
+ 	SortRule,
+-	WhereClause,
+ } from '../../helpers/interfaces';
+-import { addSortRules, addWhereClauses, replaceEmptyStringsByNulls } from '../../helpers/utils';
++import {
++	addSortRules,
++	addWhereClauses,
++	getWhereClauses,
++	replaceEmptyStringsByNulls,
++} from '../../helpers/utils';
+ import {
+ 	combineConditionsCollection,
+ 	optionsCollection,
+@@ -104,8 +109,7 @@ async
+ 			query = `SELECT $${values.length}:name FROM $1:name.$2:name`;
+ 		}
+ 
+-		const whereClauses =
+-			((this.getNodeParameter('where', i, []) as IDataObject).values as WhereClause[]) || [];
++		const whereClauses = getWhereClauses(this, i);
+ 
+ 		const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+ 
+@@ -125,8 +129,10 @@ async
+ 
+ 		const returnAll = this.getNodeParameter('returnAll', i, false);
+ 		if (!returnAll) {
+-			const limit = this.getNodeParameter('limit', i, 50);
+-			query += ` LIMIT ${limit}`;
++			const limitRaw = this.getNodeParameter('limit', i, 50);
++			const limit = tryToParseNumber(limitRaw);
++			values.push(limit);
++			query += ` LIMIT $${values.length}`;
+ 		}
+ 
+ 		const queryWithValues = { query, values };
+diff --git a/packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts b/packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts
+--- a/packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts
++++ b/packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts
+@@ -22,6 +22,7 @@
+ 	WhereClause,
+ } from './interfaces';
+ import { generatePairedItemData } from '../../../../utils/utilities';
++import { operatorOptions } from '../actions/common.descriptions';
+ 
+ export function isJSON(str: string) {
+ 	try {
+@@ -626,6 +627,37 @@ export
+ 	return newData;
+ };
+ 
++// operations use 'equal' instead of '=' because of the way expressions are handled
++// manually add '=' to allow entering it instead of 'equal'
++const conditionSet = new Set(operatorOptions.map((option) => option.value)).add('=');
++
++export const isWhereClause = (clause: unknown): clause is WhereClause => {
++	if (typeof clause !== 'object' || clause === null) return false;
++	if (!('column' in clause)) return false;
++	if (
++		!('condition' in clause) ||
++		typeof clause.condition !== 'string' ||
++		!conditionSet.has(clause.condition)
++	)
++		return false;
++	return true;
++};
++
++export const getWhereClauses = (ctx: IExecuteFunctions, itemIndex: number): WhereClause[] => {
++	const whereClauses = ctx.getNodeParameter('where', itemIndex, []) as IDataObject;
++	const whereClausesValues = whereClauses.values as unknown[];
++	if (!Array.isArray(whereClausesValues)) {
++		return [];
++	}
++	const someInvalid = whereClausesValues.some((clause) => !isWhereClause(clause));
++	if (someInvalid) {
++		throw new NodeOperationError(ctx.getNode(), 'Invalid where clause', {
++			itemIndex,
++		});
++	}
++	return whereClausesValues as WhereClause[];
++};
++
+ export const runQueriesAndHandleErrors = async (
+ 	runQueries: QueriesRunner,
+ 	queries: QueryWithValues[],
+
+===== packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts:89-95 =====
+export function formatColumns(columns: string) {
+	return columns
+		.split(',')
+		.map((column) => escapeIdentifier(column.trim()))
+		.join(', ');
+}
+
+
+===== packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts:114-143 =====
+	return new mssql.ConnectionPool(config);
+}
+
+export function escapeIdentifier(identifier: string) {
+	if (identifier.startsWith('[') && identifier.endsWith(']')) {
+		identifier = identifier.slice(1, -1);
+	}
+
+	return `[${identifier.replaceAll(']', ']]')}]`;
+}
+
+export function escapeTableName(table: string) {
+	table = table.trim();
+	if (table.startsWith('[') && table.endsWith(']')) {
+		return (
+			table
+				// remove outer brackets
+				.slice(1, -1)
+				// split by inner parts, for example when database name is provided in form of [db].[dbo].[receipts]
+				.split('].[')
+				.map((part) => escapeIdentifier(`[${part}]`))
+				.join('.')
+		);
+	}
+
+	return escapeIdentifier(table);
+}
+
+const MSSQL_PARAMETER_LIMIT = 2100;
+
+
+===== packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts:192-218 =====
+export async function updateOperation(tables: ITables, pool: mssql.ConnectionPool) {
+	return await executeQueryQueue(
+		tables,
+		({ table, columnString, items }: OperationInputData): Array<Promise<object>> => {
+			return items.map(async (item) => {
+				const request = pool.request();
+				const columns = columnString.split(',').map((column) => column.trim());
+
+				const setValues: string[] = [];
+				const updateKey = item.updateKey as string;
+				const condition = `${escapeIdentifier(updateKey)} = @condition`;
+				request.input('condition', item[updateKey]);
+
+				for (const [index, col] of columns.entries()) {
+					setValues.push(`${escapeIdentifier(col)} = @v${index}`);
+					request.input(`v${index}`, item[col]);
+				}
+
+				const query = `UPDATE ${escapeTableName(table)} SET ${setValues.join(
+					', ',
+				)} WHERE ${condition};`;
+
+				return await request.query(query);
+			});
+		},
+	);
+}
+
+===== packages/nodes-base/nodes/Microsoft/Sql/GenericFunctions.ts:220-256 =====
+export async function deleteOperation(tables: ITables, pool: mssql.ConnectionPool) {
+	const queriesResults = await Promise.all(
+		Object.keys(tables).map(async (table) => {
+			const deleteKeyResults = Object.keys(tables[table]).map(async (deleteKey) => {
+				const deleteItemsList = chunk(
+					tables[table][deleteKey].map((item) =>
+						copyInputItem(item as INodeExecutionData, [deleteKey]),
+					),
+					1000,
+				);
+				const queryQueue = deleteItemsList.map(async (deleteValues) => {
+					const request = pool.request();
+					const valuesPlaceholder: string[] = [];
+
+					for (const [index, entry] of deleteValues.entries()) {
+						valuesPlaceholder.push(`@v${index}`);
+						request.input(`v${index}`, entry[deleteKey]);
+					}
+
+					const query = `DELETE FROM ${escapeTableName(
+						table,
+					)} WHERE ${escapeIdentifier(deleteKey)} IN (${valuesPlaceholder.join(', ')});`;
+
+					return await request.query(query);
+				});
+				return await Promise.all(queryQueue);
+			});
+			return await Promise.all(deleteKeyResults);
+		}),
+	);
+
+	return flatten(queriesResults).reduce(
+		(acc: number, resp: mssql.IResult<object>): number =>
+			(acc += resp.rowsAffected.reduce((sum, val) => (sum += val))),
+		0,
+	);
+}
+
+===== packages/nodes-base/nodes/MySql/MySql.node.ts:1-31 =====
+import type { INodeTypeBaseDescription, IVersionedNodeType } from 'n8n-workflow';
+import { VersionedNodeType } from 'n8n-workflow';
+
+import { MySqlV1 } from './v1/MySqlV1.node';
+import { MySqlV2 } from './v2/MySqlV2.node';
+
+export class MySql extends VersionedNodeType {
+	constructor() {
+		const baseDescription: INodeTypeBaseDescription = {
+			displayName: 'MySQL',
+			name: 'mySql',
+			icon: { light: 'file:mysql.svg', dark: 'file:mysql.dark.svg' },
+			group: ['input'],
+			defaultVersion: 2.5,
+			description: 'Get, add and update data in MySQL',
+			parameterPane: 'wide',
+		};
+
+		const nodeVersions: IVersionedNodeType['nodeVersions'] = {
+			1: new MySqlV1(baseDescription),
+			2: new MySqlV2(baseDescription),
+			2.1: new MySqlV2(baseDescription),
+			2.2: new MySqlV2(baseDescription),
+			2.3: new MySqlV2(baseDescription),
+			2.4: new MySqlV2(baseDescription),
+			2.5: new MySqlV2(baseDescription),
+		};
+
+		super(nodeVersions, baseDescription);
+	}
+}
+
+===== packages/nodes-base/nodes/MySql/v1/MySqlV1.node.ts:343-410 =====
+		} else if (operation === 'insert') {
+			// ----------------------------------
+			//         insert
+			// ----------------------------------
+
+			try {
+				const table = this.getNodeParameter('table', 0, '', { extractValue: true }) as string;
+				const columnString = this.getNodeParameter('columns', 0) as string;
+				const columns = columnString.split(',').map((column) => column.trim());
+				const insertItems = this.helpers.copyInputItems(items, columns);
+				const insertPlaceholder = `(${columns.map((_column) => '?').join(',')})`;
+				const options = this.getNodeParameter('options', 0);
+				const insertIgnore = options.ignore as boolean;
+				const insertPriority = options.priority as string;
+
+				const insertSQL = `INSERT ${insertPriority || ''} ${
+					insertIgnore ? 'IGNORE' : ''
+				} INTO ${table}(${columnString}) VALUES ${items
+					.map((_item) => insertPlaceholder)
+					.join(',')};`;
+				const queryItems = insertItems.reduce(
+					(collection: IDataObject[], item) =>
+						collection.concat(Object.values(item) as IDataObject[]),
+					[],
+				);
+
+				const queryResult = await connection.query(insertSQL, queryItems);
+
+				returnItems = this.helpers.returnJsonArray(queryResult[0] as unknown as IDataObject);
+			} catch (error) {
+				if (this.continueOnFail()) {
+					returnItems = this.helpers.returnJsonArray({ error: error.message });
+				} else {
+					await connection.end();
+					throw error;
+				}
+			}
+		} else if (operation === 'update') {
+			// ----------------------------------
+			//         update
+			// ----------------------------------
+
+			try {
+				const table = this.getNodeParameter('table', 0, '', { extractValue: true }) as string;
+				const updateKey = this.getNodeParameter('updateKey', 0) as string;
+				const columnString = this.getNodeParameter('columns', 0) as string;
+				const columns = columnString.split(',').map((column) => column.trim());
+
+				if (!columns.includes(updateKey)) {
+					columns.unshift(updateKey);
+				}
+
+				const updateItems = this.helpers.copyInputItems(items, columns);
+				const updateSQL = `UPDATE ${table} SET ${columns
+					.map((column) => `${column} = ?`)
+					.join(',')} WHERE ${updateKey} = ?;`;
+				const queryQueue = updateItems.map(
+					async (item) =>
+						await connection.query(updateSQL, Object.values(item).concat(item[updateKey])),
+				);
+				const queryResult = await Promise.all(queryQueue);
+				returnItems = this.helpers.returnJsonArray(
+					queryResult.map((result) => result[0]) as unknown as IDataObject[],
+				);
+			} catch (error) {
+				if (this.continueOnFail()) {
+					returnItems = this.helpers.returnJsonArray({ error: error.message });
+				} else {
+
+===== packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts:1-53 =====
+import type { INodeProperties, INodePropertyOptions } from 'n8n-workflow';
+
+import { BATCH_MODE, SINGLE } from '../helpers/interfaces';
+
+export const operatorOptions: INodePropertyOptions[] = [
+	{
+		name: 'Equal',
+		value: 'equal',
+	},
+	{
+		name: 'Not Equal',
+		value: '!=',
+	},
+	{
+		name: 'Like',
+		value: 'LIKE',
+	},
+	{
+		name: 'Greater Than',
+		value: '>',
+	},
+	{
+		name: 'Less Than',
+		value: '<',
+	},
+	{
+		name: 'Greater Than Or Equal',
+		value: '>=',
+	},
+	{
+		name: 'Less Than Or Equal',
+		value: '<=',
+	},
+	{
+		name: 'Is Null',
+		value: 'IS NULL',
+	},
+	{
+		name: 'Is Not Null',
+		value: 'IS NOT NULL',
+	},
+];
+
+export const tableRLC: INodeProperties = {
+	displayName: 'Table',
+	name: 'table',
+	type: 'resourceLocator',
+	default: { mode: 'list', value: '' },
+	required: true,
+	description: 'The table you want to work on',
+	modes: [
+		{
+			displayName: 'From List',
+
+===== packages/nodes-base/nodes/MySql/v2/actions/common.descriptions.ts:289-309 =====
+						loadOptionsDependsOn: ['schema.value', 'table.value'],
+					},
+				},
+				{
+					displayName: 'Operator',
+					name: 'condition',
+					type: 'options',
+					description:
+						"The operator to check the column against. When using 'LIKE' operator percent sign ( %) matches zero or more characters, underscore ( _ ) matches any single character.",
+					// eslint-disable-next-line n8n-nodes-base/node-param-options-type-unsorted-items
+					options: operatorOptions,
+					default: 'equal',
+				},
+				{
+					displayName: 'Value',
+					name: 'value',
+					type: 'string',
+					displayOptions: {
+						hide: {
+							condition: ['IS NULL', 'IS NOT NULL'],
+						},
+
+===== packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts:1-68 =====
+import type { IExecuteFunctions, INodeExecutionData, INodeProperties } from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
+
+import { updateDisplayOptions } from '@utils/utilities';
+
+import type { QueryRunner, QueryValues, QueryWithValues } from '../../helpers/interfaces';
+import { addWhereClauses, escapeSqlIdentifier, getWhereClauses } from '../../helpers/utils';
+import {
+	optionsCollection,
+	selectRowsFixedCollection,
+	combineConditionsCollection,
+} from '../common.descriptions';
+
+const properties: INodeProperties[] = [
+	{
+		displayName: 'Command',
+		name: 'deleteCommand',
+		type: 'options',
+		default: 'truncate',
+		options: [
+			{
+				name: 'Truncate',
+				value: 'truncate',
+				description: "Only removes the table's data and preserves the table's structure",
+			},
+			{
+				name: 'Delete',
+				value: 'delete',
+				description:
+					"Delete the rows that match the 'Select Rows' conditions below. If no selection is made, all rows in the table are deleted.",
+			},
+			{
+				name: 'Drop',
+				value: 'drop',
+				description: "Deletes the table's data and also the table's structure permanently",
+			},
+		],
+	},
+	{
+		...selectRowsFixedCollection,
+		displayOptions: {
+			show: {
+				deleteCommand: ['delete'],
+			},
+		},
+	},
+	{
+		...combineConditionsCollection,
+		displayOptions: {
+			show: {
+				deleteCommand: ['delete'],
+			},
+		},
+	},
+	optionsCollection,
+];
+
+const displayOptions = {
+	show: {
+		resource: ['database'],
+		operation: ['deleteTable'],
+	},
+	hide: {
+		table: [''],
+	},
+};
+
+export const description = updateDisplayOptions(displayOptions, properties);
+
+===== packages/nodes-base/nodes/MySql/v2/actions/database/deleteTable.operation.ts:70-128 =====
+export async function execute(
+	this: IExecuteFunctions,
+	inputItems: INodeExecutionData[],
+	runQueries: QueryRunner,
+): Promise<INodeExecutionData[]> {
+	let returnData: INodeExecutionData[] = [];
+
+	const queries: QueryWithValues[] = [];
+
+	for (let i = 0; i < inputItems.length; i++) {
+		const table = this.getNodeParameter('table', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		const deleteCommand = this.getNodeParameter('deleteCommand', i) as string;
+
+		let query = '';
+		let values: QueryValues = [];
+
+		if (deleteCommand === 'drop') {
+			query = `DROP TABLE IF EXISTS ${escapeSqlIdentifier(table)}`;
+		}
+
+		if (deleteCommand === 'truncate') {
+			query = `TRUNCATE TABLE ${escapeSqlIdentifier(table)}`;
+		}
+
+		if (deleteCommand === 'delete') {
+			const whereClauses = getWhereClauses(this, i);
+
+			const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+
+			[query, values] = addWhereClauses(
+				this.getNode(),
+				i,
+				`DELETE FROM ${escapeSqlIdentifier(table)}`,
+				whereClauses,
+				values,
+				combineConditions,
+			);
+		}
+
+		if (query === '') {
+			throw new NodeOperationError(
+				this.getNode(),
+				'Invalid delete command, only drop, delete and truncate are supported ',
+				{ itemIndex: i },
+			);
+		}
+
+		const queryWithValues = { query, values };
+
+		queries.push(queryWithValues);
+	}
+
+	returnData = await runQueries(queries);
+
+	return returnData;
+}
+
+===== packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts:1-69 =====
+import type {
+	IDataObject,
+	IExecuteFunctions,
+	INodeExecutionData,
+	INodeProperties,
+} from 'n8n-workflow';
+
+import { updateDisplayOptions } from '@utils/utilities';
+
+import type { QueryRunner, QueryValues, QueryWithValues, SortRule } from '../../helpers/interfaces';
+import {
+	addSortRules,
+	addWhereClauses,
+	escapeSqlIdentifier,
+	getWhereClauses,
+} from '../../helpers/utils';
+import {
+	optionsCollection,
+	sortFixedCollection,
+	selectRowsFixedCollection,
+	combineConditionsCollection,
+} from '../common.descriptions';
+
+const properties: INodeProperties[] = [
+	{
+		displayName: 'Return All',
+		name: 'returnAll',
+		type: 'boolean',
+		default: false,
+		description: 'Whether to return all results or only up to a given limit',
+		displayOptions: {
+			show: {
+				resource: ['event'],
+				operation: ['getAll'],
+			},
+		},
+	},
+	{
+		displayName: 'Limit',
+		name: 'limit',
+		type: 'number',
+		default: 50,
+		description: 'Max number of results to return',
+		typeOptions: {
+			minValue: 1,
+		},
+		displayOptions: {
+			show: {
+				returnAll: [false],
+			},
+		},
+	},
+	selectRowsFixedCollection,
+	combineConditionsCollection,
+	sortFixedCollection,
+	optionsCollection,
+];
+
+const displayOptions = {
+	show: {
+		resource: ['database'],
+		operation: ['select'],
+	},
+	hide: {
+		table: [''],
+	},
+};
+
+export const description = updateDisplayOptions(displayOptions, properties);
+
+===== packages/nodes-base/nodes/MySql/v2/actions/database/select.operation.ts:71-131 =====
+export async function execute(
+	this: IExecuteFunctions,
+	inputItems: INodeExecutionData[],
+	runQueries: QueryRunner,
+): Promise<INodeExecutionData[]> {
+	let returnData: INodeExecutionData[] = [];
+
+	const queries: QueryWithValues[] = [];
+
+	for (let i = 0; i < inputItems.length; i++) {
+		const table = this.getNodeParameter('table', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		const outputColumns = this.getNodeParameter('options.outputColumns', i, ['*']) as string[];
+		const selectDistinct = this.getNodeParameter('options.selectDistinct', i, false) as boolean;
+
+		let query = '';
+		const SELECT = selectDistinct ? 'SELECT DISTINCT' : 'SELECT';
+
+		if (outputColumns.includes('*')) {
+			query = `${SELECT} * FROM ${escapeSqlIdentifier(table)}`;
+		} else {
+			const escapedColumns = outputColumns.map(escapeSqlIdentifier).join(', ');
+			query = `${SELECT} ${escapedColumns} FROM ${escapeSqlIdentifier(table)}`;
+		}
+
+		let values: QueryValues = [];
+
+		const whereClauses = getWhereClauses(this, i);
+
+		const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+
+		[query, values] = addWhereClauses(
+			this.getNode(),
+			i,
+			query,
+			whereClauses,
+			values,
+			combineConditions,
+		);
+
+		const sortRules =
+			((this.getNodeParameter('sort', i, []) as IDataObject).values as SortRule[]) || [];
+
+		[query, values] = addSortRules(query, sortRules, values);
+
+		const returnAll = this.getNodeParameter('returnAll', i, false);
+		if (!returnAll) {
+			const limit = this.getNodeParameter('limit', i, 50);
+			query += ' LIMIT ?';
+			values.push(limit);
+		}
+
+		queries.push({ query, values });
+	}
+
+	returnData = await runQueries(queries);
+
+	return returnData;
+}
+
+===== packages/nodes-base/nodes/MySql/v2/helpers/utils.ts:1-38 =====
+import type {
+	IDataObject,
+	IExecuteFunctions,
+	INode,
+	INodeExecutionData,
+	IPairedItemData,
+	NodeExecutionWithMetadata,
+} from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
+
+import type {
+	Mysql2Pool,
+	ParameterMatch,
+	QueryMode,
+	QueryValues,
+	QueryWithValues,
+	SortRule,
+	WhereClause,
+} from './interfaces';
+import { BATCH_MODE } from './interfaces';
+import { generatePairedItemData } from '../../../../utils/utilities';
+import { operatorOptions } from '../actions/common.descriptions';
+
+export function escapeSqlIdentifier(identifier: string): string {
+	const parts = identifier.match(/(`[^`]*`|[^.`]+)/g) ?? [];
+
+	return parts
+		.map((part) => {
+			const trimmedPart = part.trim();
+
+			if (trimmedPart.startsWith('`') && trimmedPart.endsWith('`')) {
+				return trimmedPart;
+			}
+
+			return `\`${trimmedPart}\``;
+		})
+		.join('.');
+}
+
+===== packages/nodes-base/nodes/MySql/v2/helpers/utils.ts:539-556 =====
+export function addSortRules(
+	query: string,
+	rules: SortRule[],
+	replacements: QueryValues,
+): [string, QueryValues] {
+	if (rules.length === 0) return [query, replacements];
+
+	let orderByQuery = ' ORDER BY';
+	const values: string[] = [];
+
+	rules.forEach((rule, index) => {
+		const endWith = index === rules.length - 1 ? '' : ',';
+		const direction = rule.direction === 'ASC' ? 'ASC' : 'DESC';
+		orderByQuery += ` ${escapeSqlIdentifier(rule.column)} ${direction}${endWith}`;
+	});
+
+	return [`${query}${orderByQuery}`, replacements.concat(...values)];
+}
+
+===== packages/nodes-base/nodes/MySql/v2/helpers/utils.ts:576-609 =====
+
+	return returnData;
+}
+
+// operations use 'equal' instead of '=' because of the way expressions are handled
+// manually add '=' to allow entering it instead of 'equal'
+const conditionSet = new Set(operatorOptions.map((option) => option.value)).add('=');
+
+export const isWhereClause = (clause: unknown): clause is WhereClause => {
+	if (typeof clause !== 'object' || clause === null) return false;
+	if (!('column' in clause)) return false;
+	if (
+		!('condition' in clause) ||
+		typeof clause.condition !== 'string' ||
+		!conditionSet.has(clause.condition)
+	)
+		return false;
+	return true;
+};
+
+export const getWhereClauses = (ctx: IExecuteFunctions, itemIndex: number): WhereClause[] => {
+	const whereClauses = ctx.getNodeParameter('where', itemIndex, []) as IDataObject;
+	const whereClausesValues = whereClauses.values as unknown[];
+	if (!Array.isArray(whereClausesValues)) {
+		return [];
+	}
+	const someInvalid = whereClausesValues.some((clause) => !isWhereClause(clause));
+	if (someInvalid) {
+		throw new NodeOperationError(ctx.getNode(), 'Invalid where clause', {
+			itemIndex,
+		});
+	}
+	return whereClausesValues as WhereClause[];
+};
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts:1-50 =====
+import type { INodeProperties, INodePropertyOptions } from 'n8n-workflow';
+
+export const operatorOptions: INodePropertyOptions[] = [
+	{
+		name: 'Equal',
+		value: 'equal',
+	},
+	{
+		name: 'Not Equal',
+		value: '!=',
+	},
+	{
+		name: 'Like',
+		value: 'LIKE',
+	},
+	{
+		name: 'Greater Than',
+		value: '>',
+	},
+	{
+		name: 'Less Than',
+		value: '<',
+	},
+	{
+		name: 'Greater Than Or Equal',
+		value: '>=',
+	},
+	{
+		name: 'Less Than Or Equal',
+		value: '<=',
+	},
+	{
+		name: 'Is Null',
+		value: 'IS NULL',
+	},
+	{
+		name: 'Is Not Null',
+		value: 'IS NOT NULL',
+	},
+];
+
+export const optionsCollection: INodeProperties = {
+	displayName: 'Options',
+	name: 'options',
+	type: 'collection',
+	placeholder: 'Add option',
+	default: {},
+	options: [
+		{
+			displayName: 'Cascade',
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/common.descriptions.ts:273-293 =====
+						loadOptionsDependsOn: ['schema.value', 'table.value'],
+					},
+				},
+				{
+					displayName: 'Operator',
+					name: 'condition',
+					type: 'options',
+					description:
+						"The operator to check the column against. When using 'LIKE' operator percent sign ( %) matches zero or more characters, underscore ( _ ) matches any single character.",
+					// eslint-disable-next-line n8n-nodes-base/node-param-options-type-unsorted-items
+					options: operatorOptions,
+					default: 'equal',
+				},
+				{
+					displayName: 'Value',
+					name: 'value',
+					type: 'string',
+					displayOptions: {
+						hide: {
+							condition: ['IS NULL', 'IS NOT NULL'],
+						},
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts:1-86 =====
+import type { IExecuteFunctions, INodeExecutionData, INodeProperties } from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
+
+import { updateDisplayOptions } from '@utils/utilities';
+
+import type {
+	PgpDatabase,
+	PostgresNodeOptions,
+	QueriesRunner,
+	QueryValues,
+	QueryWithValues,
+} from '../../helpers/interfaces';
+import { addWhereClauses, getWhereClauses } from '../../helpers/utils';
+import {
+	combineConditionsCollection,
+	optionsCollection,
+	whereFixedCollection,
+} from '../common.descriptions';
+
+const properties: INodeProperties[] = [
+	{
+		displayName: 'Command',
+		name: 'deleteCommand',
+		type: 'options',
+		default: 'truncate',
+		options: [
+			{
+				name: 'Truncate',
+				value: 'truncate',
+				description: "Only removes the table's data and preserves the table's structure",
+			},
+			{
+				name: 'Delete',
+				value: 'delete',
+				description:
+					"Delete the rows that match the 'Select Rows' conditions below. If no selection is made, all rows in the table are deleted.",
+			},
+			{
+				name: 'Drop',
+				value: 'drop',
+				description: "Deletes the table's data and also the table's structure permanently",
+			},
+		],
+	},
+	{
+		displayName: 'Restart Sequences',
+		name: 'restartSequences',
+		type: 'boolean',
+		default: false,
+		description: 'Whether to reset identity (auto-increment) columns to their initial values',
+		displayOptions: {
+			show: {
+				deleteCommand: ['truncate'],
+			},
+		},
+	},
+	{
+		...whereFixedCollection,
+		displayOptions: {
+			show: {
+				deleteCommand: ['delete'],
+			},
+		},
+	},
+	{
+		...combineConditionsCollection,
+		displayOptions: {
+			show: {
+				deleteCommand: ['delete'],
+			},
+		},
+	},
+	optionsCollection,
+];
+
+const displayOptions = {
+	show: {
+		resource: ['database'],
+		operation: ['deleteTable'],
+	},
+	hide: {
+		table: [''],
+	},
+};
+
+export const description = updateDisplayOptions(displayOptions, properties);
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/database/deleteTable.operation.ts:88-155 =====
+export async function execute(
+	this: IExecuteFunctions,
+	runQueries: QueriesRunner,
+	items: INodeExecutionData[],
+	nodeOptions: PostgresNodeOptions,
+	_db?: PgpDatabase,
+): Promise<INodeExecutionData[]> {
+	const queries: QueryWithValues[] = [];
+
+	for (let i = 0; i < items.length; i++) {
+		const options = this.getNodeParameter('options', i, {});
+
+		const schema = this.getNodeParameter('schema', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		const table = this.getNodeParameter('table', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		const deleteCommand = this.getNodeParameter('deleteCommand', i) as string;
+
+		let query = '';
+		let values: QueryValues = [schema, table];
+
+		if (deleteCommand === 'drop') {
+			const cascade = options.cascade ? ' CASCADE' : '';
+			query = `DROP TABLE IF EXISTS $1:name.$2:name${cascade}`;
+		}
+
+		if (deleteCommand === 'truncate') {
+			const identity = this.getNodeParameter('restartSequences', i, false)
+				? ' RESTART IDENTITY'
+				: '';
+			const cascade = options.cascade ? ' CASCADE' : '';
+			query = `TRUNCATE TABLE $1:name.$2:name${identity}${cascade}`;
+		}
+
+		if (deleteCommand === 'delete') {
+			const whereClauses = getWhereClauses(this, i);
+
+			const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+
+			[query, values] = addWhereClauses(
+				this.getNode(),
+				i,
+				'DELETE FROM $1:name.$2:name',
+				whereClauses,
+				values,
+				combineConditions,
+			);
+		}
+
+		if (query === '') {
+			throw new NodeOperationError(
+				this.getNode(),
+				'Invalid delete command, only drop, delete and truncate are supported ',
+				{ itemIndex: i },
+			);
+		}
+
+		const queryWithValues = { query, values };
+
+		queries.push(queryWithValues);
+	}
+
+	return await runQueries(queries, nodeOptions);
+}
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts:1-77 =====
+import {
+	tryToParseNumber,
+	type IDataObject,
+	type IExecuteFunctions,
+	type INodeExecutionData,
+	type INodeProperties,
+} from 'n8n-workflow';
+
+import { updateDisplayOptions } from '@utils/utilities';
+
+import type {
+	PgpDatabase,
+	PostgresNodeOptions,
+	QueriesRunner,
+	QueryValues,
+	QueryWithValues,
+	SortRule,
+} from '../../helpers/interfaces';
+import {
+	addSortRules,
+	addWhereClauses,
+	getWhereClauses,
+	replaceEmptyStringsByNulls,
+} from '../../helpers/utils';
+import {
+	combineConditionsCollection,
+	optionsCollection,
+	sortFixedCollection,
+	whereFixedCollection,
+} from '../common.descriptions';
+
+const properties: INodeProperties[] = [
+	{
+		displayName: 'Return All',
+		name: 'returnAll',
+		type: 'boolean',
+		default: false,
+		description: 'Whether to return all results or only up to a given limit',
+		displayOptions: {
+			show: {
+				resource: ['event'],
+				operation: ['getAll'],
+			},
+		},
+	},
+	{
+		displayName: 'Limit',
+		name: 'limit',
+		type: 'number',
+		default: 50,
+		description: 'Max number of results to return',
+		typeOptions: {
+			minValue: 1,
+		},
+		displayOptions: {
+			show: {
+				returnAll: [false],
+			},
+		},
+	},
+	whereFixedCollection,
+	combineConditionsCollection,
+	sortFixedCollection,
+	optionsCollection,
+];
+
+const displayOptions = {
+	show: {
+		resource: ['database'],
+		operation: ['select'],
+	},
+	hide: {
+		table: [''],
+	},
+};
+
+export const description = updateDisplayOptions(displayOptions, properties);
+
+===== packages/nodes-base/nodes/Postgres/v2/actions/database/select.operation.ts:79-143 =====
+export async function execute(
+	this: IExecuteFunctions,
+	runQueries: QueriesRunner,
+	items: INodeExecutionData[],
+	nodeOptions: PostgresNodeOptions,
+	_db?: PgpDatabase,
+): Promise<INodeExecutionData[]> {
+	items = replaceEmptyStringsByNulls(items, nodeOptions.replaceEmptyStrings as boolean);
+
+	const queries: QueryWithValues[] = [];
+
+	for (let i = 0; i < items.length; i++) {
+		const schema = this.getNodeParameter('schema', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		const table = this.getNodeParameter('table', i, undefined, {
+			extractValue: true,
+		}) as string;
+
+		let values: QueryValues = [schema, table];
+
+		const outputColumns = this.getNodeParameter('options.outputColumns', i, ['*']) as string[];
+
+		let query = '';
+
+		if (outputColumns.includes('*')) {
+			query = 'SELECT * FROM $1:name.$2:name';
+		} else {
+			values.push(outputColumns);
+			query = `SELECT $${values.length}:name FROM $1:name.$2:name`;
+		}
+
+		const whereClauses = getWhereClauses(this, i);
+
+		const combineConditions = this.getNodeParameter('combineConditions', i, 'AND') as string;
+
+		[query, values] = addWhereClauses(
+			this.getNode(),
+			i,
+			query,
+			whereClauses,
+			values,
+			combineConditions,
+		);
+
+		const sortRules =
+			((this.getNodeParameter('sort', i, []) as IDataObject).values as SortRule[]) || [];
+
+		[query, values] = addSortRules(query, sortRules, values);
+
+		const returnAll = this.getNodeParameter('returnAll', i, false);
+		if (!returnAll) {
+			const limitRaw = this.getNodeParameter('limit', i, 50);
+			const limit = tryToParseNumber(limitRaw);
+			values.push(limit);
+			query += ` LIMIT $${values.length}`;
+		}
+
+		const queryWithValues = { query, values };
+		queries.push(queryWithValues);
+	}
+
+	return await runQueries(queries, nodeOptions);
+}
+
+===== packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts:1-28 =====
+import type {
+	IDataObject,
+	IExecuteFunctions,
+	INode,
+	INodeExecutionData,
+	INodePropertyOptions,
+	NodeParameterValueType,
+} from 'n8n-workflow';
+import { NodeOperationError, deepCopy, jsonParse } from 'n8n-workflow';
+
+import type {
+	ColumnInfo,
+	EnumInfo,
+	PgpClient,
+	PgpDatabase,
+	PostgresNodeOptions,
+	QueriesRunner,
+	QueryMode,
+	QueryValues,
+	QueryWithValues,
+	SortRule,
+	WhereClause,
+} from './interfaces';
+import { generatePairedItemData } from '../../../../utils/utilities';
+import { operatorOptions } from '../actions/common.descriptions';
+
+export function isJSON(str: string) {
+	try {
+
+===== packages/nodes-base/nodes/Postgres/v2/helpers/utils.ts:627-663 =====
+	return newData;
+};
+
+// operations use 'equal' instead of '=' because of the way expressions are handled
+// manually add '=' to allow entering it instead of 'equal'
+const conditionSet = new Set(operatorOptions.map((option) => option.value)).add('=');
+
+export const isWhereClause = (clause: unknown): clause is WhereClause => {
+	if (typeof clause !== 'object' || clause === null) return false;
+	if (!('column' in clause)) return false;
+	if (
+		!('condition' in clause) ||
+		typeof clause.condition !== 'string' ||
+		!conditionSet.has(clause.condition)
+	)
+		return false;
+	return true;
+};
+
+export const getWhereClauses = (ctx: IExecuteFunctions, itemIndex: number): WhereClause[] => {
+	const whereClauses = ctx.getNodeParameter('where', itemIndex, []) as IDataObject;
+	const whereClausesValues = whereClauses.values as unknown[];
+	if (!Array.isArray(whereClausesValues)) {
+		return [];
+	}
+	const someInvalid = whereClausesValues.some((clause) => !isWhereClause(clause));
+	if (someInvalid) {
+		throw new NodeOperationError(ctx.getNode(), 'Invalid where clause', {
+			itemIndex,
+		});
+	}
+	return whereClausesValues as WhereClause[];
+};
+
+export const runQueriesAndHandleErrors = async (
+	runQueries: QueriesRunner,
+	queries: QueryWithValues[],

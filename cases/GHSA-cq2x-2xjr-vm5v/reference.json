@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cq2x-2xjr-vm5v",
+  "summary": "The first patch's lockout check is only in the OTP-generation branch. The validation branch only counts failures and never stops a guess, and OTPs never expire. The second patch wipes the stored OTP after failed guesses, requires a non-empty stored OTP, and adds a 5-minute expiry. Because $max_attempts is undefined in the validation branch, the wipe in practice happens after every wrong guess.",
+  "bypass_reasons": [
+    {
+      "check": "lib/otpl-class.php, OtpLoginFront::otpl_login_action() - OTP-validation branch (the else of `if (empty($email_otp))`). The otpl_login_attempts / otpl_last_failed_time lockout check added by the first patch only runs in the generation branch. The validation branch just increments the counter and never refuses a request.",
+      "bypass": "An unauthenticated attacker requests one OTP for a target email (e.g. an administrator), then sends unlimited POSTs to admin-ajax.php with action=otplaction, that email, a fresh nonce, and email_otp values from 100000 to 999999. Each request is compared against the stored emilotp with no lockout. When one matches, the code calls wp_set_current_user() and wp_set_auth_cookie() for the victim, giving the attacker a session as that user.",
+      "fixed_by": "lib/otpl-class.php, otpl_login_action() validation branch. On a failed guess, the second patch clears emilotp to '' once (failed_attempts + 1) >= $max_attempts. Since $max_attempts is undefined in this branch, the condition is always true, so the OTP is cleared after every wrong guess. A match now also requires $db_otp !== \"\" and hash_equals(). So further guesses cannot succeed. Getting a new OTP means going through the generation branch, whose lockout check is now cast to int and also requires (time() - $last_failed) < $lockout_period."
+    },
+    {
+      "check": "lib/otpl-class.php, OtpLoginFront::otpl_login_action() - the generated OTP (emilotp user meta) has no issue timestamp, and validation never checks its age.",
+      "bypass": "A single issued OTP stays valid until someone logs in with it. The lockout counter is also reset once the lockout period passes. So an attacker can keep brute-forcing the same stored code slowly over an unlimited time, staying under any rate limit, until it matches and wp_set_auth_cookie() is reached.",
+      "fixed_by": "lib/otpl-class.php, otpl_login_action(). On generation, the second patch stores emilotp_issued_at = time() (before sending the email). On validation, it requires (time() - $issued_at) < 5 * MINUTE_IN_SECONDS, so each OTP is only valid for 5 minutes."
+    }
+  ]
+}

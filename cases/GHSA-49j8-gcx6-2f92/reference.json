@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-49j8-gcx6-2f92",
+  "summary": "The first patch added only a single wp_http_validate_url() check on the starting URL in Download::download_file(). It left the unprotected Guzzle fallback and the unprotected header probe in File_Header in place. The second patch removes both of them.",
+  "bypass_reasons": [
+    {
+      "check": "includes/classes/import/downloader/download.php, Download::download_file() / guzzle_download(). wp_http_validate_url() checks only the starting URL, once. When wp_safe_remote_get() fails, the code still falls back to GuzzleHttp\\Client::request() with no SSRF protection and verify=false.",
+      "bypass": "The attacker sends wpie_import_upload_file_from_url with file_url set to an outside host that passes validation. That host answers with a 302 redirect to an internal target such as http://169.254.169.254/latest/meta-data/ or http://127.0.0.1/. A DNS-rebinding hostname that resolves to a public IP at check time and an internal IP afterwards also works. wp_safe_remote_get() checks every redirect target and returns a WP_Error. That error triggers guzzle_download(), which follows redirects on its own (allow_redirects is on by default) and does a fresh DNS lookup. It fetches the internal resource and writes it to the import file, and the attacker can then read it through the import preview. This is the same Guzzle-fallback SSRF as the original bug, with a single redirect added in front.",
+      "fixed_by": "The second patch deletes guzzle_download() and the fallback in download_file(), so the file is fetched only through wp_safe_remote_get(). That call checks every redirect hop, has 'redirection' => 5, and now uses sslverify=true."
+    },
+    {
+      "check": "includes/classes/import/downloader/file-header.php, File_Header::get_headers() / get_headers_by_guzzle_request(). This code runs in Downloader::download() before Download::download_file(). The first patch did not touch it, and it requests the URL without any validation.",
+      "bypass": "Any file_url, including a direct internal address or one that redirects to one, is first requested by PHP's native @get_headers($this->url, 1). That call sends a GET, follows redirects, and has no private-IP filter. If the request fails or returns 403, the code falls back to wp_safe_remote_head(). If that also fails, it makes an unprotected Guzzle HEAD request with verify=false. Either way the server sends requests to internal hosts and services. This works as a blind or status-revealing SSRF, and in the redirect attack above it supplies the 200 headers that let the request go on to the Guzzle download.",
+      "fixed_by": "The second patch makes get_filename() validate the URL with wp_http_validate_url() first. It replaces both get_headers() and the Guzzle HEAD fallback with wp_safe_remote_head(), plus a ranged wp_safe_remote_get() for servers that reject HEAD, both with sslverify=true. The patch also adds wp_http_validate_url() checks in Downloader::download() (downloader/manager.php) and WPIE_URL_Upload::wpie_download_file_from_url(), and cleans the input with Param::postSanitized('file_url','url')."
+    }
+  ]
+}

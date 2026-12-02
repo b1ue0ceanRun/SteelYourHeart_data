@@ -1,0 +1,1121 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/pyload/core/utils/fs.py b/src/pyload/core/utils/fs.py
+--- a/src/pyload/core/utils/fs.py
++++ b/src/pyload/core/utils/fs.py
+@@ -381,6 +381,16 @@ def which(filename):
+             return filename
+ 
+ 
++def is_within_directory(base_dir, target_dir):
++    """
++    Check if target_dir is within base_dir
++    """
++    # Use realpath for normalization to handle symlinks and traversal sequences
++    real_base = os.path.realpath(base_dir)
++    real_target = os.path.realpath(target_dir)
++    return os.path.commonpath([real_base, real_target]) == real_base
++
++
+ def safepath(value):
+     """
+     Remove invalid characters and truncate the path if needed.
+@@ -411,9 +421,19 @@ def safepath(value):
+ 
+ def safejoin(*args):
+     """
+-    os.path.join + safepath.
++    os.path.join + safepath, with path traversal protection.
++    Assumes the first argument is the base directory.
+     """
+-    return safepath(os.path.join(*args))
++    if len(args) < 1:
++        raise ValueError("At least one argument required (base directory)")
++
++    base = args[0]
++    safe_joined = safepath(os.path.join(*args))
++
++    if not is_within_directory(base, safe_joined):
++        raise ValueError("Path traversal attempt detected")
++
++    return safe_joined
+ 
+ 
+ def safename(value):
+diff --git a/src/pyload/plugins/extractors/HjSplit.py b/src/pyload/plugins/extractors/HjSplit.py
+--- a/src/pyload/plugins/extractors/HjSplit.py
++++ b/src/pyload/plugins/extractors/HjSplit.py
+@@ -1,13 +1,14 @@
+ import os
+ import re
+ 
++from pyload.core.utils.fs import safejoin
+ from pyload.plugins.base.extractor import ArchiveError, BaseExtractor
+ 
+ 
+ class HjSplit(BaseExtractor):
+     __name__ = "HjSplit"
+     __type__ = "extractor"
+-    __version__ = "0.02"
++    __version__ = "0.03"
+     __status__ = "testing"
+ 
+     __description__ = """HJSPLIT extractor plugin"""
+@@ -36,7 +37,7 @@ def chunks(self):
+ 
+         #: eventually Multipart Files
+         files.extend(
+-            os.path.join(dir, os.path.basename(_f))
++            safejoin(dir, os.path.basename(_f))
+             for _f in filter(self.ismultipart, [_x[1]['name'] for _x in self.pyfile.package().get_children().items()])
+             if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+         )
+@@ -83,7 +84,7 @@ def extract(self, password=None):
+                     size_total += os.path.getsize(chunks[i])
+ 
+         #: Now do the actual merge
+-        with open(os.path.join(self.dest, name), "wb") as output_file:
++        with open(safejoin(self.dest, name), "wb") as output_file:
+             size_written = 0
+             for part_filename in chunks:
+                 self.log_debug("Merging part", part_filename)
+diff --git a/src/pyload/plugins/extractors/SevenZip.py b/src/pyload/plugins/extractors/SevenZip.py
+--- a/src/pyload/plugins/extractors/SevenZip.py
++++ b/src/pyload/plugins/extractors/SevenZip.py
+@@ -4,6 +4,7 @@
+ 
+ from pyload import PKGDIR
+ from pyload.core.utils.convert import to_str
++from pyload.core.utils.fs import safejoin
+ from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+ from pyload.plugins.helpers import renice
+ 
+@@ -11,7 +12,7 @@
+ class SevenZip(BaseExtractor):
+     __name__ = "SevenZip"
+     __type__ = "extractor"
+-    __version__ = "0.39"
++    __version__ = "0.40"
+     __status__ = "testing"
+ 
+     __description__ = """7-Zip extractor plugin"""
+@@ -84,7 +85,7 @@ class SevenZip(BaseExtractor):
+     def find(cls):
+         try:
+             if os.name == "nt":
+-                cls.CMD = os.path.join(PKGDIR, "lib", "7z.exe")
++                cls.CMD = safejoin(PKGDIR, "lib", "7z.exe")
+ 
+             p = subprocess.Popen(
+                 [cls.CMD], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8"
+@@ -133,7 +134,7 @@ def verify(self, password=None):
+                 raise ArchiveError("Cannot find smallest file")
+ 
+             try:
+-                extracted = os.path.join(self.dest, smallest if self.fullpath else os.path.basename(smallest))
++                extracted = safejoin(self.dest, smallest if self.fullpath else os.path.basename(smallest))
+                 try:
+                     os.remove(extracted)
+                 except OSError as exc:
+@@ -198,7 +199,7 @@ def chunks(self):
+ 
+         #: eventually multi-part files
+         files.extend(
+-            os.path.join(dir, os.path.basename(_f))
++            safejoin(dir, os.path.basename(_f))
+             for _f in filter(self.ismultipart, os.listdir(dir))
+             if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+         )
+@@ -296,7 +297,7 @@ def _find_smallest_file(self, password=None):
+ 
+                 if not self.fullpath:
+                     f = os.path.basename(f)
+-                f = os.path.join(self.dest, f)
++                f = safejoin(self.dest, f)
+                 files.add(f)
+ 
+             self.smallest = smallest
+diff --git a/src/pyload/plugins/extractors/UnRar.py b/src/pyload/plugins/extractors/UnRar.py
+--- a/src/pyload/plugins/extractors/UnRar.py
++++ b/src/pyload/plugins/extractors/UnRar.py
+@@ -4,6 +4,7 @@
+ 
+ from pyload import PKGDIR
+ from pyload.core.utils.convert import to_str
++from pyload.core.utils.fs import safejoin
+ from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+ from pyload.plugins.helpers import renice
+ 
+@@ -11,7 +12,7 @@
+ class UnRar(BaseExtractor):
+     __name__ = "UnRar"
+     __type__ = "extractor"
+-    __version__ = "1.48"
++    __version__ = "1.49"
+     __status__ = "testing"
+ 
+     __config__ = [
+@@ -66,7 +67,7 @@ class UnRar(BaseExtractor):
+     def find(cls):
+         try:
+             if os.name == "nt":
+-                cls.CMD = os.path.join(PKGDIR, "lib", "RAR.exe")
++                cls.CMD = safejoin(PKGDIR, "lib", "RAR.exe")
+             else:
+                 cls.CMD = "rar"
+ 
+@@ -79,7 +80,7 @@ def find(cls):
+         except OSError:
+             try:
+                 if os.name == "nt":
+-                    cls.CMD = os.path.join(PKGDIR, "lib", "UnRAR.exe")
++                    cls.CMD = safejoin(PKGDIR, "lib", "UnRAR.exe")
+                 else:
+                     cls.CMD = "unrar"
+ 
+@@ -127,7 +128,7 @@ def verify(self, password=None):
+                 raise ArchiveError("Cannot find smallest file")
+ 
+             try:
+-                extracted = os.path.join(self.dest, smallest if self.fullpath else os.path.basename(smallest))
++                extracted = safejoin(self.dest, smallest if self.fullpath else os.path.basename(smallest))
+                 try:
+                     os.remove(extracted)
+                 except OSError:
+@@ -167,7 +168,7 @@ def repair(self):
+                 dir = os.path.dirname(self.filename)
+                 name = self._RE_FIXNAME.search(out).group(1)
+ 
+-                self.filename = os.path.join(dir, name)
++                self.filename = safejoin(dir, name)
+ 
+         return True
+ 
+@@ -224,7 +225,7 @@ def chunks(self):
+ 
+         #: eventually multi-part files
+         files.extend(
+-            os.path.join(dir, os.path.basename(_f))
++            safejoin(dir, os.path.basename(_f))
+             for _f in filter(self.ismultipart, os.listdir(dir))
+             if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+         )
+@@ -325,7 +326,7 @@ def _find_smallest_file(self, password=None):
+ 
+                 if not self.fullpath:
+                     f = os.path.basename(f)
+-                f = os.path.join(self.dest, f)
++                f = safejoin(self.dest, f)
+                 files.add(f)
+ 
+             self.smallest = smallest
+diff --git a/src/pyload/plugins/extractors/UnTar.py b/src/pyload/plugins/extractors/UnTar.py
+--- a/src/pyload/plugins/extractors/UnTar.py
++++ b/src/pyload/plugins/extractors/UnTar.py
+@@ -2,6 +2,7 @@
+ import sys
+ import tarfile
+ 
++from pyload.core.utils.fs import safejoin
+ from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError
+ 
+ 
+@@ -24,7 +25,7 @@ def _is_within_directory(directory, target):
+ class UnTar(BaseExtractor):
+     __name__ = "UnTar"
+     __type__ = "extractor"
+-    __version__ = "0.07"
++    __version__ = "0.08"
+     __status__ = "stable"
+ 
+     __description__ = """TAR extractor plugin"""
+@@ -56,7 +57,7 @@ def find(cls):
+ 
+     def list(self, password=None):
+         with tarfile.open(self.filename) as t:
+-            self.files = [os.path.join(self.dest, _f) for _f in t.getnames()]
++            self.files = [safejoin(self.dest, _f) for _f in t.getnames()]
+         return self.files
+ 
+     def verify(self, password=None):
+diff --git a/src/pyload/plugins/extractors/UnZip.py b/src/pyload/plugins/extractors/UnZip.py
+--- a/src/pyload/plugins/extractors/UnZip.py
++++ b/src/pyload/plugins/extractors/UnZip.py
+@@ -3,13 +3,14 @@
+ import zipfile
+ import fnmatch
+ 
++from pyload.core.utils.fs import safejoin
+ from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+ 
+ 
+ class UnZip(BaseExtractor):
+     __name__ = "UnZip"
+     __type__ = "extractor"
+-    __version__ = "1.28"
++    __version__ = "1.29"
+     __status__ = "stable"
+ 
+     __description__ = """ZIP extractor plugin"""
+@@ -53,7 +54,7 @@ def find(cls):
+     def list(self, password=None):
+         with zipfile.ZipFile(self.filename, "r") as z:
+             z.setpassword(password)
+-            self.files = [os.path.join(self.dest, _f)
++            self.files = [safejoin(self.dest, _f)
+                           for _f in z.namelist()
+                           if _f[-1] != os.path.sep]
+ 
+@@ -86,7 +87,7 @@ def extract(self, password=None):
+                            if not any(fnmatch.fnmatch(member, exclusion)
+                            for exclusion in self.excludefiles))
+                 z.extractall(self.dest, members = members)
+-                self.files = [os.path.join(self.dest, _f)
++                self.files = [safejoin(self.dest, _f)
+                               for _f in z.namelist()
+                               if _f[-1] != os.path.sep and _f in members]
+ 
+
+===== src/pyload/core/utils/fs.py:381-396 =====
+            return filename
+
+
+def is_within_directory(base_dir, target_dir):
+    """
+    Check if target_dir is within base_dir
+    """
+    # Use realpath for normalization to handle symlinks and traversal sequences
+    real_base = os.path.realpath(base_dir)
+    real_target = os.path.realpath(target_dir)
+    return os.path.commonpath([real_base, real_target]) == real_base
+
+
+def safepath(value):
+    """
+    Remove invalid characters and truncate the path if needed.
+
+===== src/pyload/core/utils/fs.py:421-439 =====
+
+def safejoin(*args):
+    """
+    os.path.join + safepath, with path traversal protection.
+    Assumes the first argument is the base directory.
+    """
+    if len(args) < 1:
+        raise ValueError("At least one argument required (base directory)")
+
+    base = args[0]
+    safe_joined = safepath(os.path.join(*args))
+
+    if not is_within_directory(base, safe_joined):
+        raise ValueError("Path traversal attempt detected")
+
+    return safe_joined
+
+
+def safename(value):
+
+===== src/pyload/plugins/addons/ExtractArchive.py:236-252 =====
+            pack_dl_folder = os.path.join(
+                dl_folder, pypack.folder, ""
+            )  #: Force trailing slash
+
+            #: Determine output folder
+            extract_folder = os.path.join(
+                pack_dl_folder, destination, ""
+            )  #: Force trailing slash
+
+            if subfolder:
+                extract_folder = os.path.join(
+                    extract_folder,
+                    pypack.folder or safename(pypack.name.replace("http://", "")),
+                )
+
+            if not exists(extract_folder):
+                os.makedirs(extract_folder)
+
+===== src/pyload/plugins/addons/ExtractArchive.py:298-330 =====
+                        for fid, fname, fout in targets:
+                            name = os.path.basename(fname)
+
+                            if not exists(fname):
+                                self.log_debug(name, "File not found")
+                                continue
+
+                            self.log_info(name, self._("Extract to: {}").format(fout))
+                            try:
+                                pyfile = self.pyload.files.get_file(fid)
+                                archive = Extractor(
+                                    pyfile,
+                                    fname,
+                                    fout,
+                                    fullpath,
+                                    overwrite,
+                                    excludefiles,
+                                    priority,
+                                    keepbroken,
+                                )
+
+                                thread.add_active(pyfile)
+                                archive.init()
+
+                                #: Save for removal from file processing list, which happens after deletion.
+                                #: So archive.chunks() would just return an empty list.
+                                chunks = archive.chunks()
+
+                                try:
+                                    new_files = self._extract(
+                                        pyfile, archive, pypack.password
+                                    )
+
+
+===== src/pyload/plugins/addons/ExtractArchive.py:443-503 =====
+            for pw in passwords:
+                try:
+                    pyfile.set_custom_status(self._("archive testing"))
+                    pyfile.set_progress(0)
+                    self.log_debug("Verifying using password: {}".format(pw or "None"))
+                    archive.verify(pw)
+                    pyfile.set_progress(100)
+
+                except PasswordError:
+                    if not encrypted:
+                        self.log_info(name, self._("Password protected"))
+                        encrypted = True
+                    self.log_debug("Password was wrong")
+
+                except CRCError as exc:
+                    self.log_debug(name, exc)
+                    self.log_info(name, self._("CRC Error"))
+
+                    if not self.repair:
+                        raise CRCError("Archive damaged")
+
+                    else:
+                        self.log_warning(name, self._("Repairing..."))
+                        pyfile.set_custom_status(self._("archive repairing"))
+                        pyfile.set_progress(0)
+                        repaired = archive.repair()
+                        pyfile.set_progress(100)
+
+                        if not repaired and not self.config.get("keepbroken"):
+                            raise CRCError("Archive damaged")
+
+                        else:
+                            self.add_password(pw)
+                            password = pw
+                            break
+
+                except ArchiveError as exc:
+                    raise ArchiveError(exc)
+
+                else:
+                    self.add_password(pw)
+                    password = pw
+                    self.log_debug("Password Correct")
+                    break
+
+            else:
+                if encrypted:
+                    raise PasswordError
+
+            pyfile.set_custom_status(self._("archive extracting"))
+
+            pyfile.set_progress(0)
+            self.log_debug(
+                "Extracting using password: {}".format(password or "None")
+            )
+            archive.extract(password)
+            pyfile.set_progress(100)
+
+            pyfile.set_status("processing")
+
+            extracted_files = archive.files or archive.list(password)
+
+===== src/pyload/plugins/base/extractor.py:117-152 =====
+    def __init__(
+        self,
+        pyfile,
+        filename,
+        out,
+        fullpath=True,
+        overwrite=False,
+        excludefiles=None,
+        priority=0,
+        keepbroken=False,
+    ):
+        """
+        Initialize extractor for specific file
+        """
+        self._init(pyfile.m.pyload)
+
+        self.pyfile = pyfile
+        self.filename = filename
+        self.name = os.path.basename(filename)
+        self.out = out
+        self.fullpath = fullpath
+        self.overwrite = overwrite
+        self.excludefiles = excludefiles or []
+        self.priority = priority
+        self.keepbroken = keepbroken
+        self.files = None
+
+        self.init()
+
+    @property
+    def target(self):
+        return os.fsdecode(self.filename)
+
+    @property
+    def dest(self):
+        return os.fsdecode(self.out)
+
+===== src/pyload/plugins/extractors/HjSplit.py:1-26 =====
+import os
+import re
+
+from pyload.core.utils.fs import safejoin
+from pyload.plugins.base.extractor import ArchiveError, BaseExtractor
+
+
+class HjSplit(BaseExtractor):
+    __name__ = "HjSplit"
+    __type__ = "extractor"
+    __version__ = "0.03"
+    __status__ = "testing"
+
+    __description__ = """HJSPLIT extractor plugin"""
+    __license__ = "GPLv3"
+    __authors__ = [("GammaC0de", "nitzo2001[AT]yahoo[DOT]com")]
+
+    VERSION = __version__
+
+    EXTENSIONS = [("001", r'(?<!7z\.)001')]
+
+    _RE_PART = re.compile(r'(?<!\.7z)\.\d{3}$')
+
+    BUFFER_SIZE = 4096
+
+    @classmethod
+
+===== src/pyload/plugins/extractors/HjSplit.py:34-49 =====
+    def chunks(self):
+        files = []
+        dir, name = os.path.split(self.filename)
+
+        #: eventually Multipart Files
+        files.extend(
+            safejoin(dir, os.path.basename(_f))
+            for _f in filter(self.ismultipart, [_x[1]['name'] for _x in self.pyfile.package().get_children().items()])
+            if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+        )
+
+        #: Actually extracted file
+        if self.filename not in files:
+            files.append(self.filename)
+
+        return files
+
+===== src/pyload/plugins/extractors/HjSplit.py:54-104 =====
+    def extract(self, password=None):
+        size_total = 0
+        name = os.path.basename(self.filename)[:-4]
+
+        chunks = sorted(self.chunks())
+        num_chunks = len(chunks)
+
+        #: Verify HjSplit consistency
+        if len(chunks) == 1:
+            raise ArchiveError(f"Cannot merge just one chunk '{chunks[0]}'")
+
+        for i in range(0, num_chunks):
+            if not os.path.isfile(chunks[i]):
+                raise ArchiveError(f"Chunk '{chunks[i]}' not found")
+
+            if i == 0:
+                chunk_size = os.path.getsize(chunks[i])
+
+            else:
+                if int(chunks[i][-3:]) != i + 1:
+                    missing_chunk = "{}.{:0>3d}".format(os.path.splitext(chunks[i])[0], i + 1)
+                    raise ArchiveError(f"Chunk '{missing_chunk}' is missing")
+
+                if i < num_chunks - 1:
+                    if os.path.getsize(chunks[i]) != chunk_size:
+                        raise ArchiveError(f"Invalid chunk size for chunk '{chunks[i]}'")
+
+                    size_total += chunk_size
+
+                else:
+                    size_total += os.path.getsize(chunks[i])
+
+        #: Now do the actual merge
+        with open(safejoin(self.dest, name), "wb") as output_file:
+            size_written = 0
+            for part_filename in chunks:
+                self.log_debug("Merging part", part_filename)
+
+                with open(part_filename, "rb") as part_file:
+                    while True:
+                        f_buffer = part_file.read(self.BUFFER_SIZE)
+                        if f_buffer:
+                            output_file.write(f_buffer)
+                            size_written += len(f_buffer)
+                            self.pyfile.set_progress((size_written * 100) // size_total)
+                        else:
+                            break
+
+                self.log_debug("Finished merging part", part_filename)
+
+            self.pyfile.set_progress(100)
+
+===== src/pyload/plugins/extractors/SevenZip.py:1-10 =====
+import os
+import re
+import subprocess
+
+from pyload import PKGDIR
+from pyload.core.utils.convert import to_str
+from pyload.core.utils.fs import safejoin
+from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+from pyload.plugins.helpers import renice
+
+
+===== src/pyload/plugins/extractors/SevenZip.py:12-105 =====
+class SevenZip(BaseExtractor):
+    __name__ = "SevenZip"
+    __type__ = "extractor"
+    __version__ = "0.40"
+    __status__ = "testing"
+
+    __description__ = """7-Zip extractor plugin"""
+    __license__ = "GPLv3"
+    __authors__ = [
+        ("Walter Purcaro", "vuolter@gmail.com"),
+        ("Michael Nowak", None),
+        ("GammaC0de", "nitzo2001[AT]yahoo[DOT]com")
+    ]
+
+    CMD = "7z"
+    EXTENSIONS = [
+        ("7z", r"7z(?:\.\d{3})?"),
+        "xz",
+        "gz",
+        "gzip",
+        "tgz",
+        "bz2",
+        "bzip2",
+        "tbz2",
+        "tbz",
+        "tar",
+        "wim",
+        "swm",
+        "lzma",
+        "rar",
+        "cab",
+        "arj",
+        "z",
+        "taz",
+        "cpio",
+        "rpm",
+        "deb",
+        "lzh",
+        "lha",
+        "chm",
+        "chw",
+        "hxs",
+        "iso",
+        "msi",
+        "doc",
+        "xls",
+        "ppt",
+        "dmg",
+        "xar",
+        "hfs",
+        "exe",
+        "ntfs",
+        "fat",
+        "vhd",
+        "mbr",
+        "squashfs",
+        "cramfs",
+        "scap",
+    ]
+
+    _RE_PART = re.compile(r"\.7z\.\d{3}|\.(part|r)\d+(\.rar|\.rev)?(\.bad)?|\.rar$", re.I)
+    _RE_FILES = re.compile(
+        r"([\d\-]+)\s+([\d:]+)\s+([RHSA.]+)\s+(\d+)\s+(?:(\d+)\s+)?(.+)"
+    )
+    _RE_ENCRYPTED_HEADER = re.compile(r"encrypted archive")
+    _RE_ENCRYPTED_FILES = re.compile(r"Encrypted\s+=\s+\+")
+    _RE_BADPWD = re.compile(r"Wrong password", re.I)
+    _RE_BADCRC = re.compile(r"CRC Failed|Can not open file", re.I)
+    _RE_VERSION = re.compile(
+        r"7-Zip\s(?:\(\w+\)\s)?(?:\[(?:32|64)\]\s)?(\d+\.\d+)", re.I
+    )
+
+    @classmethod
+    def find(cls):
+        try:
+            if os.name == "nt":
+                cls.CMD = safejoin(PKGDIR, "lib", "7z.exe")
+
+            p = subprocess.Popen(
+                [cls.CMD], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8"
+            )
+            out, err = (r.strip() if r else "" for r in p.communicate())
+
+        except OSError:
+            return False
+
+        else:
+            m = cls._RE_VERSION.search(out)
+            if m is not None:
+                cls.VERSION = m.group(1)
+
+            return True
+
+    @classmethod
+
+===== src/pyload/plugins/extractors/SevenZip.py:113-154 =====
+    def verify(self, password=None):
+        #: First we check if the header (file list) is protected
+        #: if the header is protected, we cen verify the password very fast without hassle
+        #: otherwise, we find the smallest file in the archive and then try to extract it
+
+        encrypted_header, encrypted_files = self._check_archive_encryption()
+        if encrypted_header:
+            p = self.call_cmd("l", "-slt", self.filename, password=password)
+            out, err = (r.strip() if r else "" for r in p.communicate())
+
+            if err:
+                if self._RE_ENCRYPTED_HEADER.search(err):
+                    raise PasswordError
+
+                else:
+                    raise ArchiveError(err)
+
+        elif encrypted_files:
+            #: search for smallest file and try to extract it to verify password
+            smallest = self._find_smallest_file(password=password)[0]
+            if smallest is None:
+                raise ArchiveError("Cannot find smallest file")
+
+            try:
+                extracted = safejoin(self.dest, smallest if self.fullpath else os.path.basename(smallest))
+                try:
+                    os.remove(extracted)
+                except OSError as exc:
+                    pass
+                self.extract(password=password, file=smallest)
+
+                #: Extraction was successful so exclude the file from further extraction
+                if smallest not in self.excludefiles:
+                    self.excludefiles.append(smallest)
+
+            except (PasswordError, CRCError, ArchiveError) as exc:
+                try:
+                    os.remove(extracted)
+                except OSError as exc:
+                    pass
+
+                raise exc
+
+===== src/pyload/plugins/extractors/SevenZip.py:196-211 =====
+    def chunks(self):
+        files = []
+        dir, name = os.path.split(self.filename)
+
+        #: eventually multi-part files
+        files.extend(
+            safejoin(dir, os.path.basename(_f))
+            for _f in filter(self.ismultipart, os.listdir(dir))
+            if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+        )
+
+        #: Actually extracted file
+        if self.filename not in files:
+            files.append(self.filename)
+
+        return files
+
+===== src/pyload/plugins/extractors/SevenZip.py:278-306 =====
+    def _find_smallest_file(self, password=None):
+        if not self.smallest:
+            p = self.call_cmd("l", self.filename, password=password)
+            out, err = (r.strip() if r else "" for r in p.communicate())
+
+            if any(e in err for e in ("Can not open", "cannot find the file")):
+                raise ArchiveError(self._("Cannot open file"))
+
+            if p.returncode > 1:
+                raise ArchiveError(self._("Process return code: {}").format(p.returncode))
+
+            smallest = (None, 0)
+            files = set()
+            for groups in self._RE_FILES.findall(out):
+                s = int(groups[3])
+                f = groups[-1].strip()
+
+                if smallest[1] == 0 or smallest[1] > s > 0:
+                    smallest = (f, s)
+
+                if not self.fullpath:
+                    f = os.path.basename(f)
+                f = safejoin(self.dest, f)
+                files.add(f)
+
+            self.smallest = smallest
+            self.files = list(files)
+
+        return self.smallest
+
+===== src/pyload/plugins/extractors/UnRar.py:1-10 =====
+import os
+import re
+import subprocess
+
+from pyload import PKGDIR
+from pyload.core.utils.convert import to_str
+from pyload.core.utils.fs import safejoin
+from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+from pyload.plugins.helpers import renice
+
+
+===== src/pyload/plugins/extractors/UnRar.py:12-104 =====
+class UnRar(BaseExtractor):
+    __name__ = "UnRar"
+    __type__ = "extractor"
+    __version__ = "1.49"
+    __status__ = "testing"
+
+    __config__ = [
+        ("ignore_warnings", "bool", "Ignore unrar warnings", False),
+        ("ignore_file_attributes", "bool", "Ignore File Attributes", False)
+    ]
+
+    __description__ = """RAR extractor plugin"""
+    __license__ = "GPLv3"
+    __authors__ = [
+        ("RaNaN", "RaNaN@pyload.net"),
+        ("Walter Purcaro", "vuolter@gmail.com"),
+        ("Immenz", "immenz@gmx.net"),
+        ("GammaCode", "nitzo2001[AT]yahoo[DOT]com"),
+    ]
+
+    CMD = "unrar"
+    EXTENSIONS = [
+        "rar",
+        "cab",
+        "arj",
+        "lzh",
+        "tar",
+        "gz",
+        "ace",
+        "uue",
+        "bz2",
+        "jar",
+        "iso",
+        "xz",
+        "z",
+    ]
+
+    _RE_PART = re.compile(r"\.(part|r)\d+(\.rar|\.rev)?(\.bad)?|\.rar$", re.I)
+    _RE_FIXNAME = re.compile(r"Building (.+)")
+    _RE_FILES_V4 = re.compile(
+        r"^([* ])(.+?)\s+(\d+)\s+(\d+)\s+(\d+%|-->|<--)\s+([\d-]+)\s+([\d:]+)\s*([ACHIRS.rw\-]+)\s+([0-9A-F]{8})\s+(\w+)\s+([\d.]+)",
+        re.M
+    )
+    _RE_FILES_V5 = re.compile(
+        r"^([* ])\s*([ACHIRS.rw\-]+)\s+(\d+)(?:\s+\d+)?(?:\s+(?:\d+%|-->|<--))?\s+([\d-]+)\s+([\d:]+)(?:\s+[0-9A-F]{8})?\s+(.+)",
+        re.M
+    )
+    _RE_ENCRYPTED_HEADER = re.compile(r'\s0 files')
+    _RE_BADPWD = re.compile(r"password", re.I)
+    _RE_BADCRC = re.compile(
+        r"encrypted|damaged|CRC failed|checksum error|corrupt", re.I
+    )
+    _RE_VERSION = re.compile(r"(?:UN)?RAR\s(\d+\.\d+)", re.I)
+
+    @classmethod
+    def find(cls):
+        try:
+            if os.name == "nt":
+                cls.CMD = safejoin(PKGDIR, "lib", "RAR.exe")
+            else:
+                cls.CMD = "rar"
+
+            p = subprocess.Popen(
+                [cls.CMD], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            out, err = (to_str(r).strip() if r else "" for r in p.communicate())
+            cls.REPAIR = True
+
+        except OSError:
+            try:
+                if os.name == "nt":
+                    cls.CMD = safejoin(PKGDIR, "lib", "UnRAR.exe")
+                else:
+                    cls.CMD = "unrar"
+
+                p = subprocess.Popen(
+                    [cls.CMD], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+                out, err = (to_str(r).strip() if r else "" for r in p.communicate())
+
+            except OSError:
+                return False
+
+        m = cls._RE_VERSION.search(out)
+        if m is not None:
+            cls.VERSION = m.group(1)
+            cls._RE_FILES = cls._RE_FILES_V4 if float(cls.VERSION) < 5 else cls._RE_FILES_V5
+            return True
+
+        else:
+            return False
+
+    @classmethod
+
+===== src/pyload/plugins/extractors/UnRar.py:112-148 =====
+    def verify(self, password=None):
+        #: First we check if the header (file list) is protected
+        #: if the header is protected, we cen verify the password very fast without hassle
+        #: otherwise, we find the smallest file in the archive and then try to extract it
+        encrypted_header, encrypted_files = self._check_archive_encryption()
+        if encrypted_header:
+            p = self.call_cmd("l", "-v", self.filename, password=password)
+            out, err = (_r.strip() if _r else "" for _r in p.communicate())
+
+            if self._RE_ENCRYPTED_HEADER.search(out):
+                raise PasswordError
+
+        elif encrypted_files:
+            #: search for smallest file and try to extract it to verify password
+            smallest = self._find_smallest_file(password=password)[0]
+            if smallest is None:
+                raise ArchiveError("Cannot find smallest file")
+
+            try:
+                extracted = safejoin(self.dest, smallest if self.fullpath else os.path.basename(smallest))
+                try:
+                    os.remove(extracted)
+                except OSError:
+                    pass
+                self.extract(password=password, file=smallest)
+
+                #: Extraction was successful so exclude the file from further extraction
+                if smallest not in self.excludefiles:
+                    self.excludefiles.append(smallest)
+
+            except (PasswordError, CRCError, ArchiveError) as ex:
+                try:
+                    os.remove(extracted)
+                except OSError:
+                    pass
+
+                raise ex
+
+===== src/pyload/plugins/extractors/UnRar.py:150-174 =====
+    def repair(self):
+        p = self.call_cmd("rc", self.filename)
+
+        #: Communicate and retrieve stderr
+        self.progress(p)
+        out, err = (to_str(r).strip() if r else "" for r in p.communicate())
+
+        if err or p.returncode:
+            p = self.call_cmd("r", self.filename)
+
+            # communicate and retrieve stderr
+            self.progress(p)
+            out, err = (to_str(r).strip() if r else "" for r in p.communicate())
+
+            if err or p.returncode:
+                return False
+
+            else:
+                dir = os.path.dirname(self.filename)
+                name = self._RE_FIXNAME.search(out).group(1)
+
+                self.filename = safejoin(dir, name)
+
+        return True
+
+
+===== src/pyload/plugins/extractors/UnRar.py:222-237 =====
+    def chunks(self):
+        files = []
+        dir, name = os.path.split(self.filename)
+
+        #: eventually multi-part files
+        files.extend(
+            safejoin(dir, os.path.basename(_f))
+            for _f in filter(self.ismultipart, os.listdir(dir))
+            if self._RE_PART.sub("", name) == self._RE_PART.sub("", _f)
+        )
+
+        #: Actually extracted file
+        if self.filename not in files:
+            files.append(self.filename)
+
+        return files
+
+===== src/pyload/plugins/extractors/UnRar.py:305-335 =====
+    def _find_smallest_file(self, password=None):
+        if not self.smallest:
+            command = "v" if self.fullpath else "l"
+            p = self.call_cmd(command, "-v", self.filename, password=password)
+            out, err = (_r.strip() if _r else "" for _r in p.communicate())
+
+            if "Cannot open" in err:
+                raise ArchiveError(_("Cannot open file"))
+
+            if err:  #: Only log error at this point
+                self.log_error(err)
+
+            smallest = (None, 0)
+            files = set()
+            f_grp = 5 if float(self.VERSION) >= 5 else 1
+            for groups in self._RE_FILES.findall(out):
+                s = int(groups[2])
+                f = groups[f_grp].strip()
+
+                if smallest[1] == 0 or smallest[1] > s > 0:
+                    smallest = (f, s)
+
+                if not self.fullpath:
+                    f = os.path.basename(f)
+                f = safejoin(self.dest, f)
+                files.add(f)
+
+            self.smallest = smallest
+            self.files = list(files)
+
+        return self.smallest
+
+===== src/pyload/plugins/extractors/UnTar.py:1-22 =====
+import os
+import sys
+import tarfile
+
+from pyload.core.utils.fs import safejoin
+from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError
+
+
+# Fix for tarfile [ADVISORY-ID]
+def _safe_extractall(tar, path=".", members=None, *, numeric_owner=False):
+    def _is_within_directory(directory, target):
+        abs_directory = os.path.abspath(directory)
+        abs_target = os.path.abspath(target)
+        prefix = os.path.commonprefix([abs_directory, abs_target])
+        return prefix == abs_directory
+
+    for member in tar.getmembers():
+        member_path = os.path.join(path, member.name)
+        if not _is_within_directory(path, member_path):
+            raise ArchiveError("Attempted Path Traversal in Tar File ([ADVISORY-ID])")
+
+    tar.extractall(path, members, numeric_owner=numeric_owner)
+
+===== src/pyload/plugins/extractors/UnTar.py:25-39 =====
+class UnTar(BaseExtractor):
+    __name__ = "UnTar"
+    __type__ = "extractor"
+    __version__ = "0.08"
+    __status__ = "stable"
+
+    __description__ = """TAR extractor plugin"""
+    __license__ = "GPLv3"
+    __authors__ = [("Walter Purcaro", "vuolter@gmail.com")]
+
+    VERSION = "{}.{}.{}".format(
+        sys.version_info[0], sys.version_info[1], sys.version_info[2]
+    )
+
+    @classmethod
+
+===== src/pyload/plugins/extractors/UnTar.py:57-83 =====
+
+    def list(self, password=None):
+        with tarfile.open(self.filename) as t:
+            self.files = [safejoin(self.dest, _f) for _f in t.getnames()]
+        return self.files
+
+    def verify(self, password=None):
+        try:
+            t = tarfile.open(self.filename, errorlevel=1)
+
+        except tarfile.CompressionError as exc:
+            raise CRCError(exc)
+
+        except (OSError, tarfile.TarError) as exc:
+            raise ArchiveError(exc)
+
+        else:
+            t.close()
+
+    def extract(self, password=None):
+        self.verify(password)
+
+        try:
+            with tarfile.open(self.filename, errorlevel=2) as t:
+                _safe_extractall(t, self.dest)
+                self.files = t.getnames()
+            return self.files
+
+===== src/pyload/plugins/extractors/UnZip.py:1-24 =====
+import os
+import sys
+import zipfile
+import fnmatch
+
+from pyload.core.utils.fs import safejoin
+from pyload.plugins.base.extractor import ArchiveError, BaseExtractor, CRCError, PasswordError
+
+
+class UnZip(BaseExtractor):
+    __name__ = "UnZip"
+    __type__ = "extractor"
+    __version__ = "1.29"
+    __status__ = "stable"
+
+    __description__ = """ZIP extractor plugin"""
+    __license__ = "GPLv3"
+    __authors__ = [("Walter Purcaro", "vuolter@gmail.com")]
+
+    VERSION = "{}.{}.{}".format(
+        sys.version_info[0], sys.version_info[1], sys.version_info[2]
+    )
+
+    @classmethod
+
+===== src/pyload/plugins/extractors/UnZip.py:54-61 =====
+    def list(self, password=None):
+        with zipfile.ZipFile(self.filename, "r") as z:
+            z.setpassword(password)
+            self.files = [safejoin(self.dest, _f)
+                          for _f in z.namelist()
+                          if _f[-1] != os.path.sep]
+
+        return self.files
+
+===== src/pyload/plugins/extractors/UnZip.py:80-97 =====
+    def extract(self, password=None):
+        self.verify(password)
+
+        try:
+            with zipfile.ZipFile(self.filename, "r") as z:
+                z.setpassword(password)
+                members = (member for member in z.namelist()
+                           if not any(fnmatch.fnmatch(member, exclusion)
+                           for exclusion in self.excludefiles))
+                z.extractall(self.dest, members = members)
+                self.files = [safejoin(self.dest, _f)
+                              for _f in z.namelist()
+                              if _f[-1] != os.path.sep and _f in members]
+
+            return self.files
+
+        except RuntimeError as exc:
+            raise ArchiveError(exc)

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-x3gf-fc58-4mvj",
+  "summary": "The first patch compares buffer->size with the raw iov size. It forgets that the iov also holds the trailing virtio_snd_pcm_status, and it never limits how many bytes a single AUD_read can write. The second patch fixes both problems.",
+  "bypass_reasons": [
+    {
+      "check": "hw/audio/virtio-snd.c, virtio_snd_pcm_in_cb: max_size = iov_size(in_sg, in_num) without subtracting sizeof(virtio_snd_pcm_status)",
+      "bypass": "The guest queues an RX element whose total in_sg size is exactly sizeof(virtio_snd_pcm_status), or smaller. virtio_snd_handle_rx sizes buffer->data as iov_size minus the status size, so the data area is zero bytes (or the size wraps). The new check 'buffer->size (0) >= max_size (8)' is false, so AUD_read still writes MIN(available, period_bytes) bytes into buffer->data. This is a heap out-of-bounds write: the original CVE-2024-7730 case, still reachable.",
+      "fixed_by": "Commit 1 of the second patch, in virtio_snd_pcm_in_cb: if max_size <= sizeof(virtio_snd_pcm_status), it returns the buffer and continues without reading. Otherwise it sets max_size -= sizeof(virtio_snd_pcm_status), so the bound matches the real data capacity."
+    },
+    {
+      "check": "hw/audio/virtio-snd.c, virtio_snd_pcm_in_cb: the AUD_read length is MIN(available, period_bytes - buffer->size) and is not bounded by max_size - buffer->size",
+      "bypass": "The guest supplies an RX buffer whose data capacity is smaller than the stream's period_bytes. The check before each read only confirms buffer->size < max_size. A single AUD_read can then write up to period_bytes - buffer->size bytes, past the end of the heap-allocated buffer->data.",
+      "fixed_by": "Commit 2 of the second patch, in virtio_snd_pcm_in_cb: it computes to_read = MIN(period_bytes - buffer->size, available, max_size - buffer->size) and passes that to AUD_read, so one read can never go past the data capacity."
+    }
+  ]
+}

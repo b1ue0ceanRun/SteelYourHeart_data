@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-x965-fc75-jpqh",
+  "summary": "The first patch's cycle memo in handleException returned the raw carrier on a repeat visit. That is only safe for errors sealed in place. Errors that the sanitizer rebuilds as fresh copies (host AggregateError and SuppressedError, the sanitizeHostOwnProps rebuild, and the replacement made when a .cause strip fails) leak a live host proxy when revisited. The second patch makes the memo return each error's replacement, registers the replacement before recursing, and adds a backstop that blocks host-wrapped elements.",
+  "bypass_reasons": [
+    {
+      "check": "lib/setup-sandbox.js, handleException cycle check (`if (visited.get(e)) return e; visited.set(e, true)`) combined with sanitizeAggregateError's host-wrapped rebuild branch, which does not seal the original in place",
+      "bypass": "An embedder-exposed host function throws a host AggregateError that is revisited within one traversal: a self-cycle (agg.errors=[agg]; agg.leak=process), a duplicate ([shared, shared] with shared.leak=process), or a mutual cycle (a.errors=[b]; b.errors=[a]). On the repeat visit handleException returns the raw host proxy, and sanitizeAggregateError pushes it into the rebuilt sandbox AggregateError's errors[]. Sandbox code then runs e.errors[i].leak.mainModule.require('child_process').execSync(...) for host RCE.",
+      "fixed_by": "lib/setup-sandbox.js handleException: the memo now stores what a repeat visit must return (visited.set(e, e) by default) and returns that value. sanitizeAggregateError uses a two-phase build: it creates an empty LocalAggregateError, registers visited.set(e, replacement) before reading .errors and recursing, then installs the sanitized array with localReflectDefineProperty. Each element is also passed through _blockHostWrapped, which replaces any still-host-wrapped value with a neutral LocalError."
+    },
+    {
+      "check": "lib/setup-sandbox.js, sanitizeSuppressedError host-wrapped rebuild branch together with the presence-bit memo in handleException",
+      "bypass": "Not demonstrated; the bypass report says its own SuppressedError variant did not reproduce. From the code, the same host SuppressedError referenced twice in one traversal (for example listed twice in a host aggregate's errors[], or as both .error and .suppressed) should be rebuilt on the first visit and returned as the raw host proxy on the second. Its own properties (se.leak = process) would stay live inside the sanitized result.",
+      "fixed_by": "lib/setup-sandbox.js sanitizeSuppressedError: two-phase build. It constructs an empty LocalSuppressedError, registers it in visited before reading .error/.suppressed, wraps each child in _blockHostWrapped, and installs the children as own data properties."
+    },
+    {
+      "check": "lib/setup-sandbox.js, handleException's path to sanitizeHostOwnProps for plain host-wrapped errors: the rebuild result was not memoized",
+      "bypass": "The same plain host Error, given a prototype-chain leak (Object.setPrototypeOf(err, {leak: process})), is referenced twice in one traversal, for example inside a host aggregate's errors[]. The first visit returns a sandbox-realm rebuild. The second visit hits the memo and returns the raw carrier. Own-key sealing already ran on it, but the inherited e.leak still resolves to live host process, giving RCE.",
+      "fixed_by": "lib/setup-sandbox.js handleException: after `const rebuilt = sanitizeHostOwnProps(e)`, it sets visited.set(e, rebuilt), so a repeat visit returns the rebuild. _blockHostWrapped at the aggregate and suppressed embed sites is a second layer."
+    },
+    {
+      "check": "lib/setup-sandbox.js, handleException after sanitizeErrorCause: when the strip fails and a new LocalError is substituted, the memo still points at the raw carrier",
+      "bypass": "Inferred from the code; not demonstrated in the reports. A host carrier whose .cause cannot be sealed (for example a lying Proxy whose defineProperty trap triggers the invariant throw) is replaced by a new LocalError on the first visit. If the same carrier appears again in the traversal (a duplicate in a host aggregate's errors[]), the repeat visit returns the raw host proxy with .cause still live, reaching e.errors[i].cause.mainModule.require(...).",
+      "fixed_by": "lib/setup-sandbox.js handleException: `if (e !== beforeCause) visited.set(beforeCause, e)` points the memo at the substituted error. _blockHostWrapped at the rebuild embed sites also replaces any remaining host-wrapped element."
+    }
+  ]
+}

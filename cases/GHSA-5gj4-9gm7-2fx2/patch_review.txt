@@ -1,0 +1,502 @@
+The following is a fix for a parser differential vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable parser differential vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/internal/bodyprocessors/json.go b/internal/bodyprocessors/json.go
+--- a/internal/bodyprocessors/json.go
++++ b/internal/bodyprocessors/json.go
+@@ -32,8 +32,10 @@ func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.Tran
+ 	col := v.ArgsPost()
+ 	data, truncated, err := readJSON(ss, bpo.RequestBodyRecursionLimit, bpo.ArgumentLimit)
+ 	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+-	for key, value := range data {
+-		col.SetIndex(key, 0, value)
++	for key, values := range data {
++		for i, value := range values {
++			col.SetIndex(key, i, value)
++		}
+ 	}
+ 	if truncated {
+ 		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+@@ -63,8 +65,10 @@ func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.Tra
+ 	col := v.ResponseArgs()
+ 	data, truncated, err := readJSON(ss, bpo.ResponseBodyRecursionLimit, bpo.ArgumentLimit)
+ 	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+-	for key, value := range data {
+-		col.SetIndex(key, 0, value)
++	for key, values := range data {
++		for i, value := range values {
++			col.SetIndex(key, i, value)
++		}
+ 	}
+ 	if truncated {
+ 		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+@@ -83,7 +87,7 @@ func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.Tra
+ 	return nil
+ }
+ 
+-// readJSON flattens s into a map[string]string, stopping once argumentLimit
++// readJSON flattens s into a map[string][]string, stopping once argumentLimit
+ // entries have been collected (argumentLimit <= 0 means no limit). Without
+ // this, a small body decoding to a wide flat structure (e.g. a JSON array of
+ // millions of scalars) grows this map -- and, through it, ARGS_POST/
+@@ -106,8 +110,8 @@ func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.Tra
+ // legitimately outweigh the input.
+ const flattenBytesFloor = 4096
+ 
+-func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string]string, truncated bool, err error) {
+-	res = make(map[string]string)
++func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string][]string, truncated bool, err error) {
++	res = make(map[string][]string)
+ 	key := []byte("json")
+ 
+ 	byteBudget := len(s) * flattenBytesFactor
+@@ -123,7 +127,12 @@ func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string]str
+ 	// rejected -- byteBudget is what keeps that walk short.
+ 	json := gjson.Parse(s)
+ 	usedBytes := 0
+-	truncated, err = readItems(json, key, maxRecursion, argumentLimit, byteBudget, &usedBytes, res)
++	// argCount tracks the total number of values collected, not len(res):
++	// a key collision (see [ADVISORY-ID]) appends more than one value
++	// under the same flattened key, so counting distinct keys would let
++	// SecArgumentsLimit undercount and admit more values than configured.
++	argCount := 0
++	truncated, err = readItems(json, key, maxRecursion, argumentLimit, byteBudget, &usedBytes, &argCount, res)
+ 	if err != nil {
+ 		return res, truncated, err
+ 	}
+@@ -133,19 +142,30 @@ func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string]str
+ 	return res, truncated, nil
+ }
+ 
+-// Transform JSON to a map[string]string
++// Transform JSON to a map[string][]string.
+ // This function is recursive and will call itself for nested objects.
+ // The limit in recursion is defined by maxItems.
+ // Example input: {"data": {"name": "John", "age": 30}, "items": [1,2,3]}
+-// Example output: map[string]string{"json.data.name": "John", "json.data.age": "30", "json.items.0": "1", "json.items.1": "2", "json.items.2": "3"}
++// Example output: map[string][]string{"json.data.name": {"John"}, "json.data.age": {"30"}, "json.items.0": {"1"}, "json.items.1": {"2"}, "json.items.2": {"3"}}
+ // Example input: [{"data": {"name": "John", "age": 30}, "items": [1,2,3]}]
+-// Example output: map[string]string{"json.0.data.name": "John", "json.0.data.age": "30", "json.0.items.0": "1", "json.0.items.1": "2", "json.0.items.2": "3"}
+-func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit int, byteBudget int, usedBytes *int, res map[string]string) (truncated bool, err error) {
++// Example output: map[string][]string{"json.0.data.name": {"John"}, "json.0.data.age": {"30"}, "json.0.items.0": {"1"}, "json.0.items.1": {"2"}, "json.0.items.2": {"3"}}
++//
++// A nested path and a literal property name can flatten to the identical
++// string (e.g. {"account":{"role":"x"}} and {"account.role":"y"} both
++// produce "json.account.role"). Values are appended rather than overwritten
++// on such a collision, so every value stays visible to rule inspection
++// instead of a later property silently erasing an earlier one -- see
++// [ADVISORY-ID]. The flattened key text itself is left unescaped:
++// CRS rules such as 944130 match suspicious literal property names (e.g.
++// Java class names used in deserialization attacks) as a substring of the
++// generated key, and escaping would break that detection for the common,
++// non-colliding case.
++func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit int, byteBudget int, usedBytes *int, argCount *int, res map[string][]string) (truncated bool, err error) {
+ 	if byteBudget > 0 && *usedBytes >= byteBudget {
+ 		// The flattened form has outgrown its budget; see flattenBytesFactor.
+ 		return true, nil
+ 	}
+-	if argumentLimit > 0 && len(res) >= argumentLimit {
++	if argumentLimit > 0 && *argCount >= argumentLimit {
+ 		// Already at the configured SecArgumentsLimit: every recursive call
+ 		// rechecks this up front, so once the limit is hit no further level
+ 		// does any more work, regardless of how deeply nested the remainder
+@@ -161,7 +181,7 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+ 		return false, errors.New("max recursion reached while reading json object")
+ 	}
+ 	json.ForEach(func(key, value gjson.Result) bool {
+-		if argumentLimit > 0 && len(res) >= argumentLimit {
++		if argumentLimit > 0 && *argCount >= argumentLimit {
+ 			iterationTruncated = true
+ 			return false
+ 		}
+@@ -180,7 +200,7 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+ 		case gjson.JSON:
+ 			// call recursively with one less item to avoid doing infinite recursion
+ 			var nestedTruncated bool
+-			nestedTruncated, iterationError = readItems(value, objKey, maxRecursion-1, argumentLimit, byteBudget, usedBytes, res)
++			nestedTruncated, iterationError = readItems(value, objKey, maxRecursion-1, argumentLimit, byteBudget, usedBytes, argCount, res)
+ 			iterationTruncated = iterationTruncated || nestedTruncated
+ 			if iterationError != nil {
+ 				return false
+@@ -205,8 +225,10 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+ 			return false
+ 		}
+ 
+-		res[string(objKey)] = val
++		k := string(objKey)
++		res[k] = append(res[k], val)
+ 		*usedBytes += len(objKey) + len(val)
++		*argCount++
+ 		objKey = objKey[:prevParentLength]
+ 
+ 		return true
+@@ -217,12 +239,14 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit
+ 		// the cap for every array level -- 1024 nested arrays in a 2 KB body
+ 		// yield 1025 arguments -- and, because the flag stayed false, the
+ 		// deny rule never fires and the request is allowed.
+-		if argumentLimit > 0 && len(res) >= argumentLimit {
++		if argumentLimit > 0 && *argCount >= argumentLimit {
+ 			iterationTruncated = true
+ 		} else {
++			k := string(objKey)
+ 			lenStr := strconv.Itoa(arrayLen)
+-			res[string(objKey)] = lenStr
++			res[k] = append(res[k], lenStr)
+ 			*usedBytes += len(objKey) + len(lenStr)
++			*argCount++
+ 		}
+ 	}
+ 	return iterationTruncated, iterationError
+
+===== internal/bodyprocessors/json.go:22-55 =====
+func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.TransactionVariables, bpo plugintypes.BodyProcessorOptions) error {
+	// Read the entire body into memory for two purposes:
+	// 1. Store raw JSON in TX variables for operators like @validateSchema
+	// 2. Parse and flatten for ARGS_POST collection
+	s := strings.Builder{}
+	if _, err := io.Copy(&s, reader); err != nil {
+		return err
+	}
+	ss := s.String()
+	// Process with recursion limit
+	col := v.ArgsPost()
+	data, truncated, err := readJSON(ss, bpo.RequestBodyRecursionLimit, bpo.ArgumentLimit)
+	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+	for key, values := range data {
+		for i, value := range values {
+			col.SetIndex(key, i, value)
+		}
+	}
+	if truncated {
+		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Store the raw JSON in the TX variable for validateSchema
+	// This is needed because RequestBody is a Single interface without a Set method
+	if txVar := v.TX(); txVar != nil {
+		// Store the content type and raw body
+		txVar.Set("json_request_body", []string{ss})
+	}
+
+	return nil
+}
+
+===== internal/bodyprocessors/json.go:57-255 =====
+func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.TransactionVariables, bpo plugintypes.BodyProcessorOptions) error {
+	// Read the entire body to store it and process it
+	s := strings.Builder{}
+	if _, err := io.Copy(&s, reader); err != nil {
+		return err
+	}
+	ss := s.String()
+	// Process with recursion limit
+	col := v.ResponseArgs()
+	data, truncated, err := readJSON(ss, bpo.ResponseBodyRecursionLimit, bpo.ArgumentLimit)
+	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+	for key, values := range data {
+		for i, value := range values {
+			col.SetIndex(key, i, value)
+		}
+	}
+	if truncated {
+		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Store the raw JSON in the TX variable for validateSchema
+	// This is needed because ResponseBody is a Single interface without a Set method
+	if txVar := v.TX(); txVar != nil && v.ResponseBody() != nil {
+		// Store the content type and raw body
+		txVar.Set("json_response_body", []string{ss})
+	}
+
+	return nil
+}
+
+// readJSON flattens s into a map[string][]string, stopping once argumentLimit
+// entries have been collected (argumentLimit <= 0 means no limit). Without
+// this, a small body decoding to a wide flat structure (e.g. a JSON array of
+// millions of scalars) grows this map -- and, through it, ARGS_POST/
+// RESPONSE_ARGS -- without bound regardless of SecArgumentsLimit, exhausting
+// memory on a single request. See [ADVISORY-ID].
+// flattenBytesFactor bounds the flattened form relative to the body that
+// produced it. SecArgumentsLimit counts entries, not bytes, and the flattened
+// key is the full path rewritten for every leaf, so memory grows with
+// depth x leaves while the entry count grows only with leaves. A body that
+// stays comfortably under the argument limit can therefore still retain many
+// times its own size: a 34 KB body of long paths measured 1.6 MB of keys at
+// 999 arguments, roughly 48x, with no limit reached and no flag set.
+//
+// The factor is a judgement call rather than a derived number. Eight leaves
+// room for genuinely nested documents -- measured well under 2x on ordinary
+// API payloads -- while stopping the amplification well before it matters.
+const flattenBytesFactor = 8
+
+// flattenBytesFloor keeps small bodies unaffected, where a few long keys can
+// legitimately outweigh the input.
+const flattenBytesFloor = 4096
+
+func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string][]string, truncated bool, err error) {
+	res = make(map[string][]string)
+	key := []byte("json")
+
+	byteBudget := len(s) * flattenBytesFactor
+	if byteBudget < flattenBytesFloor {
+		byteBudget = flattenBytesFloor
+	}
+
+	// The walk runs before the validity check on purpose: a body with a valid
+	// prefix still populates ARGS on a best-effort basis, which rules can act
+	// on even though an error is returned (see the best-effort tests, and
+	// corazawaf/coraza#1615). What that ordering must not do is spend
+	// unbounded time and memory flattening a body that is about to be
+	// rejected -- byteBudget is what keeps that walk short.
+	json := gjson.Parse(s)
+	usedBytes := 0
+	// argCount tracks the total number of values collected, not len(res):
+	// a key collision (see [ADVISORY-ID]) appends more than one value
+	// under the same flattened key, so counting distinct keys would let
+	// SecArgumentsLimit undercount and admit more values than configured.
+	argCount := 0
+	truncated, err = readItems(json, key, maxRecursion, argumentLimit, byteBudget, &usedBytes, &argCount, res)
+	if err != nil {
+		return res, truncated, err
+	}
+	if !gjson.Valid(s) {
+		return res, truncated, errors.New("invalid JSON")
+	}
+	return res, truncated, nil
+}
+
+// Transform JSON to a map[string][]string.
+// This function is recursive and will call itself for nested objects.
+// The limit in recursion is defined by maxItems.
+// Example input: {"data": {"name": "John", "age": 30}, "items": [1,2,3]}
+// Example output: map[string][]string{"json.data.name": {"John"}, "json.data.age": {"30"}, "json.items.0": {"1"}, "json.items.1": {"2"}, "json.items.2": {"3"}}
+// Example input: [{"data": {"name": "John", "age": 30}, "items": [1,2,3]}]
+// Example output: map[string][]string{"json.0.data.name": {"John"}, "json.0.data.age": {"30"}, "json.0.items.0": {"1"}, "json.0.items.1": {"2"}, "json.0.items.2": {"3"}}
+//
+// A nested path and a literal property name can flatten to the identical
+// string (e.g. {"account":{"role":"x"}} and {"account.role":"y"} both
+// produce "json.account.role"). Values are appended rather than overwritten
+// on such a collision, so every value stays visible to rule inspection
+// instead of a later property silently erasing an earlier one -- see
+// [ADVISORY-ID]. The flattened key text itself is left unescaped:
+// CRS rules such as 944130 match suspicious literal property names (e.g.
+// Java class names used in deserialization attacks) as a substring of the
+// generated key, and escaping would break that detection for the common,
+// non-colliding case.
+func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit int, byteBudget int, usedBytes *int, argCount *int, res map[string][]string) (truncated bool, err error) {
+	if byteBudget > 0 && *usedBytes >= byteBudget {
+		// The flattened form has outgrown its budget; see flattenBytesFactor.
+		return true, nil
+	}
+	if argumentLimit > 0 && *argCount >= argumentLimit {
+		// Already at the configured SecArgumentsLimit: every recursive call
+		// rechecks this up front, so once the limit is hit no further level
+		// does any more work, regardless of how deeply nested the remainder
+		// of the structure is.
+		return true, nil
+	}
+	arrayLen := 0
+	var iterationError error
+	iterationTruncated := false
+	if maxRecursion <= 0 {
+		// We reached the limit of nesting we want to handle. This protects against
+		// DoS attacks using deeply nested JSON structures (e.g., {"a":{"a":{"a":...}}}).
+		return false, errors.New("max recursion reached while reading json object")
+	}
+	json.ForEach(func(key, value gjson.Result) bool {
+		if argumentLimit > 0 && *argCount >= argumentLimit {
+			iterationTruncated = true
+			return false
+		}
+		// Avoid string concatenation to maintain a single buffer for key aggregation.
+		prevParentLength := len(objKey)
+		objKey = append(objKey, '.')
+		if key.Type == gjson.String {
+			objKey = append(objKey, key.Str...)
+		} else {
+			objKey = strconv.AppendInt(objKey, int64(key.Num), 10)
+			arrayLen++
+		}
+
+		var val string
+		switch value.Type {
+		case gjson.JSON:
+			// call recursively with one less item to avoid doing infinite recursion
+			var nestedTruncated bool
+			nestedTruncated, iterationError = readItems(value, objKey, maxRecursion-1, argumentLimit, byteBudget, usedBytes, argCount, res)
+			iterationTruncated = iterationTruncated || nestedTruncated
+			if iterationError != nil {
+				return false
+			}
+			objKey = objKey[:prevParentLength]
+			return true
+		case gjson.String:
+			val = value.Str
+		case gjson.Null:
+			val = ""
+		default:
+			// For all other types, raw JSON is what we need
+			val = value.Raw
+		}
+
+		// Checked per leaf, not only on entry to readItems: a wide object is
+		// walked entirely inside one ForEach, so a guard at the top of the
+		// function is never re-evaluated while these writes accumulate.
+		if byteBudget > 0 && *usedBytes+len(objKey)+len(val) > byteBudget {
+			iterationTruncated = true
+			objKey = objKey[:prevParentLength]
+			return false
+		}
+
+		k := string(objKey)
+		res[k] = append(res[k], val)
+		*usedBytes += len(objKey) + len(val)
+		*argCount++
+		objKey = objKey[:prevParentLength]
+
+		return true
+	})
+	if arrayLen > 0 {
+		// This write happens after ForEach has returned, so neither guard
+		// inside the callback covers it. Without the check an entry escapes
+		// the cap for every array level -- 1024 nested arrays in a 2 KB body
+		// yield 1025 arguments -- and, because the flag stayed false, the
+		// deny rule never fires and the request is allowed.
+		if argumentLimit > 0 && *argCount >= argumentLimit {
+			iterationTruncated = true
+		} else {
+			k := string(objKey)
+			lenStr := strconv.Itoa(arrayLen)
+			res[k] = append(res[k], lenStr)
+			*usedBytes += len(objKey) + len(lenStr)
+			*argCount++
+		}
+	}
+	return iterationTruncated, iterationError
+}
+
+func init() {
+
+===== internal/collections/map.go:15-45 =====
+
+// Map is a default collection.Map.
+type Map struct {
+	isCaseSensitive bool
+	data            map[string][]keyValue
+	variable        variables.RuleVariable
+	// totalValues tracks TotalValues incrementally so it stays O(1) to read;
+	// summing len(values) across every key on each call made checkArgumentLimit
+	// (called once per Add) quadratic in the number of distinct keys.
+	totalValues int
+}
+
+var _ collection.Map = &Map{}
+
+// NewMap creates a new Map. By default, the Map key is case insensitive.
+func NewMap(variable variables.RuleVariable) *Map {
+	return &Map{
+		isCaseSensitive: false,
+		variable:        variable,
+		data:            map[string][]keyValue{},
+	}
+}
+
+// NewCaseSensitiveKeyMap creates a new Map with case sensitive keys.
+func NewCaseSensitiveKeyMap(variable variables.RuleVariable) *Map {
+	return &Map{
+		isCaseSensitive: true,
+		variable:        variable,
+		data:            map[string][]keyValue{},
+	}
+}
+
+===== internal/collections/map.go:181-199 =====
+func (c *Map) SetIndex(key string, index int, value string) {
+	originalKey := key
+	if !c.isCaseSensitive {
+		key = strings.ToLower(key)
+	}
+	values := c.data[key]
+	av := keyValue{key: originalKey, value: value}
+
+	switch {
+	case len(values) == 0:
+		c.data[key] = []keyValue{av}
+		c.totalValues++
+	case len(values) <= index:
+		c.data[key] = append(c.data[key], av)
+		c.totalValues++
+	default:
+		c.data[key][index] = av
+	}
+}
+
+===== internal/collections/named.go:19-51 =====
+	*Map
+}
+
+var _ collection.Map = &NamedCollection{}
+
+func NewCaseSensitiveNamedCollection(rv variables.RuleVariable) *NamedCollection {
+	return &NamedCollection{
+		Map: NewCaseSensitiveKeyMap(rv),
+	}
+}
+
+func NewNamedCollection(rv variables.RuleVariable) *NamedCollection {
+	return &NamedCollection{
+		Map: NewMap(rv),
+	}
+}
+
+// Add a value to some key
+func (c *NamedCollection) Add(key string, value string) {
+	c.Map.Add(key, value)
+}
+
+// Set will replace the key's value with this slice
+func (c *NamedCollection) Set(key string, values []string) {
+	c.Map.Set(key, values)
+}
+
+// SetIndex will place the value under the index
+// If the index is higher than the current size of the CollectionMap
+// it will be appended
+func (c *NamedCollection) SetIndex(key string, index int, value string) {
+	c.Map.SetIndex(key, index, value)
+}
+
+===== internal/corazawaf/casesensitive_default.go:1-8 =====
+// Copyright 2024 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build !coraza.rule.case_sensitive_args_keys
+
+package corazawaf
+
+var shouldUseCaseSensitiveNamedCollection = false
+
+===== internal/corazawaf/transaction.go:1980-1990 =====
+	v.xml = v.requestXML
+
+	if shouldUseCaseSensitiveNamedCollection {
+		v.argsGet = collections.NewCaseSensitiveNamedCollection(variables.ArgsGet)
+		v.argsPost = collections.NewCaseSensitiveNamedCollection(variables.ArgsPost)
+		v.argsPath = collections.NewCaseSensitiveNamedCollection(variables.ArgsPath)
+	} else {
+		v.argsGet = collections.NewNamedCollection(variables.ArgsGet)
+		v.argsPost = collections.NewNamedCollection(variables.ArgsPost)
+		v.argsPath = collections.NewNamedCollection(variables.ArgsPath)
+	}
+
+===== internal/corazawaf/transaction.go:2199-2201 =====
+func (v *TransactionVariables) ArgsPost() collection.Map {
+	return v.argsPost
+}

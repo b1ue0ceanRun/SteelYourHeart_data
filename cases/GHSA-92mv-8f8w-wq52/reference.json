@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-92mv-8f8w-wq52",
+  "summary": "The second patch canonicalizes Connection tokens before comparing them with the list of protected headers. This closes the lowercase-token bypass described in the report. The patch also canonicalizes the configured allow-list (connectionHeaders), but that is only a functional fix for matching, not a separate way around the protection.",
+  "bypass_reasons": [
+    {
+      "check": "pkg/middlewares/forwardedheaders/forwarded_header.go, XForwarded.removeConnectionHeaders: the check `slices.Contains(xHeaders, sf)` compares the raw Connection token with the canonical names of the headers Traefik manages (X-Real-Ip, X-Forwarded-Host, ...). The comparison is exact and case-sensitive, but the deletion afterwards with `req.Header.Del(sf)` canonicalizes the name, so it ignores case.",
+      "bypass": "An unauthenticated client sends an HTTP/1.1 request with a token in a different case, such as `Connection: x-real-ip` or `Connection: close, x-forwarded-host`. The token does not match any entry in xHeaders exactly, so the check skips it. It is not in the allow-list either, so `req.Header.Del(\"x-real-ip\")` runs. Del canonicalizes the name to X-Real-Ip and removes the header Traefik just set in rewrite(). Any of the managed headers can be removed this way: X-Real-Ip, X-Forwarded-Host/Port/Proto/Server/Uri/Method/For, and X-Forwarded-Tls-Client-Cert(-Info). The backend then sees the request without them, and can also be given a substitute such as X_Forwarded_Host, which brings back the original CVE-2024-45410 attack.",
+      "fixed_by": "In removeConnectionHeaders, the second patch computes `key := http.CanonicalHeaderKey(sf)` and uses that key for the xHeaders check, for the allow-list check, and for the deletion (`delete(req.Header, key)`). A token in any case is therefore recognized as a protected header and skipped. In NewXForwarded, the patch also canonicalizes the configured connectionHeaders so they match the canonical keys."
+    }
+  ]
+}

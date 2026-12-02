@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-q9pg-jj6x-j9p6",
+  "summary": "The first patch adds draft-release write checks only to the API release and asset handlers. The web UUID attachment handler serves the same release attachments and still checks only read access. The second patch adds the draft check there.",
+  "bypass_reasons": [
+    {
+      "check": "routers/web/repo/attachment.go, ServeAttachment: after the first patch it still only checks perm.CanRead(unitType) on release-linked attachments. It never looks at the linked release's IsDraft flag and never requires write access to releases. The first patch's canAccessDraftRelease / checkReleaseMatchRepo gating applies only to the API handlers in routers/api/v1/repo/release.go and release_attachment.go.",
+      "bypass": "An anonymous user, or a signed-in user with no relationship to the repo, who has the UUID of a draft release's attachment requests GET /attachments/{uuid}, /{owner}/{repo}/attachments/{uuid}, or /{owner}/{repo}/releases/attachments/{uuid}. The UUID can come from a leaked browser_download_url, logs, browser history and similar places. Each of these routes goes through GetAttachment to ServeAttachment. In a public repo, read permission is enough, so the full contents of the draft attachment are served. The API asset endpoints return 404 for the same attachment.",
+      "fixed_by": "routers/web/repo/attachment.go, ServeAttachment: after the read check, when unitType == unit.TypeReleases, attach.ReleaseID != 0, and the caller lacks perm.CanWrite(unit.TypeReleases), it loads the release with repo_model.GetReleaseByID. If rel.IsDraft, it returns 404. This puts the same write-access requirement on all web UUID attachment routes."
+    }
+  ]
+}

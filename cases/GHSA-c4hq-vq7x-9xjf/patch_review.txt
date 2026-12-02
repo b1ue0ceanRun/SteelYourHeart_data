@@ -1,0 +1,417 @@
+The following is a fix for an unrestricted file upload vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable unrestricted file upload vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/classes/class-fl-builder-admin-settings.php b/trunk/classes/class-fl-builder-admin-settings.php
+--- a/trunk/classes/class-fl-builder-admin-settings.php
++++ b/trunk/classes/class-fl-builder-admin-settings.php
+@@ -21,6 +21,7 @@ final class FLBuilderAdminSettings {
+ 	private static $global_settings = array(
+ 		'_fl_builder_post_types',
+ 		'_fl_builder_enabled_modules',
++		'_fl_builder_enabled_blocks',
+ 		'_fl_builder_enabled_templates',
+ 		'_fl_builder_enabled_icons',
+ 		'_fl_builder_user_access',
+@@ -261,6 +262,11 @@ static public function render_nav_items() {
+ 				'show'     => true,
+ 				'priority' => 300,
+ 			),
++			'blocks'        => array(
++				'title'    => __( 'Blocks', 'fl-builder' ),
++				'show'     => true,
++				'priority' => 310,
++			),
+ 			'post-types'    => array(
+ 				'title'    => __( 'Post Types', 'fl-builder' ),
+ 				'show'     => true,
+@@ -349,6 +355,9 @@ static public function render_forms() {
+ 		// Modules
+ 		self::render_form( 'modules' );
+ 
++		// Blocks
++		self::render_form( 'blocks' );
++
+ 		// Post Types
+ 		self::render_form( 'post-types' );
+ 
+@@ -460,6 +469,7 @@ static public function save() {
+ 		}
+ 
+ 		self::save_enabled_modules();
++		self::save_enabled_blocks();
+ 		self::save_enabled_post_types();
+ 		self::save_enabled_icons();
+ 		self::save_user_access();
+@@ -502,6 +512,26 @@ static private function save_enabled_modules() {
+ 		}
+ 	}
+ 
++	/**
++	 * Saves the enabled blocks.
++	 *
++	 * @since 2.9
++	 * @access private
++	 * @return void
++	 */
++	static private function save_enabled_blocks() {
++		if ( isset( $_POST['fl-blocks-nonce'] ) && wp_verify_nonce( $_POST['fl-blocks-nonce'], 'blocks' ) ) {
++
++			$blocks = array();
++
++			if ( isset( $_POST['fl-blocks'] ) && is_array( $_POST['fl-blocks'] ) ) {
++				$blocks = array_map( 'sanitize_text_field', $_POST['fl-blocks'] );
++			}
++
++			FLBuilderModel::update_admin_settings_option( '_fl_builder_enabled_blocks', $blocks, true );
++		}
++	}
++
+ 	/**
+ 	 * Saves the enabled post types.
+ 	 *
+@@ -664,6 +694,14 @@ static private function save_enabled_icons() {
+ 				 */
+ 				do_action( 'fl_builder_after_unzip_icon_set', $new_path );
+ 
++				$files = glob( trailingslashit( $new_path ) . '*' );
++				foreach ( $files as $file ) {
++					$validate = pathinfo( $file );
++					if ( isset( $validate['extension'] ) && 'php' === $validate['extension'] ) {
++						fl_builder_filesystem()->unlink( $file );
++					}
++				}
++
+ 				/**
+ 				 * @see fl_builder_icon_set_check_path
+ 				 */
+@@ -781,8 +819,10 @@ static private function debug() {
+ 
+ 			if ( ! $debugmode ) {
+ 				set_transient( 'fl_debug_mode', md5( rand() ), 172800 ); // 48 hours 172800
++				update_option( 'fl_debug_mode', true );
+ 			} else {
+ 				delete_transient( 'fl_debug_mode' );
++				update_option( 'fl_debug_mode', false );
+ 			}
+ 		}
+ 	}
+@@ -908,15 +948,15 @@ static private function beta() {
+ 		} elseif ( isset( $_POST['fl-beta-nonce'] ) && wp_verify_nonce( $_POST['fl-beta-nonce'], 'beta' ) ) {
+ 
+ 			if ( isset( $_POST['beta-checkbox'] ) ) {
+-				FLBuilderUtils::update_option( 'fl_beta_updates', true );
++				FLBuilderUtils::update_option( 'fl_beta_updates', true, true );
+ 			} else {
+-				delete_option( 'fl_beta_updates' );
++				FLBuilderUtils::update_option( 'fl_beta_updates', false, true );
+ 			}
+ 
+ 			if ( isset( $_POST['alpha-checkbox'] ) ) {
+-				FLBuilderUtils::update_option( 'fl_alpha_updates', true );
++				FLBuilderUtils::update_option( 'fl_alpha_updates', true, true );
+ 			} else {
+-				delete_option( 'fl_alpha_updates' );
++				FLBuilderUtils::update_option( 'fl_alpha_updates', false, true );
+ 			}
+ 		}
+ 	}
+@@ -949,7 +989,7 @@ static private function save_enabled_templates() {
+ 	/**
+ 	 * @since 1.10.6
+ 	 */
+-	static function _filter_admin_footer_text( $text ) {
++	public static function _filter_admin_footer_text( $text ) {
+ 
+ 		$stars = '<a target="_blank" href="https://wordpress.org/support/plugin/beaver-builder-lite-version/reviews/#new-post" >&#9733;&#9733;&#9733;&#9733;&#9733;</a>';
+ 
+
+===== trunk/classes/class-fl-builder-admin-settings.php:21-27 =====
+	private static $global_settings = array(
+		'_fl_builder_post_types',
+		'_fl_builder_enabled_modules',
+		'_fl_builder_enabled_blocks',
+		'_fl_builder_enabled_templates',
+		'_fl_builder_enabled_icons',
+		'_fl_builder_user_access',
+
+===== trunk/classes/class-fl-builder-admin-settings.php:262-272 =====
+				'show'     => true,
+				'priority' => 300,
+			),
+			'blocks'        => array(
+				'title'    => __( 'Blocks', 'fl-builder' ),
+				'show'     => true,
+				'priority' => 310,
+			),
+			'post-types'    => array(
+				'title'    => __( 'Post Types', 'fl-builder' ),
+				'show'     => true,
+
+===== trunk/classes/class-fl-builder-admin-settings.php:355-363 =====
+		// Modules
+		self::render_form( 'modules' );
+
+		// Blocks
+		self::render_form( 'blocks' );
+
+		// Post Types
+		self::render_form( 'post-types' );
+
+
+===== trunk/classes/class-fl-builder-admin-settings.php:469-475 =====
+		}
+
+		self::save_enabled_modules();
+		self::save_enabled_blocks();
+		self::save_enabled_post_types();
+		self::save_enabled_icons();
+		self::save_user_access();
+
+===== trunk/classes/class-fl-builder-admin-settings.php:512-537 =====
+		}
+	}
+
+	/**
+	 * Saves the enabled blocks.
+	 *
+	 * @since 2.9
+	 * @access private
+	 * @return void
+	 */
+	static private function save_enabled_blocks() {
+		if ( isset( $_POST['fl-blocks-nonce'] ) && wp_verify_nonce( $_POST['fl-blocks-nonce'], 'blocks' ) ) {
+
+			$blocks = array();
+
+			if ( isset( $_POST['fl-blocks'] ) && is_array( $_POST['fl-blocks'] ) ) {
+				$blocks = array_map( 'sanitize_text_field', $_POST['fl-blocks'] );
+			}
+
+			FLBuilderModel::update_admin_settings_option( '_fl_builder_enabled_blocks', $blocks, true );
+		}
+	}
+
+	/**
+	 * Saves the enabled post types.
+	 *
+
+===== trunk/classes/class-fl-builder-admin-settings.php:569-750 =====
+	static private function save_enabled_icons() {
+		if ( isset( $_POST['fl-icons-nonce'] ) && wp_verify_nonce( $_POST['fl-icons-nonce'], 'icons' ) ) {
+
+			// Make sure we have at least one enabled icon set.
+			if ( ! isset( $_POST['fl-enabled-icons'] ) && empty( $_POST['fl-new-icon-set'] ) ) {
+				self::add_error( __( 'Error! You must have at least one icon set enabled.', 'fl-builder' ) );
+				return;
+			}
+
+			$enabled_icons = array();
+
+			// Sanitize the enabled icons.
+			if ( isset( $_POST['fl-enabled-icons'] ) && is_array( $_POST['fl-enabled-icons'] ) ) {
+				$enabled_icons = array_map( 'sanitize_text_field', $_POST['fl-enabled-icons'] );
+			}
+
+			// Update the enabled sets.
+			self::update_enabled_icons( $enabled_icons );
+
+			// Enable pro?
+			$enable_fa_pro = isset( $_POST['fl-enable-fa-pro'] ) ? true : false;
+			FLBuilderUtils::update_option( '_fl_builder_enable_fa_pro', $enable_fa_pro, true );
+			do_action( 'fl_builder_fa_pro_save', $enable_fa_pro );
+			// Update KIT url
+			$kit_url = isset( $_POST['fl-fa-pro-kit'] ) ? $_POST['fl-fa-pro-kit'] : '';
+
+			preg_match( '#https:\/\/.+\.js#', $kit_url, $match );
+
+			if ( $kit_url && isset( $match[0] ) ) {
+				FLBuilderUtils::update_option( '_fl_builder_kit_fa_pro', $match[0], true );
+			} else {
+				if ( ! $kit_url ) {
+					delete_option( '_fl_builder_kit_fa_pro' );
+					update_option( '_fl_builder_kit_fa_pro', '', true );
+				} else {
+					/* translators: %s: KIT url */
+					self::add_error( sprintf( __( 'Invalid Kit Url: we were unable to determine the URL, code entered was %s', 'fl-builder' ), '<code>' . esc_html( $kit_url ) . '</code>' ) );
+				}
+			}
+
+			// Delete a set?
+			if ( ! empty( $_POST['fl-delete-icon-set'] ) ) {
+
+				$sets  = FLBuilderIcons::get_sets();
+				$key   = sanitize_text_field( $_POST['fl-delete-icon-set'] );
+				$index = array_search( $key, $enabled_icons );
+
+				if ( false !== $index ) {
+					unset( $enabled_icons[ $index ] );
+				}
+				if ( isset( $sets[ $key ] ) ) {
+					fl_builder_filesystem()->rmdir( $sets[ $key ]['path'], true );
+					FLBuilderIcons::remove_set( $key );
+				}
+				/**
+				 * After set is deleted.
+				 * @see fl_builder_admin_settings_remove_icon_set
+				 */
+				do_action( 'fl_builder_admin_settings_remove_icon_set', $key );
+			}
+
+			// Upload a new set?
+			if ( ! empty( $_POST['fl-new-icon-set'] ) ) {
+
+				$dir = FLBuilderModel::get_cache_dir( 'icons' );
+				$id  = (int) $_POST['fl-new-icon-set'];
+				/**
+				 * Icon upload path
+				 * @see fl_builder_icon_set_upload_path
+				 */
+				$path = apply_filters( 'fl_builder_icon_set_upload_path', get_attached_file( $id ) );
+				/**
+				 * @see fl_builder_icon_set_new_path
+				 */
+				$new_path = apply_filters( 'fl_builder_icon_set_new_path', $dir['path'] . 'icon-' . time() . '/' );
+
+				fl_builder_filesystem()->get_filesystem();
+
+				/**
+				 * Before set is unzipped.
+				 * @see fl_builder_before_unzip_icon_set
+				 */
+				do_action( 'fl_builder_before_unzip_icon_set', $id, $path, $new_path );
+
+				$unzipped = unzip_file( $path, $new_path );
+
+				// unzip returned a WP_Error
+				if ( is_wp_error( $unzipped ) ) {
+					/* translators: %s: unzip error message */
+					self::add_error( sprintf( __( 'Unzip Error: %s', 'fl-builder' ), $unzipped->get_error_message() ) );
+					return;
+				}
+
+				// Unzip failed.
+				if ( ! $unzipped ) {
+					self::add_error( __( 'Error! Could not unzip file.', 'fl-builder' ) );
+					return;
+				}
+
+				// Move files if unzipped into a subfolder.
+				$files = fl_builder_filesystem()->dirlist( $new_path );
+
+				if ( 1 == count( $files ) ) {
+
+					$values         = array_values( $files );
+					$subfolder_info = array_shift( $values );
+					$subfolder      = $new_path . $subfolder_info['name'] . '/';
+
+					if ( fl_builder_filesystem()->file_exists( $subfolder ) && fl_builder_filesystem()->is_dir( $subfolder ) ) {
+
+						$files = fl_builder_filesystem()->dirlist( $subfolder );
+
+						if ( $files ) {
+							foreach ( $files as $file ) {
+								fl_builder_filesystem()->move( $subfolder . $file['name'], $new_path . $file['name'] );
+							}
+						}
+
+						fl_builder_filesystem()->rmdir( $subfolder );
+					}
+				}
+
+				/**
+				 * After set is unzipped.
+				 * @see fl_builder_after_unzip_icon_set
+				 */
+				do_action( 'fl_builder_after_unzip_icon_set', $new_path );
+
+				$files = glob( trailingslashit( $new_path ) . '*' );
+				foreach ( $files as $file ) {
+					$validate = pathinfo( $file );
+					if ( isset( $validate['extension'] ) && 'php' === $validate['extension'] ) {
+						fl_builder_filesystem()->unlink( $file );
+					}
+				}
+
+				/**
+				 * @see fl_builder_icon_set_check_path
+				 */
+				$check_path = apply_filters( 'fl_builder_icon_set_check_path', $new_path );
+
+				// Check for supported sets.
+				$is_icomoon  = fl_builder_filesystem()->file_exists( $check_path . 'selection.json' );
+				$is_fontello = fl_builder_filesystem()->file_exists( $check_path . 'config.json' );
+				$is_awesome  = fl_builder_filesystem()->file_exists( $check_path . '/metadata/icons.json' );
+
+				// Show an error if we don't have a supported icon set.
+				if ( ! $is_icomoon && ! $is_fontello && ! $is_awesome ) {
+					fl_builder_filesystem()->rmdir( $new_path, true );
+					self::add_error( __( 'Error! Please upload an icon set from either Icomoon, Fontello or Font Awesome Pro Subset.', 'fl-builder' ) );
+					return;
+				}
+
+				// check for valid Icomoon
+				if ( $is_icomoon ) {
+					$data = json_decode( fl_builder_filesystem()->file_get_contents( $check_path . 'selection.json' ) );
+					if ( ! isset( $data->metadata ) ) {
+						fl_builder_filesystem()->rmdir( $new_path, true );
+						self::add_error( __( 'Error! When downloading from Icomoon, be sure to click the Download Font button and not Generate SVG.', 'fl-builder' ) );
+						return;
+					}
+				}
+
+				// we need to patch the all.css file because _reasons_
+				if ( $is_awesome ) {
+					$search  = array( '.fa,.fas{font-family:', '.fad{', '.fal,.far{font-family' );
+					$replace = array( '.subset.fa,.subset.fas{font-family:', '.subset.fad{', '.subset.fal,.subset.far{font-family' );
+					$css     = str_replace( $search, $replace, fl_builder_filesystem()->file_get_contents( $check_path . 'css/all.min.css' ) );
+					fl_builder_filesystem()->file_put_contents( $check_path . 'css/all.min.css', $css );
+				}
+
+				// Enable the new set.
+				if ( is_array( $enabled_icons ) ) {
+					$key             = FLBuilderIcons::get_key_from_path( $check_path );
+					$enabled_icons[] = $key;
+				}
+			}
+
+			// Update the enabled sets again in case they have changed.
+			self::update_enabled_icons( $enabled_icons );
+		}
+	}
+
+===== trunk/classes/class-fl-builder-admin-settings.php:819-828 =====
+
+			if ( ! $debugmode ) {
+				set_transient( 'fl_debug_mode', md5( rand() ), 172800 ); // 48 hours 172800
+				update_option( 'fl_debug_mode', true );
+			} else {
+				delete_transient( 'fl_debug_mode' );
+				update_option( 'fl_debug_mode', false );
+			}
+		}
+	}
+
+===== trunk/classes/class-fl-builder-admin-settings.php:948-962 =====
+		} elseif ( isset( $_POST['fl-beta-nonce'] ) && wp_verify_nonce( $_POST['fl-beta-nonce'], 'beta' ) ) {
+
+			if ( isset( $_POST['beta-checkbox'] ) ) {
+				FLBuilderUtils::update_option( 'fl_beta_updates', true, true );
+			} else {
+				FLBuilderUtils::update_option( 'fl_beta_updates', false, true );
+			}
+
+			if ( isset( $_POST['alpha-checkbox'] ) ) {
+				FLBuilderUtils::update_option( 'fl_alpha_updates', true, true );
+			} else {
+				FLBuilderUtils::update_option( 'fl_alpha_updates', false, true );
+			}
+		}
+	}
+
+===== trunk/classes/class-fl-builder-admin-settings.php:989-995 =====
+	/**
+	 * @since 1.10.6
+	 */
+	public static function _filter_admin_footer_text( $text ) {
+
+		$stars = '<a target="_blank" href="https://wordpress.org/support/plugin/beaver-builder-lite-version/reviews/#new-post" >&#9733;&#9733;&#9733;&#9733;&#9733;</a>';
+

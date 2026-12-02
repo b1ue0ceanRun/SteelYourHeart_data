@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-f2q5-6mx7-q9qq",
+  "summary": "The first patch added 'view-source' to the setUrl prefix blocklist. That blocklist only catches URLs that start with 'file://', 'file:/', 'file:\\', 'file:\\\\' or 'view-source' after PHP trim(). Chromium accepts other spellings of a file URL that still read local files. The second patch blocks the bare 'file:' prefix, rejects URLs that filter_var(FILTER_VALIDATE_URL) can't parse, and applies the same list to setHtml.",
+  "bypass_reasons": [
+    {
+      "check": "src/Browsershot.php, Browsershot::setUrl: the str_starts_with blocklist only has 'file://', 'file:/', 'file:\\', 'file:\\\\' and 'view-source', so 'file:' without a following slash or backslash is not blocked.",
+      "bypass": "A URL with the file scheme and no slashes, such as 'file:etc/passwd' or 'FILE:%2Fetc%2Fpasswd', matches none of the blocked prefixes. Chromium's file-URL parser still turns it into file:///etc/passwd, so the headless browser loads the local file into the screenshot, PDF or HTML output. This is a local file inclusion, the same arbitrary file read the first patch tried to stop.",
+      "fixed_by": "The second patch moves the list into a $unsafeProtocols property and adds a bare 'file:' entry (first added with a typo as 'file:,', then corrected to 'file:'). setUrl now rejects any URL that starts with 'file:', whatever follows."
+    },
+    {
+      "check": "src/Browsershot.php, Browsershot::setUrl: the only normalization is PHP trim() plus a raw prefix match, and the URL is never checked for being well formed.",
+      "bypass": "Chromium is more lenient than PHP: it strips leading C0 control characters and spaces, and it removes tab and newline characters anywhere in the URL. PHP trim() only removes a few edge characters (space, \\t, \\n, \\r, \\0, \\x0B). A URL like \"\\x01file:///etc/passwd\" or \"fi\\tle:///etc/passwd\" therefore does not start with a blocked prefix and passes. Chromium normalizes it back to file:///etc/passwd and reads the local file.",
+      "fixed_by": "setUrl now calls filter_var($url, FILTER_VALIDATE_URL) before the prefix check and throws FileUrlNotAllowed::urlCannotBeParsed() if validation fails. That rejects malformed or obfuscated schemes before they reach Chromium."
+    },
+    {
+      "check": "src/Browsershot.php, Browsershot::setHtml: it only rejects HTML containing 'file://' or 'file:/', and none of the first patch's new entries (such as 'view-source') were added here.",
+      "bypass": "HTML passed to setHtml can embed a local-file reference the browser will load, for example <iframe src=\"view-source:file:///etc/passwd\"> or <iframe src=\"file:\\\\etc\\\\passwd\">, or the bare 'file:etc/passwd' form. The rendered output then contains the local file's contents.",
+      "fixed_by": "setHtml now loops over the shared $unsafeProtocols list ('file:', 'file:/', 'file://', 'file:\\', 'file:\\\\', 'view-source') with str_contains on the lowercased HTML and throws HtmlIsNotAllowedToContainFile on any match."
+    }
+  ]
+}

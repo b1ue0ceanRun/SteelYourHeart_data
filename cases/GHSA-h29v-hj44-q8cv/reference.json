@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-h29v-hj44-q8cv",
+  "summary": "The first patch added IsValidOrigin redirect checks to signup, magic_link_login, forgot_password, invite_members, oauth_login and verify_email. It missed /authorize and /logout. Also, IsValidOrigin still accepts every URL under the default ALLOWED_ORIGINS=\"*\". The second patch adds IsValidRedirectURI and uses it everywhere.",
+  "bypass_reasons": [
+    {
+      "check": "internal/http_handlers/authorize.go, AuthorizeHandler: the redirect_uri query parameter is never checked against AllowedOrigins.",
+      "bypass": "A logged-in victim opens /authorize?response_type=token (or id_token)&client_id=<public client_id from /graphql meta>&redirect_uri=https://attacker.com/steal&response_mode=query. The handler appends access_token, id_token and refresh_token to the attacker URL and sends a 302 to it, so the attacker receives the victim's tokens.",
+      "fixed_by": "internal/http_handlers/authorize.go, AuthorizeHandler: when redirect_uri is not empty, the handler now calls validators.IsValidRedirectURI(redirectURI, AllowedOrigins, parsers.GetHost(gc)). If the check fails it returns 400 invalid_request before any token is issued or redirect is made."
+    },
+    {
+      "check": "internal/validators/url.go, IsValidOrigin, which the first patch used as the redirect check in every handler it touched: when allowed_origins is empty or only \"*\" (the default), it returns true for any input.",
+      "bypass": "With the default config, every check the first patch added passes for any URL. Examples: oauth_login?redirect_uri=https://attacker.com, verify_email?redirect_uri=..., or a magic_link_login / signup / forgot_password / invite_members mutation with redirect_uri=https://attacker.com. These send tokens or verification links to the attacker's host. The check also doesn't restrict the URL scheme.",
+      "fixed_by": "internal/validators/url.go: the new IsValidRedirectURI accepts only http and https schemes. When origins is \"*\" or empty, it allows only the server's own hostname; otherwise it requires a strict ^...$ match against an allowed origin. The second patch switches forgot_password.go, invite_members.go, magic_link_login.go, signup.go, app.go, oauth_login.go and verify_email.go (both the query-param check and the token-claim check) from IsValidOrigin to IsValidRedirectURI."
+    },
+    {
+      "check": "internal/http_handlers/logout.go, LogoutHandler: the redirect URL is passed to gc.Redirect without any validation.",
+      "bypass": "/logout?redirect_uri=https://attacker.com still works as an open redirect to any external site after the first patch.",
+      "fixed_by": "internal/http_handlers/logout.go, LogoutHandler: before redirecting, the handler now checks validators.IsValidRedirectURI(redirectURL, AllowedOrigins, hostname) and returns 400 if the check fails."
+    }
+  ]
+}

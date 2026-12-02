@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-339m-4qw5-j2g3",
+  "summary": "The first patch switched ticket_list() to JSON but left a second pickle.loads() sink in run_report(). The second patch replaces that call with simplejson.loads().",
+  "bypass_reasons": [
+    {
+      "check": "tendenci/apps/helpdesk/views/staff.py, run_report(). The first patch replaced pickle with simplejson only in ticket_list(). It added a migration that converts existing saved searches to JSON. It did not touch run_report(), which still runs pickle.loads(b64decode(saved_query.query)) on the SavedSearch.query string from the database.",
+      "bypass": "A logged-in user with Staff security level (or any active user if HELPDESK_ALLOW_NON_STAFF_TICKET_UPDATE is on) saves a search whose query field is their own base64-encoded malicious pickle. The save-query view stores the submitted encoded query as-is. The user then requests the helpdesk reports URL (/reports/<report>/?saved_query=<id>) for that search. They own it, so the shared/owner check passes, and run_report() calls pickle.loads() on the payload. This runs arbitrary code as the application's user (RCE), which defeats the fix for CVE-2020-14942.",
+      "fixed_by": "tendenci/apps/helpdesk/views/staff.py, run_report(): the second patch comments out the pickle import and the pickle.loads() call. It replaces them with simplejson.loads(b64decode(str(saved_query.query).encode())), so saved queries are parsed as JSON data and can no longer run code. This matches the JSON format that ticket_list() and the migration already use."
+    }
+  ]
+}

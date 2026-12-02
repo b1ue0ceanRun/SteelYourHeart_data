@@ -1,0 +1,26 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== src/Browsershot.php:258-280 =====
+    public function setUrl(string $url): static
+    {
+        $url = trim($url);
+
+        $unsupportedProtocols = [
+            'file://',
+            'file:/',
+            'file:\\',
+            'file:\\\\',
+            'view-source',
+        ];
+
+        foreach ($unsupportedProtocols as $unsupportedProtocol) {
+            if (str_starts_with(strtolower($url), $unsupportedProtocol)) {
+                throw FileUrlNotAllowed::make();
+            }
+        }
+
+        $this->url = $url;
+        $this->html = '';
+
+        return $this;
+    }

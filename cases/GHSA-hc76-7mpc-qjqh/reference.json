@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-hc76-7mpc-qjqh",
+  "summary": "The first patch escaped only the HTML document branch (taken when magick is not SHTML). It left the shared image-map block at the end of WriteHTMLImage unescaped. That block runs for SHTML output, and also writes the companion *_map.shtml file for HTML output. The second patch routes mapname, url and image->filename in that block through WriteHtmlEncodedString. Two related issues remain and the second patch does not touch them. First, in the image->directory loop the url is still written raw by `\"  <area href=%s\\\"\"`. Second, WriteHtmlEncodedString replaces '&' after '<' and '>', so those characters come out double-encoded. That is a correctness problem, not an injection.",
+  "bypass_reasons": [
+    {
+      "check": "coders/html.c, WriteHTMLImage: the image-map block after \"Open image map\" (reached directly when image_info->magick is \"SHTML\", and used for the *_map.shtml file written after HTML output) still uses FormatLocaleString with \"<map id=\\\"%s\\\" name=\\\"%s\\\">\" for mapname, \"  <area href=\\\"%s\" for url, and \"%s\\\" shape=\\\"rect\\\"...\" for image->filename, with no HTML escaping. The first patch added WriteHtmlEncodedString only to the non-SHTML branch.",
+      "bypass": "Write an image with an attacker-controlled output filename (and so mapname, which is the filename's basename plus \"map\"), or an HTTP/FTP url base, containing characters such as `\"><script>alert(1)</script>`. Example: writing to `shtml:x\"><script>...</script>`, or HTML output whose *_map.shtml companion file uses that name. The value lands raw inside the id/name/href attributes of the <map>/<area> markup, which breaks out of the attribute and injects arbitrary HTML/script into the generated SHTML image-map file.",
+      "fixed_by": "Second patch, coders/html.c, WriteHTMLImage, image-map block: the FormatLocaleString calls are replaced with literal WriteBlobString(\"<map id=\\\"\"), WriteBlobString(\"\\\" name=\\\"\"), WriteBlobString(\"  <area href=\\\"\") and similar. mapname (twice), url and, when there is no directory, image->filename now go through WriteHtmlEncodedString, which escapes <, >, &, \" and '. The follow-up commit restores the missing `<map id=\"` prefix."
+    }
+  ]
+}

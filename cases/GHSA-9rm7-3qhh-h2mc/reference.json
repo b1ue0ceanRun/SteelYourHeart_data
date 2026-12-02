@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-9rm7-3qhh-h2mc",
+  "summary": "The first patch added only a `length < 0` check. A positive length near Int.MAX_VALUE still overflows the signed 32-bit cursor math in ByteArrayProtoReader32 and causes unchecked runtime exceptions. ProtoReader's boundary checks and the Swift changes are extra hardening, not bypasses of the first patch: ProtoReader tracks positions as Long and does not overflow, and the first patch did not touch the Swift runtime.",
+  "bypass_reasons": [
+    {
+      "check": "wire-runtime/src/commonMain/kotlin/com/squareup/wire/ByteArrayProtoReader32.kt, internalNextLengthDelimited(): rejects only negative lengths, then computes `limit = pos + length` and checks `limit > pushedLimit` using signed Int arithmetic",
+      "bypass": "A non-negative varint length such as 2147483647 (payload `0A FF FF FF FF 07` for a known string field, or `1A FF FF FF FF 07` for an unknown field) passes `length < 0`. `pos + length` then wraps to a negative limit, so `limit > pushedLimit` is false. beforeLengthDelimitedScalar() then returns a negative byte count, which readUtf8/readByteString/skip use. decodeToString throws IllegalArgumentException (startIndex 6 > endIndex -2147483643), or array indexing throws ArrayIndexOutOfBoundsException, both escaping the IOException boundary of ProtoAdapter.decode(ByteArray/ByteString).",
+      "fixed_by": "The second patch changes internalNextLengthDelimited() to compute `newLimit = checkedLimit(length)`, which throws EOFException when byteCount < 0 or byteCount > remainingInLimit() (limit - pos), before pushing and setting the limit. beforeLengthDelimitedScalar() and nextFieldMinLengthInBytes() now use remainingInLimit(), which throws EOFException if pos > limit. A constructor init block also validates pos and limit."
+    },
+    {
+      "check": "ByteArrayProtoReader32.kt, skipGroup() STATE_LENGTH_DELIMITED branch and private skip(byteCount): the first patch added only `if (length < 0)` before skip(length), and skip() checks only `pos + byteCount > limit` with overflowing Int math",
+      "bypass": "A group with an oversized positive length inside, payload `0B 0A FF FF FF FF 07 0C`: length 2147483647 passes the new negative check. In skip(), `pos + byteCount` overflows to a negative value, so `newPos > limit` is false and pos becomes negative. The skipGroup loop (`pos < limit`) continues and readByte() indexes source[negative], throwing ArrayIndexOutOfBoundsException.",
+      "fixed_by": "The second patch rewrites skip() as `pos = checkedLimit(byteCount)`, which compares byteCount with the remaining bytes (limit - pos) without overflowing and throws EOFException. readByte/readIntLe/readLongLe/readUtf8/readByteString also go through checkedLimit()."
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-mv93-w799-cj2w",
+  "summary": "The ORIGINAL REPORT (upload_pack/receive_pack kwargs) does not match the first patch. The first patch actually fixes CVE-2026-42215, newline injection in config values, which is the fix the bypass report refers to. The gaps below are judged against that first patch. It checks only values for CR, LF and NUL; section and option names still reach the config file unchecked through _write (\"[%s]\\n\" and \"\\t%s = %s\\n\").",
+  "bypass_reasons": [
+    {
+      "check": "git/config.py, GitConfigParser.set_value and GitConfigParser.add_section: the section name is never checked for CR, LF or NUL (only the value goes through _value_to_string_safe)",
+      "bypass": "set_value(\"user]\\n[core\", \"hooksPath\", \"/tmp/evil_hooks\") calls add_section with the newline-containing name. _write then emits \"[user]\\n[core]\\n\\thooksPath = ...\", which creates a forged [core] section in .git/config. Git reads core.hooksPath from it, so the attacker's hook runs on the next commit or other hook trigger (RCE).",
+      "fixed_by": "git/config.py: new _assure_config_name_safe (using UNSAFE_CONFIG_CHARS_RE) is called on section and option at the start of set_value, and on the section name inside add_section. Section names containing CR, LF or NUL now raise ValueError before anything is written."
+    },
+    {
+      "check": "git/config.py, GitConfigParser.set_value / set / add_value: the option name is not checked for CR, LF or NUL",
+      "bypass": "An option name such as \"x = y\\n[core]\\n\\thooksPath\" is written verbatim as \"\\t<option> = <value>\" by _write. That injects new section headers and key lines (for example core.hooksPath) into .git/config, leading to the same hook-based RCE.",
+      "fixed_by": "git/config.py: set, set_value and add_value now call _assure_config_name_safe(option, \"option\"), which rejects CR, LF and NUL in option names."
+    },
+    {
+      "check": "git/config.py, GitConfigParser.add_value and the overridden GitConfigParser.set: the section name is not checked",
+      "bypass": "add_value(\"user]\\n[core\", \"hooksPath\", path) creates the injected section through add_section and appends the value, giving the same forged [core] section. The overridden set() also passes an unchecked section name to RawConfigParser.set.",
+      "fixed_by": "git/config.py: add_value and set now call _assure_config_name_safe(section, \"section\"), and add_section itself also checks the name."
+    },
+    {
+      "check": "git/config.py, GitConfigParser.rename_section: new_name is not checked, and it calls super().add_section(new_name), which bypasses the overridden add_section",
+      "bypass": "rename_section(\"user\", \"user]\\n[core\") on an existing section writes a header with an embedded newline. That forges a [core] section that takes over the renamed section's keys (for example hooksPath), with the same RCE result.",
+      "fixed_by": "git/config.py: rename_section now calls _assure_config_name_safe(new_name, \"section\") before creating the new section."
+    }
+  ]
+}

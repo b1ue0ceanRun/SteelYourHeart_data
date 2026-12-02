@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-255j-qw47-wjh5",
+  "summary": "The first patch added Component::cleanseConfig(), which strips `on X` and `as X` keys at any depth. But it was only applied in ConditionsController::beforeAction. FieldsController still passed request-supplied configs straight to object creation. An admin could attach yii\\behaviors\\AttributeTypecastBehavior with an attacker-chosen callable and add an `on *` handler pointing at `self::beforeSave`. That runs the callable, giving remote code execution (RCE). The second patch runs cleanseConfig on those FieldsController inputs.",
+  "bypass_reasons": [
+    {
+      "check": "src/controllers/FieldsController.php, _fldComponent() (used by the actionApplyLayoutElementSettings route, fields/apply-layout-element-settings): the `config` body param was not passed through Component::cleanseConfig",
+      "bypass": "A POST to admin/actions/fields/apply-layout-element-settings with `config` containing `\"as xxx\": {\"__class\":\"yii\\\\behaviors\\\\AttributeTypecastBehavior\", \"__construct()\":[{\"attributeTypes\":{\"typecastBeforeSave\":[\"Psy\\\\Readline\\\\Hoa\\\\ConsoleProcessus\",\"execute\"]},\"typecastBeforeSave\":\"<cmd>\"}]}` and `\"on *\": \"self::beforeSave\"`. When the field layout component is built from this config, Component::__set attaches the behavior. The `as` check only requires a Behavior subclass, and this is one. The wildcard handler is also registered. The next event fired on the component calls beforeSave(), which runs the attacker's callable with the attacker's argument (RCE).",
+      "fixed_by": "The second patch, in FieldsController::_fldComponent, changes the line to `$componentConfig = Component::cleanseConfig($this->request->getBodyParam('config') ?? [])`. This removes the `as`/`on` keys at every nesting level before the component is configured."
+    },
+    {
+      "check": "src/controllers/FieldsController.php, actionRenderCardPreview() (fields/render-card-preview): `fieldLayoutConfig` was spread directly into Craft::createObject(['class' => FieldLayout::class, ...$fieldLayoutConfig]) without cleansing",
+      "bypass": "A POST to admin/actions/fields/render-card-preview with `fieldLayoutConfig` containing the same `as xxx` AttributeTypecastBehavior payload and `on *: self::beforeSave` (and no `id`). The FieldLayout object is created with the malicious behavior and wildcard handler attached. Any event it fires then runs the attacker's callable (RCE).",
+      "fixed_by": "The second patch changes this to `...Component::cleanseConfig($fieldLayoutConfig)` in the createObject call, so the `as`/`on` keys are stripped."
+    },
+    {
+      "check": "src/controllers/FieldsController.php, _fldComponent(): the `layoutConfig` body param was not cleansed before being used to build the field layout",
+      "bypass": "In the same apply-layout-element-settings request, put the `as <name>` / `on *` keys in `layoutConfig` (top level or nested, e.g. inside tabs or elements) instead of `config`. When the FieldLayout and its tabs/elements are built from this config, the malicious behavior and wildcard handler get attached, and the same AttributeTypecastBehavior::beforeSave callable chain runs (RCE).",
+      "fixed_by": "The second patch changes this to `$layoutConfig = Component::cleanseConfig($this->request->getRequiredBodyParam('layoutConfig'))`. The cleansing is recursive, so it also removes keys nested inside tabs and elements."
+    }
+  ]
+}

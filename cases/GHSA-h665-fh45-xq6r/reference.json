@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-h665-fh45-xq6r",
+  "summary": "The first patch counts lists and enforces list_count_limit only when a list is closed. The memory, however, is allocated when a list is opened. The second patch moves the check into imap_parser_open_list and stops parsing when it fails.",
+  "bypass_reasons": [
+    {
+      "check": "src/lib-imap/imap-parser.c, imap_parser_open_list (with its caller imap_parser_read_arg, case '('). After the first patch, list_count is incremented and checked against list_count_limit only in imap_parser_close_list. imap_parser_open_list has no limit and returns void.",
+      "bypass": "The attacker sends a command with many '(' and no matching ')'. Examples are \"NOOP ((((((...\" left without its ending LF, or \"((({10}\" where the parser stops to wait for literal data. Every '(' calls imap_arg_create and p_array_init for a new nested list in the parser pool. Because no ')' is ever parsed, list_count stays at 0 and the 'Too many (' error never fires. The only remaining limit is max_line_size, so the attacker can keep this memory allocated on each connection, for example in imap-login. That is the same uncontrolled memory use the first patch meant to stop.",
+      "fixed_by": "src/lib-imap/imap-parser.c: imap_parser_open_list now returns bool. Before it allocates anything, it checks list_count >= list_count_limit, sets the 'Too many (' BAD_SYNTAX error and returns FALSE, and otherwise increments list_count. imap_parser_read_arg now returns FALSE when imap_parser_open_list fails. The counting is removed from imap_parser_close_list. New tests cover \"((({10}\" and \"((()))\" both failing with 'Too many ('."
+    }
+  ]
+}

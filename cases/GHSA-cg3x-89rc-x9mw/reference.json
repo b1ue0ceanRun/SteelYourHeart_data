@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cg3x-89rc-x9mw",
+  "summary": "The first patch masked user-registered mask_secret() patterns on the truncation path, but it did so by calling redact() on the stringified field. Turning the structure into a string first throws away dict keys, so the sensitive-key rule (password, token, secret, api_key and so on) never applies to nested values. The second patch passes the structured value to redact() and only stringifies the result for truncation. It does this in both the Task SDK and the core helper.",
+  "bypass_reasons": [
+    {
+      "check": "task-sdk/src/airflow/sdk/execution_time/task_runner.py, _serialize_template_field (the over-length branch added by the first patch). It calls redact(str(serialized), name) after converting the dict or list to a string. The final redact(serialized, field) in _serialize_rendered_fields also only receives the truncated string.",
+      "bypass": "A Dag author passes a structured template field, such as a JSON dict, with a secret under a nested key like {'conn': {'password': 'plaintext', ...}}. If the rendered field is longer than [core] max_templated_field_length, it is converted to a string before redaction. That string has no key context, so the nested sensitive-key masking never fires. Only literal mask_secret() patterns are masked. The plaintext value goes into the truncated string, is sent to the API server and saved in rendered_fields. Any user allowed to read rendered template fields can then see it in the UI or API.",
+      "fixed_by": "The second patch changes task_runner.py _serialize_template_field to call redact(serialized, name) on the structured object. Nested sensitive keys are masked recursively, and the result is only converted with str() when truncate_rendered_value runs."
+    },
+    {
+      "check": "airflow-core/src/airflow/serialization/helpers.py, serialize_template_field. The first patch left it unchanged. It still runs redact(str(serialized), name) on over-length fields.",
+      "bypass": "Any code path that still uses the core serialize_template_field, such as server-side or Dag-processor serialization of rendered or templated fields, still stringifies the structure before redaction. As a result, nested password, token, secret or api_key values in an over-length structured field are saved and shown unmasked.",
+      "fixed_by": "The second patch changes helpers.py serialize_template_field to call redact(serialized, name) on the structured value before stringifying it for truncate_rendered_value."
+    }
+  ]
+}

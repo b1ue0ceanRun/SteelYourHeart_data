@@ -1,0 +1,1179 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/httpserver/filebased.go b/httpserver/filebased.go
+--- a/httpserver/filebased.go
++++ b/httpserver/filebased.go
+@@ -48,3 +48,34 @@ func (fs *FileServer) findSpecialFile(folder string) (configFile, error) {
+ 
+ 	return config, nil
+ }
++
++// findEffectiveACL walks up the directory tree from dir toward the webroot,
++// returning the nearest configFile found. This allows a .goshs placed in a
++// parent directory to apply recursively to all subdirectories without
++// leaking upward past the webroot.
++func (fs *FileServer) findEffectiveACL(dir string) (configFile, error) {
++	webroot := filepath.Clean(fs.Webroot)
++	current := filepath.Clean(dir)
++
++	for {
++		config, err := fs.findSpecialFile(current)
++		if err != nil {
++			return configFile{}, err
++		}
++		if config.Auth != "" || len(config.Block) > 0 {
++			return config, nil
++		}
++		// Stop once we have checked the webroot itself
++		if current == webroot {
++			break
++		}
++		parent := filepath.Dir(current)
++		if parent == current {
++			// Reached filesystem root – guard against infinite loop
++			break
++		}
++		current = parent
++	}
++
++	return configFile{}, nil
++}
+diff --git a/httpserver/handler.go b/httpserver/handler.go
+--- a/httpserver/handler.go
++++ b/httpserver/handler.go
+@@ -83,8 +83,8 @@ func (fs *FileServer) doDir(file *os.File, w http.ResponseWriter, req *http.Requ
+ 		}
+ 	}
+ 
+-	// Check if the dir has a .goshs ACL file
+-	config, err := fs.findSpecialFile(file.Name())
++	// Check for effective .goshs ACL (walks up to webroot so parent configs apply recursively)
++	config, err := fs.findEffectiveACL(file.Name())
+ 	if err != nil {
+ 		logger.Errorf("error reading file based access config: %+v", err)
+ 	}
+@@ -92,9 +92,9 @@ func (fs *FileServer) doDir(file *os.File, w http.ResponseWriter, req *http.Requ
+ }
+ 
+ func (fs *FileServer) doFile(file *os.File, w http.ResponseWriter, req *http.Request) {
+-	// If it is a file we need to check for .goshs one directory up
++	// Walk up from the file's directory to find the effective .goshs ACL
+ 	parent := filepath.Dir(file.Name())
+-	config, err := fs.findSpecialFile(parent)
++	config, err := fs.findEffectiveACL(parent)
+ 	if err != nil {
+ 		logger.Errorf("error reading file based access config: %+v", err)
+ 	}
+@@ -685,6 +685,22 @@ func (fs *FileServer) deleteFile(w http.ResponseWriter, req *http.Request) {
+ 		return
+ 	}
+ 
++	// Block deletion of the .goshs ACL file itself
++	if filepath.Base(deletePath) == ".goshs" {
++		fs.handleError(w, req, fmt.Errorf("cannot delete ACL file"), http.StatusForbidden)
++		return
++	}
++
++	// Enforce .goshs ACL (recursive: walks up to webroot)
++	aclDir := filepath.Dir(deletePath)
++	acl, aclErr := fs.findEffectiveACL(aclDir)
++	if aclErr != nil {
++		logger.Errorf("error reading file based access config: %+v", aclErr)
++	}
++	if ok := fs.applyCustomAuth(w, req, acl); !ok {
++		return
++	}
++
+ 	err = os.RemoveAll(deletePath)
+ 	if err != nil {
+ 		logger.Warnf("error removing %+v", deletePath)
+@@ -913,6 +929,16 @@ func (fs *FileServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 
++		// Enforce .goshs ACL (recursive: walks up to webroot)
++		parentDir := filepath.Dir(finalPath)
++		acl, aclErr := fs.findEffectiveACL(parentDir)
++		if aclErr != nil {
++			logger.Errorf("error reading file based access config: %+v", aclErr)
++		}
++		if ok := fs.applyCustomAuth(w, r, acl); !ok {
++			return
++		}
++
+ 		// Create directory
+ 		err = os.MkdirAll(finalPath, 0755)
+ 		if err != nil {
+diff --git a/httpserver/updown.go b/httpserver/updown.go
+--- a/httpserver/updown.go
++++ b/httpserver/updown.go
+@@ -27,6 +27,22 @@ func (fs *FileServer) put(w http.ResponseWriter, req *http.Request) {
+ 		return
+ 	}
+ 
++	// Block overwriting the .goshs ACL file
++	if filepath.Base(savepath) == ".goshs" {
++		fs.handleError(w, req, fmt.Errorf("cannot overwrite ACL file"), http.StatusForbidden)
++		return
++	}
++
++	// Enforce .goshs ACL (recursive: walks up to webroot)
++	targetDir := filepath.Dir(savepath)
++	acl, aclErr := fs.findEffectiveACL(targetDir)
++	if aclErr != nil {
++		logger.Errorf("error reading file based access config: %+v", aclErr)
++	}
++	if ok := fs.applyCustomAuth(w, req, acl); !ok {
++		return
++	}
++
+ 	body, err := io.ReadAll(req.Body)
+ 	if err != nil {
+ 		logger.Errorf("unable to read PUT request body: %+v", err)
+@@ -73,6 +89,15 @@ func (fs *FileServer) upload(w http.ResponseWriter, req *http.Request) {
+ 		return
+ 	}
+ 
++	// Enforce .goshs ACL (recursive: walks up to webroot)
++	acl, aclErr := fs.findEffectiveACL(targetDir)
++	if aclErr != nil {
++		logger.Errorf("error reading file based access config: %+v", aclErr)
++	}
++	if ok := fs.applyCustomAuth(w, req, acl); !ok {
++		return
++	}
++
+ 	reader, err := req.MultipartReader()
+ 	if err != nil {
+ 		logger.Errorf("reading multipart request: %+v", err)
+@@ -96,6 +121,12 @@ func (fs *FileServer) upload(w http.ResponseWriter, req *http.Request) {
+ 		filenameSlice := strings.Split(part.FileName(), "/")
+ 		filenameClean := filenameSlice[len(filenameSlice)-1]
+ 
++		// Block overwriting the .goshs ACL file
++		if filenameClean == ".goshs" {
++			logger.Warnf("blocked attempt to upload file named .goshs")
++			continue
++		}
++
+ 		// Prepare destination file paths
+ 		finalPath := filepath.Join(targetDir, filenameClean)
+ 		tempPath := finalPath + "~"
+
+===== httpserver/filebased.go:1-81 =====
+package httpserver
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+func (fs *FileServer) findSpecialFile(folder string) (configFile, error) {
+	var config configFile
+
+	// disable G304 (CWE-22): Potential file inclusion via variable
+	// #nosec G304
+	file, err := os.Open(folder)
+	if err != nil {
+		return config, err
+	}
+
+	fis, err := file.Readdir(-1)
+	if err != nil {
+		return config, err
+	}
+
+	for _, fi := range fis {
+		if fi.Name() == ".goshs" {
+			openFile := filepath.Join(file.Name(), fi.Name())
+
+			// disable G304 (CWE-22): Potential file inclusion via variable
+			// #nosec G304
+			configFileDisk, err := os.Open(openFile)
+			if err != nil {
+				return config, err
+			}
+
+			configFileBytes, err := io.ReadAll(configFileDisk)
+			if err != nil {
+				return config, err
+			}
+
+			if err := json.Unmarshal(configFileBytes, &config); err != nil {
+				return config, err
+			}
+
+			return config, nil
+		}
+	}
+
+	return config, nil
+}
+
+// findEffectiveACL walks up the directory tree from dir toward the webroot,
+// returning the nearest configFile found. This allows a .goshs placed in a
+// parent directory to apply recursively to all subdirectories without
+// leaking upward past the webroot.
+func (fs *FileServer) findEffectiveACL(dir string) (configFile, error) {
+	webroot := filepath.Clean(fs.Webroot)
+	current := filepath.Clean(dir)
+
+	for {
+		config, err := fs.findSpecialFile(current)
+		if err != nil {
+			return configFile{}, err
+		}
+		if config.Auth != "" || len(config.Block) > 0 {
+			return config, nil
+		}
+		// Stop once we have checked the webroot itself
+		if current == webroot {
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			// Reached filesystem root – guard against infinite loop
+			break
+		}
+		current = parent
+	}
+
+	return configFile{}, nil
+}
+
+===== httpserver/handler.go:1-307 =====
+package httpserver
+
+import (
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/patrickhener/goshs/logger"
+	"github.com/patrickhener/goshs/smtpattach"
+	"github.com/patrickhener/goshs/utils"
+	"github.com/patrickhener/goshs/ws"
+)
+
+// embedded will give additional embedded content shipped with the binary
+func (fs *FileServer) embedded(w http.ResponseWriter, req *http.Request) error {
+	path := "embedded" + req.URL.Path
+	// Load file from embed package
+
+	embeddedFile, err := embedded.ReadFile(path)
+	if err != nil {
+		logger.Errorf("embedded file: %+v cannot be loaded: %+v", path, err)
+		return err
+	}
+
+	// Get mimetype from extension
+	contentType := utils.MimeByExtension(path)
+
+	// Set mimetype and deliver to browser
+	w.Header().Add("Content-Type", contentType)
+	if _, err := w.Write(embeddedFile); err != nil {
+		logger.Errorf("Error writing response to browser: %+v", err)
+		return err
+	}
+
+	return nil
+}
+
+// static will give static content for style and function
+func (fs *FileServer) static(w http.ResponseWriter, req *http.Request) {
+	// Construct static path to file
+	path := "static" + req.URL.Path
+	// Load file from embed package
+	staticFile, err := static.ReadFile(path)
+	if err != nil {
+		logger.Errorf("static file: %+v cannot be loaded: %+v", path, err)
+	}
+
+	// Get mimetype from extension
+	contentType := utils.MimeByExtension(path)
+
+	// Set mimetype and deliver to browser
+	w.Header().Add("Content-Type", contentType)
+	if _, err := w.Write(staticFile); err != nil {
+		logger.Errorf("Error writing response to browser: %+v", err)
+	}
+}
+
+func (fs *FileServer) doDir(file *os.File, w http.ResponseWriter, req *http.Request, upath string, json bool) {
+	// Check if parent folder forbids access to this directory
+	parent := filepath.Dir(file.Name())
+	parentConfig, err := fs.findSpecialFile(parent)
+	if err != nil {
+		logger.Errorf("error reading file based access config: %+v", err)
+	}
+
+	// Get foldername
+	_, foldername := filepath.Split(file.Name())
+
+	for _, name := range parentConfig.Block {
+		if name == fmt.Sprintf("%s/", foldername) {
+			fs.handleError(w, req, fmt.Errorf("open %s: no such file or directory", file.Name()), 404)
+			return
+		}
+	}
+
+	// Check for effective .goshs ACL (walks up to webroot so parent configs apply recursively)
+	config, err := fs.findEffectiveACL(file.Name())
+	if err != nil {
+		logger.Errorf("error reading file based access config: %+v", err)
+	}
+	fs.processDir(w, req, file, upath, json, config)
+}
+
+func (fs *FileServer) doFile(file *os.File, w http.ResponseWriter, req *http.Request) {
+	// Walk up from the file's directory to find the effective .goshs ACL
+	parent := filepath.Dir(file.Name())
+	config, err := fs.findEffectiveACL(parent)
+	if err != nil {
+		logger.Errorf("error reading file based access config: %+v", err)
+	}
+	fs.sendFile(w, req, file, config)
+}
+
+func (fs *FileServer) earlyBreakParameters(w http.ResponseWriter, req *http.Request) bool {
+	if _, ok := req.URL.Query()["smtp"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		fs.handleSMTPAttachment(w, req)
+		return true
+	}
+	if _, ok := req.URL.Query()["goshs-info"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		fs.handleInfo(w)
+		return true
+	}
+	if _, ok := req.URL.Query()["mkdir"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		fs.handleMkdir(w, req)
+		return true
+	}
+	if _, ok := req.URL.Query()["ws"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		fs.socket(w, req)
+		return true
+	}
+	if _, ok := req.URL.Query()["cbDown"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if !fs.NoClipboard && !fs.Invisible {
+			fs.cbDown(w, req)
+			return true
+		}
+	}
+	if _, ok := req.URL.Query()["bulk"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if !fs.Invisible {
+			fs.bulkDownload(w, req)
+		} else {
+			fs.handleInvisible(w)
+		}
+		return true
+	}
+	if _, ok := req.URL.Query()["static"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if !fs.Invisible {
+			fs.static(w, req)
+		} else {
+			fs.handleInvisible(w)
+		}
+		return true
+	}
+	if _, ok := req.URL.Query()["embedded"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if err := fs.embedded(w, req); err != nil {
+			if !fs.Invisible {
+				body := fs.emitCollabEvent(req, http.StatusNotFound)
+				logger.LogRequest(req, http.StatusNotFound, fs.Verbose, fs.Webhook, body)
+			} else {
+				fs.handleInvisible(w)
+			}
+			return true
+		}
+		body := fs.emitCollabEvent(req, http.StatusOK)
+		logger.LogRequest(req, http.StatusOK, fs.Verbose, fs.Webhook, body)
+		return true
+	}
+	if _, ok := req.URL.Query()["delete"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if !fs.ReadOnly && !fs.UploadOnly && !fs.NoDelete {
+			fs.deleteFile(w, req)
+			return true
+		} else {
+			fs.handleError(w, req, fmt.Errorf("delete not allowed"), http.StatusForbidden)
+			return true
+		}
+	}
+	if _, ok := req.URL.Query()["share"]; ok {
+		if denyForTokenAccess(w, req) {
+			return true
+		}
+		if !fs.Invisible {
+			fs.CreateShareHandler(w, req)
+		} else {
+			fs.handleInvisible(w)
+		}
+		return true
+	}
+	if _, ok := req.URL.Query()["token"]; ok {
+		if !fs.Invisible {
+			switch req.Method {
+			case http.MethodGet:
+				fs.ShareHandler(w, req)
+			case http.MethodDelete:
+				fs.DeleteShareHandler(w, req)
+			default:
+			}
+		} else {
+			fs.handleInvisible(w)
+		}
+		return true
+	}
+	return false
+}
+
+// handler is the function which actually handles dir or file retrieval
+func (fs *FileServer) handler(w http.ResponseWriter, req *http.Request) {
+	// Early break for /?ws, /?cbDown, /?bulk, /?static /?delete, ?embedded, ?share, ?token
+	if ok := fs.earlyBreakParameters(w, req); ok {
+		return
+	}
+
+	// Define if to return json instead of html parsing
+	json := false
+	if _, ok := req.URL.Query()["json"]; ok {
+		json = true
+	}
+
+	// Ignore default browser call to /favicon.ico
+	if req.URL.Path == "/favicon.ico" {
+		return
+	}
+
+	open, err := sanitizePath(fs.Webroot, req.URL.Path)
+	if err != nil {
+		fs.handleError(w, req, err, http.StatusBadRequest)
+		return
+	}
+	// Relative path used by templates
+	upath := strings.TrimPrefix(open, filepath.Clean(fs.Webroot))
+	if upath == "" {
+		upath = "/"
+	}
+
+	// Check if you are in a dir
+	// disable G304 (CWE-22): Potential file inclusion via variable
+	// #nosec G304
+	file, err := os.Open(open)
+	if os.IsNotExist(err) {
+		fs.handleError(w, req, err, http.StatusNotFound)
+		return
+	}
+	if os.IsPermission(err) {
+		fs.handleError(w, req, err, http.StatusInternalServerError)
+		return
+	}
+	if err != nil {
+		// Handle general error
+		logger.Info(err)
+		return
+	}
+	// disable G307 (CWE-703): Deferring unsafe method "Close" on type "*os.File"
+	// #nosec G307
+	defer file.Close()
+
+	// Log request
+	body := fs.emitCollabEvent(req, http.StatusOK)
+	logger.LogRequest(req, http.StatusOK, fs.Verbose, fs.Webhook, body)
+
+	// Switch and check if dir
+	stat, _ := file.Stat()
+	if stat.IsDir() {
+		fs.doDir(file, w, req, upath, json)
+	} else {
+		fs.doFile(file, w, req)
+	}
+}
+
+// Applies custom auth for file based acls
+func (fileS *FileServer) applyCustomAuth(w http.ResponseWriter, req *http.Request, acl configFile) bool {
+	if acl.Auth != "" {
+		if !fileS.Invisible {
+			w.Header().Set("WWW-Authenticate", `Basic realm="Filebased Restricted"`)
+		}
+
+		username, password, authOK := req.BasicAuth()
+		if !authOK {
+			fileS.handleError(w, req, fmt.Errorf("%s", "not authorized"), http.StatusUnauthorized)
+			return false
+		}
+
+		user := strings.Split(acl.Auth, ":")[0]
+		passwordHash := strings.Split(acl.Auth, ":")[1]
+
+		if username != user || !checkPasswordHash(password, passwordHash) {
+			fileS.handleError(w, req, fmt.Errorf("%s", "not authorized"), http.StatusUnauthorized)
+			return false
+		}
+	}
+	return true
+}
+
+
+===== httpserver/handler.go:678-714 =====
+// deleteFile will delete a file
+func (fs *FileServer) deleteFile(w http.ResponseWriter, req *http.Request) {
+	deletePath, err := sanitizePath(fs.Webroot, req.URL.Path)
+	if err != nil {
+		http.Error(w, "Cannot delete file", http.StatusBadRequest)
+		body := fs.emitCollabEvent(req, http.StatusBadRequest)
+		logger.LogRequest(req, http.StatusBadRequest, fs.Verbose, fs.Webhook, body)
+		return
+	}
+
+	// Block deletion of the .goshs ACL file itself
+	if filepath.Base(deletePath) == ".goshs" {
+		fs.handleError(w, req, fmt.Errorf("cannot delete ACL file"), http.StatusForbidden)
+		return
+	}
+
+	// Enforce .goshs ACL (recursive: walks up to webroot)
+	aclDir := filepath.Dir(deletePath)
+	acl, aclErr := fs.findEffectiveACL(aclDir)
+	if aclErr != nil {
+		logger.Errorf("error reading file based access config: %+v", aclErr)
+	}
+	if ok := fs.applyCustomAuth(w, req, acl); !ok {
+		return
+	}
+
+	err = os.RemoveAll(deletePath)
+	if err != nil {
+		logger.Warnf("error removing %+v", deletePath)
+	}
+
+	// Send webhook message
+	logger.HandleWebhookSend(fmt.Sprintf("[WEB] File deleted: %s", deletePath), "delete", fs.Webhook)
+
+	body := fs.emitCollabEvent(req, http.StatusResetContent)
+	logger.LogRequest(req, http.StatusResetContent, fs.Verbose, fs.Webhook, body)
+}
+
+===== httpserver/handler.go:917-963 =====
+func (fs *FileServer) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	if !fs.Invisible {
+		// if not read only or upload only create directory from mkdir query param
+		if fs.ReadOnly || fs.UploadOnly {
+			http.Error(w, "read only or upload only mode", http.StatusForbidden)
+			return
+		}
+
+		// Get and sanitize path
+		finalPath, err := sanitizePath(fs.Webroot, r.URL.Path)
+		if err != nil {
+			http.Error(w, "Invalid path", http.StatusBadRequest)
+			return
+		}
+
+		// Enforce .goshs ACL (recursive: walks up to webroot)
+		parentDir := filepath.Dir(finalPath)
+		acl, aclErr := fs.findEffectiveACL(parentDir)
+		if aclErr != nil {
+			logger.Errorf("error reading file based access config: %+v", aclErr)
+		}
+		if ok := fs.applyCustomAuth(w, r, acl); !ok {
+			return
+		}
+
+		// Create directory
+		err = os.MkdirAll(finalPath, 0755)
+		if err != nil {
+			body := fs.emitCollabEvent(r, http.StatusInternalServerError)
+			logger.LogRequest(r, http.StatusInternalServerError, fs.Verbose, fs.Webhook, body)
+			logger.Errorf("Error creating directory %s: %+v", finalPath, err)
+			return
+		}
+
+		body := fs.emitCollabEvent(r, http.StatusCreated)
+		logger.LogRequest(r, http.StatusCreated, fs.Verbose, fs.Webhook, body)
+		// Send success response
+		w.WriteHeader(http.StatusCreated)
+		_, err = w.Write([]byte("directory created successfully"))
+		if err != nil {
+			logger.Error(err)
+		}
+		return
+	}
+
+	fs.handleInvisible(w)
+}
+
+===== httpserver/helper.go:20-36 =====
+// sanitizePath validates that requestPath stays within root after decoding and
+// cleaning. It returns the absolute path on success, or an error if the path
+// would escape root (path traversal).
+func sanitizePath(root, requestPath string) (string, error) {
+	decoded, err := url.QueryUnescape(requestPath)
+	if err != nil {
+		// Malformed percent-encoding — use raw value; filepath.Clean will handle it.
+		decoded = requestPath
+	}
+	clean := filepath.Clean("/" + strings.TrimLeft(decoded, "/"))
+	abs := filepath.Join(root, clean)
+	rootClean := filepath.Clean(root)
+	if abs != rootClean && !strings.HasPrefix(abs, rootClean+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes root: %q", requestPath)
+	}
+	return abs, nil
+}
+
+===== httpserver/helper.go:101-107 =====
+func denyForTokenAccess(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Query().Get("token") != "" {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return true
+	}
+	return false
+}
+
+===== httpserver/middleware.go:1-213 =====
+package httpserver
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/patrickhener/goshs/logger"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	authCache      = make(map[string]bool)
+	authCacheMutex = sync.RWMutex{}
+)
+
+// BasicAuthMiddleware is a middleware to handle the basic auth
+func (fs *FileServer) BasicAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := r.URL.Query().Get("token")
+
+		if token != "" {
+			_, ok := fs.SharedLinks[token]
+			if ok {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
+
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Basic ") {
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
+			return
+		}
+
+		authVal := auth[len("Basic "):]
+		// Cache check
+		authCacheMutex.RLock()
+		cachedOK := authCache[authVal]
+		authCacheMutex.RUnlock()
+
+		if cachedOK {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		//Check if provided password is a bcrypt hash
+		if strings.HasPrefix(fs.Pass, "$2a$") {
+			username, password, authOK := r.BasicAuth()
+			if !authOK {
+				http.Error(w, "Not authorized", http.StatusUnauthorized)
+				return
+			}
+
+			if username != fs.User {
+				http.Error(w, "Not authorized", http.StatusUnauthorized)
+				return
+			}
+
+			if err := bcrypt.CompareHashAndPassword([]byte(fs.Pass), []byte(password)); err != nil {
+				http.Error(w, "Not authorized", http.StatusUnauthorized)
+				return
+			}
+		} else {
+			username, password, authOK := r.BasicAuth()
+			if !authOK {
+				http.Error(w, "Not authorized", http.StatusUnauthorized)
+				return
+			}
+
+			if username != fs.User || password != fs.Pass {
+				http.Error(w, "Not authorized", http.StatusUnauthorized)
+				return
+			}
+		}
+
+		authCacheMutex.Lock()
+		authCache[authVal] = true
+		authCacheMutex.Unlock()
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// InvisibleBasicAuthMiddleware is a middleware to handle basic auth in invisible mode
+func (fs *FileServer) InvisibleBasicAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Basic ") {
+			fs.handleInvisible(w)
+			return
+		}
+
+		authVal := auth[len("Basic "):]
+		// Cache check
+		authCacheMutex.RLock()
+		cachedOK := authCache[authVal]
+		authCacheMutex.RUnlock()
+
+		if cachedOK {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		//Check if provided password is a bcrypt hash
+		if strings.HasPrefix(fs.Pass, "$2a$") {
+			username, password, authOK := r.BasicAuth()
+			if !authOK {
+				fs.handleInvisible(w)
+				return
+			}
+
+			if username != fs.User {
+				fs.handleInvisible(w)
+				return
+			}
+
+			if err := bcrypt.CompareHashAndPassword([]byte(fs.Pass), []byte(password)); err != nil {
+				fs.handleInvisible(w)
+				return
+			}
+		} else {
+			username, password, authOK := r.BasicAuth()
+			if !authOK {
+				fs.handleInvisible(w)
+				return
+			}
+
+			if username != fs.User || password != fs.Pass {
+				fs.handleInvisible(w)
+				return
+			}
+		}
+
+		authCacheMutex.Lock()
+		authCache[authVal] = true
+		authCacheMutex.Unlock()
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ServerHeaderMiddleware sets a custom Server header for all responses
+func (fs *FileServer) ServerHeaderMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Invisible mode
+		if fs.Invisible {
+			next.ServeHTTP(w, r)
+			return
+		}
+		serverHeader := fmt.Sprintf("goshs/%s (%s; %s)", fs.Version, runtime.GOOS, runtime.Version())
+		w.Header().Set("Server", serverHeader)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// IPWhitelistMiddleware checks if the request's IP is in the whitelist
+func (fs *FileServer) IPWhitelistMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Implement check for IP whitelist
+		clientIP := GetClientIP(r, fs.Whitelist)
+
+		if !fs.Whitelist.IsAllowed(clientIP) {
+			logger.Warnf("[WHITELIST] Access denied for IP: %s", clientIP)
+			if !fs.Invisible {
+				http.Error(w, "Access Denied", http.StatusForbidden)
+				return
+			} else {
+				fs.handleInvisible(w)
+				return
+			}
+		}
+
+		// logger.Infof("[WHITELIST] Access granted for IP: %s", clientIP)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func checkPasswordHash(password, hash string) bool {
+	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	return err == nil
+}
+
+func GetClientIP(r *http.Request, whitelist *Whitelist) string {
+	// Get RemoteIP
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+
+	if whitelist.IsTrustedProxy(host) {
+		// Check X-Forwarded-For header first (for proxies)
+		xff := r.Header.Get("X-Forwarded-For")
+		if xff != "" {
+			// Take the first IP in case of multiple
+			ips := strings.Split(xff, ",")
+			return strings.TrimSpace(ips[0])
+		}
+
+		// Check X-Real-IP header
+		xri := r.Header.Get("X-Real-IP")
+		if xri != "" {
+			return xri
+		}
+	}
+
+	return host
+}
+
+===== httpserver/updown.go:1-293 =====
+package httpserver
+
+import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/patrickhener/goshs/logger"
+)
+
+// put handles the PUT request to upload files
+func (fs *FileServer) put(w http.ResponseWriter, req *http.Request) {
+	if fs.ReadOnly {
+		fs.handleError(w, req, fmt.Errorf("%s", "Upload not allowed due to 'read only' option"), http.StatusForbidden)
+		return
+	}
+	savepath, err := sanitizePath(fs.UploadFolder, req.URL.Path)
+	if err != nil {
+		fs.handleError(w, req, err, http.StatusBadRequest)
+		return
+	}
+
+	// Block overwriting the .goshs ACL file
+	if filepath.Base(savepath) == ".goshs" {
+		fs.handleError(w, req, fmt.Errorf("cannot overwrite ACL file"), http.StatusForbidden)
+		return
+	}
+
+	// Enforce .goshs ACL (recursive: walks up to webroot)
+	targetDir := filepath.Dir(savepath)
+	acl, aclErr := fs.findEffectiveACL(targetDir)
+	if aclErr != nil {
+		logger.Errorf("error reading file based access config: %+v", aclErr)
+	}
+	if ok := fs.applyCustomAuth(w, req, acl); !ok {
+		return
+	}
+
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		logger.Errorf("unable to read PUT request body: %+v", err)
+		return
+	}
+	defer req.Body.Close()
+
+	// Create file to write to
+	// disable G304 (CWE-22): Potential file inclusion via variable
+	// #nosec G304
+	if _, err := os.Create(savepath); err != nil {
+		logger.Errorf("Not able to create file on disk")
+		fs.handleError(w, req, err, http.StatusInternalServerError)
+	}
+
+	reader := bytes.NewReader(body)
+
+	osFile, err := os.OpenFile(savepath, os.O_WRONLY|os.O_CREATE, os.ModePerm)
+	if err != nil {
+		logger.Warnf("Error opening file: %+v", err)
+	}
+
+	if _, err := io.Copy(osFile, reader); err != nil {
+		logger.Errorf("Error writing file %s to disk: %+v", savepath, err)
+		fs.handleError(w, req, err, http.StatusInternalServerError)
+	}
+
+	// Log request
+	_ = fs.emitCollabEvent(req, http.StatusOK)
+	logger.LogRequest(req, http.StatusOK, fs.Verbose, fs.Webhook, body)
+}
+
+// upload handles the POST request to upload files
+func (fs *FileServer) upload(w http.ResponseWriter, req *http.Request) {
+	if fs.ReadOnly {
+		fs.handleError(w, req, fmt.Errorf("%s", "Upload not allowed due to 'read only' option"), http.StatusForbidden)
+		return
+	}
+	// Derive and sanitize the target directory (strip trailing "/upload" from URL).
+	upathDir := strings.TrimSuffix(req.URL.Path, "/upload")
+	targetDir, err := sanitizePath(fs.UploadFolder, upathDir)
+	if err != nil {
+		fs.handleError(w, req, err, http.StatusBadRequest)
+		return
+	}
+
+	// Enforce .goshs ACL (recursive: walks up to webroot)
+	acl, aclErr := fs.findEffectiveACL(targetDir)
+	if aclErr != nil {
+		logger.Errorf("error reading file based access config: %+v", aclErr)
+	}
+	if ok := fs.applyCustomAuth(w, req, acl); !ok {
+		return
+	}
+
+	reader, err := req.MultipartReader()
+	if err != nil {
+		logger.Errorf("reading multipart request: %+v", err)
+		return
+	}
+
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			logger.Errorf("reading multipart part: %+v", err)
+			return
+		}
+		if part.FileName() == "" {
+			continue // skip form fields
+		}
+
+		// sanitize filename (No path traversal)
+		filenameSlice := strings.Split(part.FileName(), "/")
+		filenameClean := filenameSlice[len(filenameSlice)-1]
+
+		// Block overwriting the .goshs ACL file
+		if filenameClean == ".goshs" {
+			logger.Warnf("blocked attempt to upload file named .goshs")
+			continue
+		}
+
+		// Prepare destination file paths
+		finalPath := filepath.Join(targetDir, filenameClean)
+		tempPath := finalPath + "~"
+
+		// Create temp file
+		dst, err := os.Create(tempPath)
+		if err != nil {
+			logger.Errorf("creating temp file: %+v", err)
+			return
+		}
+
+		// Write in chunks
+		buf := make([]byte, chunkSize)
+		var totalWritten int64
+		for {
+			n, readErr := part.Read(buf)
+			if n > 0 {
+				written, writeErr := dst.Write(buf[:n])
+				if writeErr != nil || written != n {
+					dst.Close()
+					os.Remove(tempPath)
+					logger.Errorf("writing file to disk: %+v", writeErr)
+					return
+				}
+				totalWritten += int64(written)
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				dst.Close()
+				os.Remove(tempPath)
+				logger.Errorf("reading uploaded data: %+v", readErr)
+				return
+			}
+		}
+
+		// Ensure file is flushed and closed
+		if err := dst.Sync(); err != nil {
+			dst.Close()
+			os.Remove(tempPath)
+			logger.Errorf("syncing file: %+v", err)
+			return
+		}
+		if err := dst.Close(); err != nil {
+			os.Remove(tempPath)
+			logger.Errorf("closing file: %+v", err)
+			return
+		}
+
+		// Atomically rename to final path
+		if err := os.Rename(tempPath, finalPath); err != nil {
+			logger.Errorf("renaming file: %+v", err)
+			return
+		}
+
+		// Webhook
+		logger.HandleWebhookSend(fmt.Sprintf("[WEB] File uploaded: %s", finalPath), "upload", fs.Webhook)
+	}
+
+	// Log request
+	body := fs.emitCollabEvent(req, http.StatusOK)
+	logger.LogRequest(req, http.StatusOK, fs.Verbose, fs.Webhook, body)
+
+	// Redirect back from where we came from
+	http.Redirect(w, req, upathDir, http.StatusSeeOther)
+}
+
+// bulkDownload will provide zip archived download bundle of multiple selected files
+func (fs *FileServer) bulkDownload(w http.ResponseWriter, req *http.Request) {
+	if fs.UploadOnly {
+		fs.handleError(w, req, fmt.Errorf("%s", "Bulk download not allowed due to 'upload only' option"), http.StatusForbidden)
+		return
+	}
+	// make slice and query files from request
+	var filesCleaned []string
+	files := req.URL.Query()["file"]
+
+	// Handle if no files are selected
+	if len(files) == 0 {
+		fs.handleError(w, req, errors.New("you need to select a file before you can download a zip archive"), 404)
+	}
+
+	// Validate each path and collect absolute paths; skip any traversal attempts
+	for _, file := range files {
+		absPath, err := sanitizePath(fs.Webroot, file)
+		if err != nil {
+			continue
+		}
+		filesCleaned = append(filesCleaned, absPath)
+	}
+
+	// Construct filename to download
+	filename := fmt.Sprintf("%+v_goshs_download.zip", int32(time.Now().Unix()))
+
+	// Set header and serve file
+	contentDispo := fmt.Sprintf("attachment; filename=\"%s\"", filename)
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", contentDispo)
+	w.Header().Set("Content-Transfer-Encoding", "binary")
+	w.Header().Set("Expires", "0")
+
+	// Define Zip writer
+	resultZip := zip.NewWriter(w)
+	defer resultZip.Close()
+
+	// Path walker for recursion
+	walker := func(filepath string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+
+		// disable G304 (CWE-22): Potential file inclusion via variable
+		// #nosec G304
+		file, err := os.Open(filepath)
+		if err != nil {
+			return err
+		}
+		// disable G307 (CWE-703): Deferring unsafe method "Close" on type "*os.File"
+		// #nosec G307
+		defer file.Close()
+
+		// filepath is fs.Webroot + file relative path
+		// this would result in a lot of nested folders
+		// so we are stripping fs.Webroot again from the structure of the zip file
+		// Leaving us with the relative path of the file
+		zippath := strings.ReplaceAll(filepath, fs.Webroot, "")
+		header := &zip.FileHeader{
+			Name:     zippath[1:],
+			Method:   zip.Deflate,
+			Modified: info.ModTime(),
+		}
+		f, err := resultZip.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+
+		_, err = io.Copy(f, file)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	// Loop over files and add to zip (filesCleaned contains validated absolute paths)
+	for _, file := range filesCleaned {
+		err := filepath.Walk(file, walker)
+		if err != nil {
+			logger.Errorf("creating zip file: %+v", err)
+		}
+	}
+
+	// Close Zip Writer and Flush to http.ResponseWriter
+	if err := resultZip.Close(); err != nil {
+		logger.Error(err)
+	} else {
+		body := fs.emitCollabEvent(req, http.StatusOK)
+		logger.LogRequest(req, http.StatusOK, fs.Verbose, fs.Webhook, body)
+	}
+}

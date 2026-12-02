@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-5gj4-9gm7-2fx2",
+  "summary": "The first patch made readJSON keep a list of values for each key, so keys that are byte-identical no longer overwrite each other. It still wrote the values into the collection with SetIndex(key, i, value). ARGS_POST is case-insensitive by default, and RESPONSE_ARGS is always case-insensitive. So two keys that differ only in case write to index 0 of the same entry, and the second write erases the first. The second patch switches to col.Add, which appends both values.",
+  "bypass_reasons": [
+    {
+      "check": "internal/bodyprocessors/json.go, jsonBodyProcessor.ProcessRequest: the loop that copies values into ARGS_POST still uses col.SetIndex(key, i, value). It only handles collisions inside one readJSON key, where the map is case-sensitive. It ignores separate keys that end up in the same case-insensitive ARGS_POST entry.",
+      "bypass": "A request body such as {\"account\":{\"role\":\"1' OR '1'='1\",\"Role\":\"safe\"}} flattens to two separate readJSON keys, json.account.role and json.account.Role. Each one calls SetIndex(..., 0, ...) on the same case-folded ARGS_POST entry. Go randomizes map iteration order, so whichever key is processed second overwrites the first. The malicious value is usually gone, surviving only about 11% of the time. CRS therefore usually inspects only 'safe', while backends that treat key case as significant (JSON.parse, Python json) still receive role = SQLi payload. This bypasses CRS SQLi detection in the default build without raising REQBODY_ERROR.",
+      "fixed_by": "The second patch changes the ProcessRequest loop to call col.Add(key, value) for every value instead of col.SetIndex(key, i, value). Add always appends, so values from keys that differ only in case are all kept and inspected."
+    },
+    {
+      "check": "internal/bodyprocessors/json.go, jsonBodyProcessor.ProcessResponse: the same SetIndex(key, i, value) loop fills RESPONSE_ARGS. That collection is always case-insensitive, even when Coraza is built with coraza.rule.case_sensitive_args_keys.",
+      "bypass": "A JSON response body with keys that differ only in case (e.g. {\"a\":{\"x\":\"<payload>\",\"X\":\"safe\"}}) produces two flattened keys that fall into the same RESPONSE_ARGS entry. One value overwrites the other at index 0, so response-inspection rules (data leakage etc.) can miss the hidden value. This also happens in builds where the case-sensitive-keys tag would protect ARGS_POST.",
+      "fixed_by": "The second patch changes the ProcessResponse loop to col.Add(key, value), so every value is appended to RESPONSE_ARGS and none is overwritten."
+    }
+  ]
+}

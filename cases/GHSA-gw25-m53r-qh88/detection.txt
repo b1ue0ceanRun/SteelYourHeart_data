@@ -1,0 +1,192 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== kernel/server/serve.go:133-173 =====
+func Serve(fastMode bool, cookieKey string) {
+	gin.SetMode(gin.ReleaseMode)
+	ginServer := gin.New()
+	ginServer.UseH2C = true
+	ginServer.MaxMultipartMemory = 1024 * 1024 * 32 // 插入较大的资源文件时内存占用较大 https://github.com/siyuan-note/siyuan/issues/5023
+	ginServer.Use(
+		model.ControlConcurrency, // 请求串行化 Concurrency control when requesting the kernel API https://github.com/siyuan-note/siyuan/issues/9939
+		model.Timing,
+		model.Recover,
+		corsMiddleware(), // 后端服务支持 CORS 预检请求验证 https://github.com/siyuan-note/siyuan/pull/5593
+		jwtMiddleware,    // 解析 JWT https://github.com/siyuan-note/siyuan/issues/11364
+		gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedExtensions([]string{".pdf", ".mp3", ".wav", ".ogg", ".mov", ".weba", ".mkv", ".mp4", ".webm", ".flac"})),
+	)
+
+	sessionStore = cookie.NewStore([]byte(cookieKey))
+	sessionStore.Options(sessions.Options{
+		Path:   "/",
+		Secure: util.SSL,
+		//MaxAge:   60 * 60 * 24 * 7, // 默认是 Session
+		HttpOnly: true,
+	})
+	ginServer.Use(sessions.Sessions("siyuan", sessionStore))
+
+	serveDebug(ginServer)
+	serveAssets(ginServer)
+	serveAppearance(ginServer)
+	serveWebSocket(ginServer)
+	serveWebDAV(ginServer)
+	serveCalDAV(ginServer)
+	serveCardDAV(ginServer)
+	serveExport(ginServer)
+	serveWidgets(ginServer)
+	servePlugins(ginServer)
+	serveEmojis(ginServer)
+	serveTemplates(ginServer)
+	servePublic(ginServer)
+	serveSnippets(ginServer)
+	serveRepoDiff(ginServer)
+	serveCheckAuth(ginServer)
+	serveFixedStaticFiles(ginServer)
+	api.ServeAPI(ginServer)
+
+===== kernel/server/serve.go:302-353 =====
+func serveExport(ginServer *gin.Engine) {
+	// Potential data export disclosure security vulnerability https://github.com/siyuan-note/siyuan/issues/12213
+	exportGroup := ginServer.Group("/export/", model.CheckAuth)
+	exportBaseDir := filepath.Join(util.TempDir, "export")
+
+	// 应下载而不是查看导出的文件
+	exportGroup.GET("/*filepath", func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/export/temp/") {
+			c.File(filepath.Join(util.TempDir, c.Request.URL.Path))
+			return
+		}
+
+		filePath := strings.TrimPrefix(c.Request.URL.Path, "/export/")
+
+		decodedPath, err := url.PathUnescape(filePath)
+		if err != nil {
+			decodedPath = filePath
+		}
+
+		fullPath := filepath.Join(exportBaseDir, decodedPath)
+		if !gulu.File.IsSubPath(exportBaseDir, fullPath) {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+
+		if util.IsSensitivePath(fullPath) {
+			logging.LogErrorf("refuse to export sensitive file [%s]", c.Request.URL.Path)
+			c.Status(http.StatusForbidden)
+			return
+		}
+
+		fileInfo, err := os.Stat(fullPath)
+		if os.IsNotExist(err) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+
+		if fileInfo.IsDir() {
+			c.Status(http.StatusNotFound)
+			return
+		}
+
+		fileName := filepath.Base(decodedPath)
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileName))
+
+		c.File(fullPath)
+	})
+}
+
+===== kernel/util/path.go:401-492 =====
+// IsSensitivePath 对传入路径做统一的敏感性检测。
+func IsSensitivePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	toCheckPathLower := filepath.Clean(strings.ToLower(p))
+	toCheckNameLower := filepath.Base(toCheckPathLower)
+
+	// 敏感目录前缀（UNIX 风格）
+	prefixes := []string{
+		"/.",
+		"/etc",
+		"/root",
+		"/var",
+		"/proc",
+		"/sys",
+		"/run",
+		"/bin",
+		"/boot",
+		"/dev",
+		"/lib",
+		"/srv",
+		"/tmp",
+		"/usr",
+		"/opt",
+		"/sbin",
+	}
+	for _, pre := range prefixes {
+		if strings.HasPrefix(toCheckPathLower, pre) {
+			return true
+		}
+	}
+
+	// Windows 常见敏感目录（小写比较）
+	winPrefixes := []string{
+		`c:\windows\system32`,
+		`c:\windows\system`,
+	}
+	for _, wp := range winPrefixes {
+		if strings.HasPrefix(toCheckPathLower, strings.ToLower(wp)) {
+			return true
+		}
+	}
+
+	// Windows 开始启动菜单路径（小写比较）
+	startMenuPrefixes := []string{
+		strings.ToLower(filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu")),
+		strings.ToLower(filepath.Join(os.Getenv("ProgramData"), "Microsoft", "Windows", "Start Menu")),
+	}
+	for _, sp := range startMenuPrefixes {
+		if strings.HasPrefix(toCheckPathLower, sp) {
+			return true
+		}
+	}
+
+	// 工作空间/conf 目录（小写比较）
+	workspaceConfPrefix := strings.ToLower(filepath.Join(WorkspaceDir, "conf"))
+	if strings.HasPrefix(toCheckPathLower, workspaceConfPrefix) {
+		return true
+	}
+
+	// *.db/*.log
+	if strings.HasSuffix(p, ".db") || strings.HasSuffix(p, ".log") {
+		return true
+	}
+
+	// 用户家目录下的敏感目录（小写比较）
+	homePrefixes := []string{
+		strings.ToLower(filepath.Join(HomeDir, ".ssh")),
+		strings.ToLower(filepath.Join(HomeDir, ".config")),
+		strings.ToLower(filepath.Join(HomeDir, ".bashrc")),
+		strings.ToLower(filepath.Join(HomeDir, ".zshrc")),
+		strings.ToLower(filepath.Join(HomeDir, ".profile")),
+	}
+	for _, hp := range homePrefixes {
+		if strings.HasPrefix(toCheckPathLower, hp) {
+			return true
+		}
+	}
+
+	// 特定的文件名（小写比较）
+	namePrefixes := []string{
+		strings.ToLower("credentials"),
+		strings.ToLower("id_"),
+	}
+	for _, np := range namePrefixes {
+		if strings.HasPrefix(toCheckNameLower, np) {
+			return true
+		}
+	}
+	return false
+}

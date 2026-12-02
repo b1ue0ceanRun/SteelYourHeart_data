@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-rmxw-pq4x-3fvh",
+  "summary": "The first patch added .goshs ACL checks only to the routes that change files (put, upload, deleteFile, handleMkdir) and switched doDir/doFile to the recursive findEffectiveACL. The ?bulk zip-download read route was left with no ACL check. The second patch adds the auth and block-list checks to bulkDownload. The collab.js changes are unrelated.",
+  "bypass_reasons": [
+    {
+      "check": "httpserver/updown.go, bulkDownload (called from earlyBreakParameters on ?bulk, before the doDir/doFile/sendFile path that applies the ACL): no findEffectiveACL/applyCustomAuth call for the requested files",
+      "bypass": "An unauthenticated GET /?bulk&file=/protected/secret.txt, with any number of ?file= parameters, passes only sanitizePath(fs.Webroot, file). Every file is then streamed back inside a ZIP even though its folder (or a parent folder) has a .goshs that requires basic auth. GET /protected/secret.txt returns 401, while the bulk request returns 200 with the protected file's contents.",
+      "fixed_by": "httpserver/updown.go, bulkDownload: for each sanitized absPath, before any headers are written, resolves acl := fs.findEffectiveACL(filepath.Dir(absPath)) and returns early if fs.applyCustomAuth(w, req, acl) fails, so credentials are required for any protected file in the bundle."
+    },
+    {
+      "check": "httpserver/updown.go, bulkDownload: does not enforce the acl.Block list that sendFile/doDir honor",
+      "bypass": "GET /?bulk&file=/protected/blocked.txt returns a ZIP containing a file listed in the folder's .goshs block list. On the normal path the same file gives 404, and this works even for a caller who has valid credentials.",
+      "fixed_by": "httpserver/updown.go, bulkDownload: after the auth check, if slices.Contains(acl.Block, filepath.Base(absPath)) it calls fs.handleError(..., http.StatusNotFound) and returns, so block-listed files are refused."
+    }
+  ]
+}

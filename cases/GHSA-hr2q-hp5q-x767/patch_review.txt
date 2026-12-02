@@ -1,0 +1,1468 @@
+The following is a fix for a header injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable header injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/packages/astro/src/container/index.ts b/packages/astro/src/container/index.ts
+--- a/packages/astro/src/container/index.ts
++++ b/packages/astro/src/container/index.ts
+@@ -158,6 +158,7 @@ 	function middlewareInstance(): AstroMiddlewareInstance {
+ 		inlinedScripts: manifest?.inlinedScripts ?? new Map(),
+ 		i18n: manifest?.i18n,
+ 		checkOrigin: false,
++		allowedDomains: manifest?.allowedDomains ?? [],
+ 		middleware: manifest?.middleware ?? middlewareInstance,
+ 		key: createKey(),
+ 		csp: manifest?.csp,
+@@ -247,6 +248,7 @@ 	function middlewareInstance(): AstroMiddlewareInstance {
+ 	| 'outDir'
+ 	| 'cacheDir'
+ 	| 'csp'
++	| 'allowedDomains'
+ >;
+ 
+ type AstroContainerConstructor = {
+diff --git a/packages/astro/src/core/app/index.ts b/packages/astro/src/core/app/index.ts
+--- a/packages/astro/src/core/app/index.ts
++++ b/packages/astro/src/core/app/index.ts
+@@ -3,6 +3,7 @@
+ 	hasFileExtension,
+ 	isInternalPath,
+ } from '@astrojs/internal-helpers/path';
++import { matchPattern, type RemotePattern } from '../../assets/utils/remotePattern.js';
+ import { normalizeTheLocale } from '../../i18n/index.js';
+ import type { RoutesList } from '../../types/astro.js';
+ import type { RouteData, SSRManifest } from '../../types/public/internal.js';
+@@ -137,6 +138,38 @@ 	getAdapterLogger(): AstroIntegrationLogger {
+ 		return this.#adapterLogger;
+ 	}
+ 
++	getAllowedDomains() {
++		return this.#manifest.allowedDomains;
++	}
++
++	protected get manifest(): SSRManifest {
++		return this.#manifest;
++	}
++
++	protected matchesAllowedDomains(forwardedHost: string, protocol?: string): boolean {
++		return App.validateForwardedHost(forwardedHost, this.#manifest.allowedDomains, protocol);
++	}
++
++	static validateForwardedHost(
++		forwardedHost: string,
++		allowedDomains?: Partial<RemotePattern>[],
++		protocol?: string
++	): boolean {
++		if (!allowedDomains || allowedDomains.length === 0) {
++			return false;
++		}
++		
++		try {
++			const testUrl = new URL(`${protocol || 'https'}://${forwardedHost}`);
++			return allowedDomains.some((pattern) => {
++				return matchPattern(testUrl, pattern);
++			});
++		} catch {
++			// Invalid URL
++			return false;
++		}
++	}
++
+ 	/**
+ 	 * Creates a pipeline by reading the stored manifest
+ 	 *
+@@ -235,7 +268,7 @@ 	#computePathnameFromDomain(request: Request): string | undefined {
+ 				this.#manifest.i18n.strategy === 'domains-prefix-always-no-redirect')
+ 		) {
+ 			// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Host
+-			let host = request.headers.get('X-Forwarded-Host');
++			let forwardedHost = request.headers.get('X-Forwarded-Host');
+ 			// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Proto
+ 			let protocol = request.headers.get('X-Forwarded-Proto');
+ 			if (protocol) {
+@@ -245,6 +278,14 @@ 	#computePathnameFromDomain(request: Request): string | undefined {
+ 				// we fall back to the protocol of the request
+ 				protocol = url.protocol;
+ 			}
++			
++			// Validate X-Forwarded-Host against allowedDomains if configured
++			if (forwardedHost && !this.matchesAllowedDomains(forwardedHost, protocol)) {
++				// If not allowed, ignore the X-Forwarded-Host header
++				forwardedHost = null;
++			}
++			
++			let host = forwardedHost;
+ 			if (!host) {
+ 				// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host
+ 				host = request.headers.get('Host');
+diff --git a/packages/astro/src/core/app/node.ts b/packages/astro/src/core/app/node.ts
+--- a/packages/astro/src/core/app/node.ts
++++ b/packages/astro/src/core/app/node.ts
+@@ -2,6 +2,8 @@
+ import type { IncomingMessage, ServerResponse } from 'node:http';
+ import { Http2ServerResponse } from 'node:http2';
+ import type { Socket } from 'node:net';
++// matchPattern is used in App.validateForwardedHost, no need to import here
++import type { RemotePattern } from '../../types/public/config.js';
+ import type { RouteData } from '../../types/public/internal.js';
+ import { clientAddressSymbol, nodeRequestAbortControllerCleanupSymbol } from '../constants.js';
+ import { deserializeManifest } from './common.js';
+@@ -31,6 +33,7 @@ 	match(req: NodeRequest | Request, allowPrerenderedRoutes = false) {
+ 		if (!(req instanceof Request)) {
+ 			req = NodeApp.createRequest(req, {
+ 				skipBody: true,
++				allowedDomains: this.manifest.allowedDomains,
+ 			});
+ 		}
+ 		return super.match(req, allowPrerenderedRoutes);
+@@ -47,7 +50,9 @@ 	match(req: NodeRequest | Request, allowPrerenderedRoutes = false) {
+ 		maybeLocals?: object,
+ 	) {
+ 		if (!(req instanceof Request)) {
+-			req = NodeApp.createRequest(req);
++			req = NodeApp.createRequest(req, {
++				allowedDomains: this.manifest.allowedDomains,
++			});
+ 		}
+ 		// @ts-expect-error The call would have succeeded against the implementation, but implementation signatures of overloads are not externally visible.
+ 		return super.render(req, routeDataOrOptions, maybeLocals);
+@@ -66,7 +71,10 @@ 	match(req: NodeRequest | Request, allowPrerenderedRoutes = false) {
+ 	 * })
+ 	 * ```
+ 	 */
+-	static createRequest(req: NodeRequest, { skipBody = false } = {}): Request {
++	static createRequest(
++		req: NodeRequest,
++		{ skipBody = false, allowedDomains = [] }: { skipBody?: boolean; allowedDomains?: Partial<RemotePattern>[] } = {},
++	): Request {
+ 		const controller = new AbortController();
+ 
+ 		const isEncrypted = 'encrypted' in req.socket && req.socket.encrypted;
+@@ -88,8 +96,15 @@ 		const getFirstForwardedValue = (multiValueHeader?: string | string[]) => {
+ 		const protocol = forwardedProtocol ?? providedProtocol;
+ 
+ 		// @example "example.com,www2.example.com" => "example.com"
+-		const forwardedHostname = getFirstForwardedValue(req.headers['x-forwarded-host']);
++		let forwardedHostname = getFirstForwardedValue(req.headers['x-forwarded-host']);
+ 		const providedHostname = req.headers.host ?? req.headers[':authority'];
++		
++		// Validate X-Forwarded-Host against allowedDomains if configured
++		if (forwardedHostname && !App.validateForwardedHost(forwardedHostname, allowedDomains, forwardedProtocol ?? providedProtocol)) {
++			// If not allowed, ignore the X-Forwarded-Host header
++			forwardedHostname = undefined;
++		}
++		
+ 		const hostname = forwardedHostname ?? providedHostname;
+ 
+ 		// @example "443,8080,80" => "443"
+diff --git a/packages/astro/src/core/app/types.ts b/packages/astro/src/core/app/types.ts
+--- a/packages/astro/src/core/app/types.ts
++++ b/packages/astro/src/core/app/types.ts
+@@ -7,6 +7,7 @@
+ 	AstroConfig,
+ 	CspAlgorithm,
+ 	Locales,
++	RemotePattern,
+ 	ResolvedSessionConfig,
+ } from '../../types/public/config.js';
+ import type {
+@@ -85,6 +86,7 @@ export
+ 	middleware?: () => Promise<AstroMiddlewareInstance> | AstroMiddlewareInstance;
+ 	actions?: () => Promise<SSRActions> | SSRActions;
+ 	checkOrigin: boolean;
++	allowedDomains?: Partial<RemotePattern>[];
+ 	sessionConfig?: ResolvedSessionConfig<any>;
+ 	cacheDir: string | URL;
+ 	srcDir: string | URL;
+diff --git a/packages/astro/src/core/build/plugins/plugin-manifest.ts b/packages/astro/src/core/build/plugins/plugin-manifest.ts
+--- a/packages/astro/src/core/build/plugins/plugin-manifest.ts
++++ b/packages/astro/src/core/build/plugins/plugin-manifest.ts
+@@ -367,6 +367,7 @@ 	const prefixAssetPath = (pth: string) => {
+ 		buildFormat: settings.config.build.format,
+ 		checkOrigin:
+ 			(settings.config.security?.checkOrigin && settings.buildOutput === 'server') ?? false,
++		allowedDomains: settings.config.security?.allowedDomains,
+ 		serverIslandNameMap: Array.from(settings.serverIslandNameMap),
+ 		key: encodedKey,
+ 		sessionConfig: settings.config.session,
+diff --git a/packages/astro/src/core/config/schemas/base.ts b/packages/astro/src/core/config/schemas/base.ts
+--- a/packages/astro/src/core/config/schemas/base.ts
++++ b/packages/astro/src/core/config/schemas/base.ts
+@@ -89,6 +89,7 @@ export
+ 	redirects: {},
+ 	security: {
+ 		checkOrigin: true,
++		allowedDomains: [],
+ 	},
+ 	env: {
+ 		schema: {},
+@@ -422,6 +423,16 @@ export
+ 	security: z
+ 		.object({
+ 			checkOrigin: z.boolean().default(ASTRO_CONFIG_DEFAULTS.security.checkOrigin),
++			allowedDomains: z
++				.array(
++					z.object({
++						hostname: z.string().optional(),
++						protocol: z.string().optional(),
++						port: z.string().optional(),
++					}),
++				)
++				.optional()
++				.default(ASTRO_CONFIG_DEFAULTS.security.allowedDomains),
+ 		})
+ 		.optional()
+ 		.default(ASTRO_CONFIG_DEFAULTS.security),
+diff --git a/packages/astro/src/types/public/config.ts b/packages/astro/src/types/public/config.ts
+--- a/packages/astro/src/types/public/config.ts
++++ b/packages/astro/src/types/public/config.ts
+@@ -26,6 +26,8 @@
+ 
+ export type { CspAlgorithm };
+ 
++export type { RemotePattern };
++
+ type NormalizeLocales<T extends Locales> = {
+ 	[K in keyof T]: T[K] extends string
+ 		? T[K]
+@@ -589,6 +591,45 @@ export
+ 		 */
+ 
+ 		checkOrigin?: boolean;
++
++		/**
++		 * @docs
++		 * @name security.allowedDomains
++		 * @type {RemotePattern[]}
++		 * @default `[]`
++		 * @version 5.15.0
++		 * @description
++		 *
++		 * Defines a list of permitted host patterns for incoming requests when using SSR. When configured, Astro will validate the `X-Forwarded-Host` header
++		 * against these patterns for security. If the header doesn't match any allowed pattern, the header is ignored and the request's original host is used instead.
++		 *
++		 * This prevents host header injection attacks where malicious actors can manipulate the `Astro.url` value by sending crafted `X-Forwarded-Host` headers.
++		 *
++		 * Each pattern can specify `protocol`, `hostname`, and `port`. All three are validated if provided.
++		 * The patterns support wildcards for flexible hostname matching:
++		 *
++		 * ```js
++		 * {
++		 *   security: {
++		 *     // Example: Allow any subdomain of example.com on https
++		 *     allowedDomains: [
++		 *       {
++		 *         hostname: '**.example.com',
++		 *         protocol: 'https'
++		 *       },
++		 *       {
++		 *         hostname: 'staging.myapp.com',
++		 *         protocol: 'https',
++		 *         port: '443'
++		 *       }
++		 *     ]
++		 *   }
++		 * }
++		 * ```
++		 *
++		 * When not configured, `X-Forwarded-Host` headers are not trusted and will be ignored.
++		 */
++		allowedDomains?: Partial<RemotePattern>[];
+ 	};
+ 
+ 	/**
+diff --git a/packages/integrations/node/src/serve-app.ts b/packages/integrations/node/src/serve-app.ts
+--- a/packages/integrations/node/src/serve-app.ts
++++ b/packages/integrations/node/src/serve-app.ts
+@@ -36,7 +36,9 @@ export
+ 	return async (req, res, next, locals) => {
+ 		let request: Request;
+ 		try {
+-			request = NodeApp.createRequest(req);
++			request = NodeApp.createRequest(req, {
++				allowedDomains: app.getAllowedDomains()
++			});
+ 		} catch (err) {
+ 			logger.error(`Could not render ${req.url}`);
+ 			console.error(err);
+
+===== packages/astro/src/container/index.ts:127-260 =====
+	manifest?: AstroContainerManifest,
+	renderers?: SSRLoadedRenderer[],
+	middleware?: MiddlewareHandler,
+): SSRManifest {
+	function middlewareInstance(): AstroMiddlewareInstance {
+		return {
+			onRequest: middleware ?? NOOP_MIDDLEWARE_FN,
+		};
+	}
+
+	return {
+		hrefRoot: import.meta.url,
+		srcDir: manifest?.srcDir ?? ASTRO_CONFIG_DEFAULTS.srcDir,
+		buildClientDir: manifest?.buildClientDir ?? ASTRO_CONFIG_DEFAULTS.build.client,
+		buildServerDir: manifest?.buildServerDir ?? ASTRO_CONFIG_DEFAULTS.build.server,
+		publicDir: manifest?.publicDir ?? ASTRO_CONFIG_DEFAULTS.publicDir,
+		outDir: manifest?.outDir ?? ASTRO_CONFIG_DEFAULTS.outDir,
+		cacheDir: manifest?.cacheDir ?? ASTRO_CONFIG_DEFAULTS.cacheDir,
+		trailingSlash: manifest?.trailingSlash ?? ASTRO_CONFIG_DEFAULTS.trailingSlash,
+		buildFormat: manifest?.buildFormat ?? ASTRO_CONFIG_DEFAULTS.build.format,
+		compressHTML: manifest?.compressHTML ?? ASTRO_CONFIG_DEFAULTS.compressHTML,
+		assets: manifest?.assets ?? new Set(),
+		assetsPrefix: manifest?.assetsPrefix ?? undefined,
+		entryModules: manifest?.entryModules ?? {},
+		routes: manifest?.routes ?? [],
+		adapterName: '',
+		clientDirectives: manifest?.clientDirectives ?? getDefaultClientDirectives(),
+		renderers: renderers ?? manifest?.renderers ?? [],
+		base: manifest?.base ?? ASTRO_CONFIG_DEFAULTS.base,
+		userAssetsBase: manifest?.userAssetsBase ?? '',
+		componentMetadata: manifest?.componentMetadata ?? new Map(),
+		inlinedScripts: manifest?.inlinedScripts ?? new Map(),
+		i18n: manifest?.i18n,
+		checkOrigin: false,
+		allowedDomains: manifest?.allowedDomains ?? [],
+		middleware: manifest?.middleware ?? middlewareInstance,
+		key: createKey(),
+		csp: manifest?.csp,
+	};
+}
+
+export type AstroContainerUserConfig = Omit<AstroUserConfig, 'integrations' | 'adapter'>;
+
+/**
+ * Options that are used for the entire lifecycle of the current instance of the container.
+ */
+export type AstroContainerOptions = {
+	/**
+	 * @default false
+	 *
+	 * @description
+	 *
+	 * Enables streaming during rendering
+	 *
+	 * ## Example
+	 *
+	 * ```js
+	 * const container = await AstroContainer.create({
+	 * 	streaming: true
+	 * });
+	 * ```
+	 */
+	streaming?: boolean;
+	/**
+	 * @default []
+	 * @description
+	 *
+	 * List or renderers to use when rendering components. Usually, you want to pass these in an SSR context.
+	 */
+	renderers?: SSRLoadedRenderer[];
+	/**
+	 * @default {}
+	 * @description
+	 *
+	 * A subset of the astro configuration object.
+	 *
+	 * ## Example
+	 *
+	 * ```js
+	 * const container = await AstroContainer.create({
+	 * 	astroConfig: {
+	 * 		trailingSlash: "never"
+	 * 	}
+	 * });
+	 * ```
+	 */
+	astroConfig?: AstroContainerUserConfig;
+
+	// TODO: document out of experimental
+	resolve?: SSRResult['resolve'];
+
+	/**
+	 * @default {}
+	 * @description
+	 *
+	 * The raw manifest from the build output.
+	 */
+	manifest?: SSRManifest;
+};
+
+type AstroContainerManifest = Pick<
+	SSRManifest,
+	| 'middleware'
+	| 'clientDirectives'
+	| 'inlinedScripts'
+	| 'componentMetadata'
+	| 'renderers'
+	| 'assetsPrefix'
+	| 'base'
+	| 'userAssetsBase'
+	| 'routes'
+	| 'assets'
+	| 'entryModules'
+	| 'compressHTML'
+	| 'trailingSlash'
+	| 'buildFormat'
+	| 'i18n'
+	| 'srcDir'
+	| 'buildClientDir'
+	| 'buildServerDir'
+	| 'publicDir'
+	| 'outDir'
+	| 'cacheDir'
+	| 'csp'
+	| 'allowedDomains'
+>;
+
+type AstroContainerConstructor = {
+	streaming?: boolean;
+	renderers?: SSRLoadedRenderer[];
+	manifest?: AstroContainerManifest;
+	resolve?: SSRResult['resolve'];
+	astroConfig?: AstroConfig;
+};
+
+===== packages/astro/src/core/app/index.ts:1-45 =====
+import {
+	collapseDuplicateTrailingSlashes,
+	hasFileExtension,
+	isInternalPath,
+} from '@astrojs/internal-helpers/path';
+import { matchPattern, type RemotePattern } from '../../assets/utils/remotePattern.js';
+import { normalizeTheLocale } from '../../i18n/index.js';
+import type { RoutesList } from '../../types/astro.js';
+import type { RouteData, SSRManifest } from '../../types/public/internal.js';
+import {
+	clientAddressSymbol,
+	DEFAULT_404_COMPONENT,
+	REROUTABLE_STATUS_CODES,
+	REROUTE_DIRECTIVE_HEADER,
+	responseSentSymbol,
+} from '../constants.js';
+import { getSetCookiesFromResponse } from '../cookies/index.js';
+import { AstroError, AstroErrorData } from '../errors/index.js';
+import { consoleLogDestination } from '../logger/console.js';
+import { AstroIntegrationLogger, Logger } from '../logger/core.js';
+import { NOOP_MIDDLEWARE_FN } from '../middleware/noop-middleware.js';
+import {
+	appendForwardSlash,
+	joinPaths,
+	prependForwardSlash,
+	removeTrailingForwardSlash,
+} from '../path.js';
+import { createAssetLink } from '../render/ssr-element.js';
+import { RenderContext } from '../render-context.js';
+import { redirectTemplate } from '../routing/3xx.js';
+import { ensure404Route } from '../routing/astro-designed-error-pages.js';
+import { createDefaultRoutes } from '../routing/default.js';
+import { matchRoute } from '../routing/match.js';
+import { type AstroSession, PERSIST_SYMBOL } from '../session.js';
+import { AppPipeline } from './pipeline.js';
+
+export { deserializeManifest } from './common.js';
+
+type ErrorPagePath =
+	| `${string}/404`
+	| `${string}/500`
+	| `${string}/404/`
+	| `${string}/500/`
+	| `${string}404.html`
+	| `${string}500.html`;
+
+===== packages/astro/src/core/app/index.ts:137-178 =====
+	getAdapterLogger(): AstroIntegrationLogger {
+		return this.#adapterLogger;
+	}
+
+	getAllowedDomains() {
+		return this.#manifest.allowedDomains;
+	}
+
+	protected get manifest(): SSRManifest {
+		return this.#manifest;
+	}
+
+	protected matchesAllowedDomains(forwardedHost: string, protocol?: string): boolean {
+		return App.validateForwardedHost(forwardedHost, this.#manifest.allowedDomains, protocol);
+	}
+
+	static validateForwardedHost(
+		forwardedHost: string,
+		allowedDomains?: Partial<RemotePattern>[],
+		protocol?: string
+	): boolean {
+		if (!allowedDomains || allowedDomains.length === 0) {
+			return false;
+		}
+		
+		try {
+			const testUrl = new URL(`${protocol || 'https'}://${forwardedHost}`);
+			return allowedDomains.some((pattern) => {
+				return matchPattern(testUrl, pattern);
+			});
+		} catch {
+			// Invalid URL
+			return false;
+		}
+	}
+
+	/**
+	 * Creates a pipeline by reading the stored manifest
+	 *
+	 * @param streaming
+	 * @private
+	 */
+
+===== packages/astro/src/core/app/index.ts:260-334 =====
+	#computePathnameFromDomain(request: Request): string | undefined {
+		let pathname: string | undefined = undefined;
+		const url = new URL(request.url);
+
+		if (
+			this.#manifest.i18n &&
+			(this.#manifest.i18n.strategy === 'domains-prefix-always' ||
+				this.#manifest.i18n.strategy === 'domains-prefix-other-locales' ||
+				this.#manifest.i18n.strategy === 'domains-prefix-always-no-redirect')
+		) {
+			// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Host
+			let forwardedHost = request.headers.get('X-Forwarded-Host');
+			// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Proto
+			let protocol = request.headers.get('X-Forwarded-Proto');
+			if (protocol) {
+				// this header doesn't have a colon at the end, so we add to be in line with URL#protocol, which does have it
+				protocol = protocol + ':';
+			} else {
+				// we fall back to the protocol of the request
+				protocol = url.protocol;
+			}
+			
+			// Validate X-Forwarded-Host against allowedDomains if configured
+			if (forwardedHost && !this.matchesAllowedDomains(forwardedHost, protocol)) {
+				// If not allowed, ignore the X-Forwarded-Host header
+				forwardedHost = null;
+			}
+			
+			let host = forwardedHost;
+			if (!host) {
+				// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host
+				host = request.headers.get('Host');
+			}
+			// If we don't have a host and a protocol, it's impossible to proceed
+			if (host && protocol) {
+				// The header might have a port in their name, so we remove it
+				host = host.split(':')[0];
+				try {
+					let locale;
+					const hostAsUrl = new URL(`${protocol}//${host}`);
+					for (const [domainKey, localeValue] of Object.entries(
+						this.#manifest.i18n.domainLookupTable,
+					)) {
+						// This operation should be safe because we force the protocol via zod inside the configuration
+						// If not, then it means that the manifest was tampered
+						const domainKeyAsUrl = new URL(domainKey);
+
+						if (
+							hostAsUrl.host === domainKeyAsUrl.host &&
+							hostAsUrl.protocol === domainKeyAsUrl.protocol
+						) {
+							locale = localeValue;
+							break;
+						}
+					}
+
+					if (locale) {
+						pathname = prependForwardSlash(
+							joinPaths(normalizeTheLocale(locale), this.removeBase(url.pathname)),
+						);
+						if (url.pathname.endsWith('/')) {
+							pathname = appendForwardSlash(pathname);
+						}
+					}
+				} catch (e: any) {
+					this.#logger.error(
+						'router',
+						`Astro tried to parse ${protocol}//${host} as an URL, but it threw a parsing error. Check the X-Forwarded-Host and X-Forwarded-Proto headers.`,
+					);
+					this.#logger.error('router', `Error: ${e}`);
+				}
+			}
+		}
+		return pathname;
+	}
+
+===== packages/astro/src/core/app/node.ts:1-343 =====
+import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Http2ServerResponse } from 'node:http2';
+import type { Socket } from 'node:net';
+// matchPattern is used in App.validateForwardedHost, no need to import here
+import type { RemotePattern } from '../../types/public/config.js';
+import type { RouteData } from '../../types/public/internal.js';
+import { clientAddressSymbol, nodeRequestAbortControllerCleanupSymbol } from '../constants.js';
+import { deserializeManifest } from './common.js';
+import { createOutgoingHttpHeaders } from './createOutgoingHttpHeaders.js';
+import type { RenderOptions } from './index.js';
+import { App } from './index.js';
+import type { NodeAppHeadersJson, SerializedSSRManifest, SSRManifest } from './types.js';
+
+export { apply as applyPolyfills } from '../polyfill.js';
+
+/**
+ * Allow the request body to be explicitly overridden. For example, this
+ * is used by the Express JSON middleware.
+ */
+interface NodeRequest extends IncomingMessage {
+	body?: unknown;
+}
+
+export class NodeApp extends App {
+	headersMap: NodeAppHeadersJson | undefined = undefined;
+
+	public setHeadersMap(headers: NodeAppHeadersJson) {
+		this.headersMap = headers;
+	}
+
+	match(req: NodeRequest | Request, allowPrerenderedRoutes = false) {
+		if (!(req instanceof Request)) {
+			req = NodeApp.createRequest(req, {
+				skipBody: true,
+				allowedDomains: this.manifest.allowedDomains,
+			});
+		}
+		return super.match(req, allowPrerenderedRoutes);
+	}
+	render(request: NodeRequest | Request, options?: RenderOptions): Promise<Response>;
+	/**
+	 * @deprecated Instead of passing `RouteData` and locals individually, pass an object with `routeData` and `locals` properties.
+	 * See https://github.com/withastro/astro/pull/9199 for more information.
+	 */
+	render(request: NodeRequest | Request, routeData?: RouteData, locals?: object): Promise<Response>;
+	render(
+		req: NodeRequest | Request,
+		routeDataOrOptions?: RouteData | RenderOptions,
+		maybeLocals?: object,
+	) {
+		if (!(req instanceof Request)) {
+			req = NodeApp.createRequest(req, {
+				allowedDomains: this.manifest.allowedDomains,
+			});
+		}
+		// @ts-expect-error The call would have succeeded against the implementation, but implementation signatures of overloads are not externally visible.
+		return super.render(req, routeDataOrOptions, maybeLocals);
+	}
+
+	/**
+	 * Converts a NodeJS IncomingMessage into a web standard Request.
+	 * ```js
+	 * import { NodeApp } from 'astro/app/node';
+	 * import { createServer } from 'node:http';
+	 *
+	 * const server = createServer(async (req, res) => {
+	 *     const request = NodeApp.createRequest(req);
+	 *     const response = await app.render(request);
+	 *     await NodeApp.writeResponse(response, res);
+	 * })
+	 * ```
+	 */
+	static createRequest(
+		req: NodeRequest,
+		{ skipBody = false, allowedDomains = [] }: { skipBody?: boolean; allowedDomains?: Partial<RemotePattern>[] } = {},
+	): Request {
+		const controller = new AbortController();
+
+		const isEncrypted = 'encrypted' in req.socket && req.socket.encrypted;
+
+		// Parses multiple header and returns first value if available.
+		const getFirstForwardedValue = (multiValueHeader?: string | string[]) => {
+			return multiValueHeader
+				?.toString()
+				?.split(',')
+				.map((e) => e.trim())?.[0];
+		};
+
+		// Get the used protocol between the end client and first proxy.
+		// NOTE: Some proxies append values with spaces and some do not.
+		// We need to handle it here and parse the header correctly.
+		// @example "https, http,http" => "http"
+		const forwardedProtocol = getFirstForwardedValue(req.headers['x-forwarded-proto']);
+		const providedProtocol = isEncrypted ? 'https' : 'http';
+		const protocol = forwardedProtocol ?? providedProtocol;
+
+		// @example "example.com,www2.example.com" => "example.com"
+		let forwardedHostname = getFirstForwardedValue(req.headers['x-forwarded-host']);
+		const providedHostname = req.headers.host ?? req.headers[':authority'];
+		
+		// Validate X-Forwarded-Host against allowedDomains if configured
+		if (forwardedHostname && !App.validateForwardedHost(forwardedHostname, allowedDomains, forwardedProtocol ?? providedProtocol)) {
+			// If not allowed, ignore the X-Forwarded-Host header
+			forwardedHostname = undefined;
+		}
+		
+		const hostname = forwardedHostname ?? providedHostname;
+
+		// @example "443,8080,80" => "443"
+		const port = getFirstForwardedValue(req.headers['x-forwarded-port']);
+
+		let url: URL;
+		try {
+			const hostnamePort = getHostnamePort(hostname, port);
+			url = new URL(`${protocol}://${hostnamePort}${req.url}`);
+		} catch {
+			// Fallback to the provided hostname and port
+			const hostnamePort = getHostnamePort(providedHostname, port);
+			url = new URL(`${providedProtocol}://${hostnamePort}`);
+		}
+
+		const options: RequestInit = {
+			method: req.method || 'GET',
+			headers: makeRequestHeaders(req),
+			signal: controller.signal,
+		};
+		const bodyAllowed = options.method !== 'HEAD' && options.method !== 'GET' && skipBody === false;
+		if (bodyAllowed) {
+			Object.assign(options, makeRequestBody(req));
+		}
+
+		const request = new Request(url, options);
+
+		const socket = getRequestSocket(req);
+		if (socket && typeof socket.on === 'function') {
+			const existingCleanup = getAbortControllerCleanup(req);
+			if (existingCleanup) {
+				existingCleanup();
+			}
+			let cleanedUp = false;
+
+			const removeSocketListener = () => {
+				if (typeof socket.off === 'function') {
+					socket.off('close', onSocketClose);
+				} else if (typeof socket.removeListener === 'function') {
+					socket.removeListener('close', onSocketClose);
+				}
+			};
+
+			const cleanup = () => {
+				if (cleanedUp) return;
+				cleanedUp = true;
+				removeSocketListener();
+				controller.signal.removeEventListener('abort', cleanup);
+				Reflect.deleteProperty(req, nodeRequestAbortControllerCleanupSymbol);
+			};
+
+			const onSocketClose = () => {
+				cleanup();
+				if (!controller.signal.aborted) {
+					controller.abort();
+				}
+			};
+
+			socket.on('close', onSocketClose);
+			controller.signal.addEventListener('abort', cleanup, { once: true });
+			Reflect.set(req, nodeRequestAbortControllerCleanupSymbol, cleanup);
+
+			if (socket.destroyed) {
+				onSocketClose();
+			}
+		}
+
+		// Get the IP of end client behind the proxy.
+		// @example "1.1.1.1,8.8.8.8" => "1.1.1.1"
+		const forwardedClientIp = getFirstForwardedValue(req.headers['x-forwarded-for']);
+		const clientIp = forwardedClientIp || req.socket?.remoteAddress;
+		if (clientIp) {
+			Reflect.set(request, clientAddressSymbol, clientIp);
+		}
+
+		return request;
+	}
+
+	/**
+	 * Streams a web-standard Response into a NodeJS Server Response.
+	 * ```js
+	 * import { NodeApp } from 'astro/app/node';
+	 * import { createServer } from 'node:http';
+	 *
+	 * const server = createServer(async (req, res) => {
+	 *     const request = NodeApp.createRequest(req);
+	 *     const response = await app.render(request);
+	 *     await NodeApp.writeResponse(response, res);
+	 * })
+	 * ```
+	 * @param source WhatWG Response
+	 * @param destination NodeJS ServerResponse
+	 */
+	static async writeResponse(source: Response, destination: ServerResponse) {
+		const { status, headers, body, statusText } = source;
+		// HTTP/2 doesn't support statusMessage
+		if (!(destination instanceof Http2ServerResponse)) {
+			destination.statusMessage = statusText;
+		}
+		destination.writeHead(status, createOutgoingHttpHeaders(headers));
+
+		const cleanupAbortFromDestination = getAbortControllerCleanup(
+			(destination.req as NodeRequest | undefined) ?? undefined,
+		);
+		if (cleanupAbortFromDestination) {
+			const runCleanup = () => {
+				cleanupAbortFromDestination();
+				if (typeof destination.off === 'function') {
+					destination.off('finish', runCleanup);
+					destination.off('close', runCleanup);
+				} else {
+					destination.removeListener?.('finish', runCleanup);
+					destination.removeListener?.('close', runCleanup);
+				}
+			};
+			destination.on('finish', runCleanup);
+			destination.on('close', runCleanup);
+		}
+		if (!body) return destination.end();
+		try {
+			const reader = body.getReader();
+			destination.on('close', () => {
+				// Cancelling the reader may reject not just because of
+				// an error in the ReadableStream's cancel callback, but
+				// also because of an error anywhere in the stream.
+				reader.cancel().catch((err) => {
+					console.error(
+						`There was an uncaught error in the middle of the stream while rendering ${destination.req.url}.`,
+						err,
+					);
+				});
+			});
+			let result = await reader.read();
+			while (!result.done) {
+				destination.write(result.value);
+				result = await reader.read();
+			}
+			destination.end();
+			// the error will be logged by the "on end" callback above
+		} catch (err) {
+			destination.write('Internal server error', () => {
+				err instanceof Error ? destination.destroy(err) : destination.destroy();
+			});
+		}
+	}
+}
+
+function getHostnamePort(hostname: string | string[] | undefined, port?: string): string {
+	const portInHostname = typeof hostname === 'string' && /:\d+$/.test(hostname);
+	const hostnamePort = portInHostname ? hostname : `${hostname}${port ? `:${port}` : ''}`;
+	return hostnamePort;
+}
+
+function makeRequestHeaders(req: NodeRequest): Headers {
+	const headers = new Headers();
+	for (const [name, value] of Object.entries(req.headers)) {
+		if (value === undefined) {
+			continue;
+		}
+		if (Array.isArray(value)) {
+			for (const item of value) {
+				headers.append(name, item);
+			}
+		} else {
+			headers.append(name, value);
+		}
+	}
+	return headers;
+}
+
+function makeRequestBody(req: NodeRequest): RequestInit {
+	if (req.body !== undefined) {
+		if (typeof req.body === 'string' && req.body.length > 0) {
+			return { body: Buffer.from(req.body) };
+		}
+
+		if (typeof req.body === 'object' && req.body !== null && Object.keys(req.body).length > 0) {
+			return { body: Buffer.from(JSON.stringify(req.body)) };
+		}
+
+		// This covers all async iterables including Readable and ReadableStream.
+		if (
+			typeof req.body === 'object' &&
+			req.body !== null &&
+			typeof (req.body as any)[Symbol.asyncIterator] !== 'undefined'
+		) {
+			return asyncIterableToBodyProps(req.body as AsyncIterable<any>);
+		}
+	}
+
+	// Return default body.
+	return asyncIterableToBodyProps(req);
+}
+
+function asyncIterableToBodyProps(iterable: AsyncIterable<any>): RequestInit {
+	return {
+		// Node uses undici for the Request implementation. Undici accepts
+		// a non-standard async iterable for the body.
+		// @ts-expect-error
+		body: iterable,
+		// The duplex property is required when using a ReadableStream or async
+		// iterable for the body. The type definitions do not include the duplex
+		// property because they are not up-to-date.
+		duplex: 'half',
+	};
+}
+
+function getAbortControllerCleanup(req?: NodeRequest): (() => void) | undefined {
+	if (!req) return undefined;
+	const cleanup = Reflect.get(req, nodeRequestAbortControllerCleanupSymbol);
+	return typeof cleanup === 'function' ? cleanup : undefined;
+}
+
+function getRequestSocket(req: NodeRequest): Socket | undefined {
+	if (req.socket && typeof req.socket.on === 'function') {
+		return req.socket;
+	}
+	const http2Socket = (req as unknown as { stream?: { session?: { socket?: Socket } } }).stream
+		?.session?.socket;
+	if (http2Socket && typeof http2Socket.on === 'function') {
+		return http2Socket;
+	}
+	return undefined;
+}
+
+export async function loadManifest(rootFolder: URL): Promise<SSRManifest> {
+	const manifestFile = new URL('./manifest.json', rootFolder);
+	const rawManifest = await fs.promises.readFile(manifestFile, 'utf-8');
+	const serializedManifest: SerializedSSRManifest = JSON.parse(rawManifest);
+	return deserializeManifest(serializedManifest);
+}
+
+export async function loadApp(rootFolder: URL): Promise<NodeApp> {
+	const manifest = await loadManifest(rootFolder);
+	return new NodeApp(manifest);
+}
+
+===== packages/astro/src/core/app/types.ts:1-26 =====
+import type { ZodType } from 'zod';
+import type { ActionAccept, ActionClient } from '../../actions/runtime/virtual/server.js';
+import type { RoutingStrategies } from '../../i18n/utils.js';
+import type { ComponentInstance, SerializedRouteData } from '../../types/astro.js';
+import type { AstroMiddlewareInstance } from '../../types/public/common.js';
+import type {
+	AstroConfig,
+	CspAlgorithm,
+	Locales,
+	RemotePattern,
+	ResolvedSessionConfig,
+} from '../../types/public/config.js';
+import type {
+	RouteData,
+	SSRComponentMetadata,
+	SSRLoadedRenderer,
+	SSRResult,
+} from '../../types/public/internal.js';
+import type { SinglePageBuiltModule } from '../build/types.js';
+import type { CspDirective } from '../csp/config.js';
+
+type ComponentPath = string;
+
+export type StylesheetAsset =
+	| { type: 'inline'; content: string }
+	| { type: 'external'; src: string };
+
+===== packages/astro/src/core/app/types.ts:28-151 =====
+export interface RouteInfo {
+	routeData: RouteData;
+	file: string;
+	links: string[];
+	scripts: // Integration injected
+	(
+		| { children: string; stage: string }
+		// Hoisted
+		| { type: 'inline' | 'external'; value: string }
+	)[];
+	styles: StylesheetAsset[];
+}
+
+export type SerializedRouteInfo = Omit<RouteInfo, 'routeData'> & {
+	routeData: SerializedRouteData;
+};
+
+type ImportComponentInstance = () => Promise<SinglePageBuiltModule>;
+
+export type AssetsPrefix =
+	| string
+	| ({
+			fallback: string;
+	  } & Record<string, string>)
+	| undefined;
+
+export type SSRManifest = {
+	hrefRoot: string;
+	adapterName: string;
+	routes: RouteInfo[];
+	site?: string;
+	base: string;
+	/**
+	 * The base of the assets generated **by the user**. For example, scripts created by the user falls under this category.
+	 *
+	 * The value of this field comes from `vite.base`. We aren't usually this tight to vite in our code base, so probably
+	 * this should be refactored somehow.
+	 */
+	userAssetsBase: string | undefined;
+	trailingSlash: AstroConfig['trailingSlash'];
+	buildFormat: NonNullable<AstroConfig['build']>['format'];
+	compressHTML: boolean;
+	assetsPrefix?: AssetsPrefix;
+	renderers: SSRLoadedRenderer[];
+	/**
+	 * Map of directive name (e.g. `load`) to the directive script code
+	 */
+	clientDirectives: Map<string, string>;
+	entryModules: Record<string, string>;
+	inlinedScripts: Map<string, string>;
+	assets: Set<string>;
+	componentMetadata: SSRResult['componentMetadata'];
+	pageModule?: SinglePageBuiltModule;
+	pageMap?: Map<ComponentPath, ImportComponentInstance>;
+	serverIslandMap?: Map<string, () => Promise<ComponentInstance>>;
+	serverIslandNameMap?: Map<string, string>;
+	key: Promise<CryptoKey>;
+	i18n: SSRManifestI18n | undefined;
+	middleware?: () => Promise<AstroMiddlewareInstance> | AstroMiddlewareInstance;
+	actions?: () => Promise<SSRActions> | SSRActions;
+	checkOrigin: boolean;
+	allowedDomains?: Partial<RemotePattern>[];
+	sessionConfig?: ResolvedSessionConfig<any>;
+	cacheDir: string | URL;
+	srcDir: string | URL;
+	outDir: string | URL;
+	publicDir: string | URL;
+	buildClientDir: string | URL;
+	buildServerDir: string | URL;
+	csp: SSRManifestCSP | undefined;
+};
+
+export type SSRActions = {
+	server: Record<string, ActionClient<unknown, ActionAccept, ZodType>>;
+};
+
+export type SSRManifestI18n = {
+	fallback: Record<string, string> | undefined;
+	fallbackType: 'redirect' | 'rewrite';
+	strategy: RoutingStrategies;
+	locales: Locales;
+	defaultLocale: string;
+	domainLookupTable: Record<string, string>;
+};
+
+export type SSRManifestCSP = {
+	cspDestination: 'adapter' | 'meta' | 'header' | undefined;
+	algorithm: CspAlgorithm;
+	scriptHashes: string[];
+	scriptResources: string[];
+	isStrictDynamic: boolean;
+	styleHashes: string[];
+	styleResources: string[];
+	directives: CspDirective[];
+};
+
+/** Public type exposed through the `astro:build:ssr` integration hook */
+export type SerializedSSRManifest = Omit<
+	SSRManifest,
+	| 'middleware'
+	| 'routes'
+	| 'assets'
+	| 'componentMetadata'
+	| 'inlinedScripts'
+	| 'clientDirectives'
+	| 'serverIslandNameMap'
+	| 'key'
+> & {
+	routes: SerializedRouteInfo[];
+	assets: string[];
+	componentMetadata: [string, SSRComponentMetadata][];
+	inlinedScripts: [string, string][];
+	clientDirectives: [string, string][];
+	serverIslandNameMap: [string, string][];
+	key: string;
+};
+
+export type NodeAppHeadersJson = {
+	pathname: string;
+	headers: {
+		key: string;
+		value: string;
+	}[];
+}[];
+
+===== packages/astro/src/core/build/plugins/plugin-manifest.ts:205-376 =====
+	const prefixAssetPath = (pth: string) => {
+		if (settings.config.build.assetsPrefix) {
+			const pf = getAssetsPrefix(fileExtension(pth), settings.config.build.assetsPrefix);
+			return joinPaths(pf, pth);
+		} else {
+			return prependForwardSlash(joinPaths(settings.config.base, pth));
+		}
+	};
+
+	// Default components follow a special flow during build. We prevent their processing earlier
+	// in the build. As a result, they are not present on `internals.pagesByKeys` and not serialized
+	// in the manifest file. But we need them in the manifest, so we handle them here
+	for (const route of opts.routesList.routes) {
+		if (!DEFAULT_COMPONENTS.find((component) => route.component === component)) {
+			continue;
+		}
+		routes.push({
+			file: '',
+			links: [],
+			scripts: [],
+			styles: [],
+			routeData: serializeRouteData(route, settings.config.trailingSlash),
+		});
+	}
+
+	for (const route of opts.routesList.routes) {
+		if (!route.prerender) continue;
+		if (!route.pathname) continue;
+
+		const outFolder = getOutFolder(opts.settings, route.pathname, route);
+		const outFile = getOutFile(opts.settings.config, outFolder, route.pathname, route);
+		const file = outFile.toString().replace(opts.settings.config.build.client.toString(), '');
+		routes.push({
+			file,
+			links: [],
+			scripts: [],
+			styles: [],
+			routeData: serializeRouteData(route, settings.config.trailingSlash),
+		});
+		staticFiles.push(file);
+	}
+
+	const needsStaticHeaders = settings.adapter?.adapterFeatures?.experimentalStaticHeaders ?? false;
+
+	for (const route of opts.routesList.routes) {
+		const pageData = internals.pagesByKeys.get(makePageDataKey(route.route, route.component));
+		if (!pageData) continue;
+
+		if (route.prerender && !needsStaticHeaders) {
+			continue;
+		}
+		const scripts: SerializedRouteInfo['scripts'] = [];
+		if (settings.scripts.some((script) => script.stage === 'page')) {
+			const src = entryModules[PAGE_SCRIPT_ID];
+
+			scripts.push({
+				type: 'external',
+				value: prefixAssetPath(src),
+			});
+		}
+
+		// may be used in the future for handling rel=modulepreload, rel=icon, rel=manifest etc.
+		const links: [] = [];
+
+		const styles = pageData.styles
+			.sort(cssOrder)
+			.map(({ sheet }) => sheet)
+			.map((s) => (s.type === 'external' ? { ...s, src: prefixAssetPath(s.src) } : s))
+			.reduce(mergeInlineCss, []);
+
+		routes.push({
+			file: '',
+			links,
+			scripts: [
+				...scripts,
+				...settings.scripts
+					.filter((script) => script.stage === 'head-inline')
+					.map(({ stage, content }) => ({ stage, children: content })),
+			],
+			styles,
+			routeData: serializeRouteData(route, settings.config.trailingSlash),
+		});
+	}
+
+	/**
+	 * logic meant for i18n domain support, where we fill the lookup table
+	 */
+	const i18n = settings.config.i18n;
+	if (i18n && i18n.domains) {
+		for (const [locale, domainValue] of Object.entries(i18n.domains)) {
+			domainLookupTable[domainValue] = normalizeTheLocale(locale);
+		}
+	}
+
+	// HACK! Patch this special one.
+	if (!(BEFORE_HYDRATION_SCRIPT_ID in entryModules)) {
+		// Set this to an empty string so that the runtime knows not to try and load this.
+		entryModules[BEFORE_HYDRATION_SCRIPT_ID] = '';
+	}
+	let i18nManifest: SSRManifestI18n | undefined = undefined;
+	if (settings.config.i18n) {
+		i18nManifest = {
+			fallback: settings.config.i18n.fallback,
+			fallbackType: toFallbackType(settings.config.i18n.routing),
+			strategy: toRoutingStrategy(settings.config.i18n.routing, settings.config.i18n.domains),
+			locales: settings.config.i18n.locales,
+			defaultLocale: settings.config.i18n.defaultLocale,
+			domainLookupTable,
+		};
+	}
+
+	let csp: SSRManifestCSP | undefined = undefined;
+
+	if (shouldTrackCspHashes(settings.config.experimental.csp)) {
+		const algorithm = getAlgorithm(settings.config.experimental.csp);
+		const scriptHashes = [
+			...getScriptHashes(settings.config.experimental.csp),
+			...(await trackScriptHashes(internals, settings, algorithm)),
+		];
+		const styleHashes = [
+			...getStyleHashes(settings.config.experimental.csp),
+			...settings.injectedCsp.styleHashes,
+			...(await trackStyleHashes(internals, settings, algorithm)),
+		];
+
+		csp = {
+			cspDestination: settings.adapter?.adapterFeatures?.experimentalStaticHeaders
+				? 'adapter'
+				: undefined,
+			scriptHashes,
+			scriptResources: getScriptResources(settings.config.experimental.csp),
+			styleHashes,
+			styleResources: getStyleResources(settings.config.experimental.csp),
+			algorithm,
+			directives: getDirectives(settings),
+			isStrictDynamic: getStrictDynamic(settings.config.experimental.csp),
+		};
+	}
+
+	return {
+		hrefRoot: opts.settings.config.root.toString(),
+		cacheDir: opts.settings.config.cacheDir.toString(),
+		outDir: opts.settings.config.outDir.toString(),
+		srcDir: opts.settings.config.srcDir.toString(),
+		publicDir: opts.settings.config.publicDir.toString(),
+		buildClientDir: opts.settings.config.build.client.toString(),
+		buildServerDir: opts.settings.config.build.server.toString(),
+		adapterName: opts.settings.adapter?.name ?? '',
+		routes,
+		site: settings.config.site,
+		base: settings.config.base,
+		userAssetsBase: settings.config?.vite?.base,
+		trailingSlash: settings.config.trailingSlash,
+		compressHTML: settings.config.compressHTML,
+		assetsPrefix: settings.config.build.assetsPrefix,
+		componentMetadata: Array.from(internals.componentMetadata),
+		renderers: [],
+		clientDirectives: Array.from(settings.clientDirectives),
+		entryModules,
+		inlinedScripts: Array.from(internals.inlinedScripts),
+		assets: staticFiles.map(prefixAssetPath),
+		i18n: i18nManifest,
+		buildFormat: settings.config.build.format,
+		checkOrigin:
+			(settings.config.security?.checkOrigin && settings.buildOutput === 'server') ?? false,
+		allowedDomains: settings.config.security?.allowedDomains,
+		serverIslandNameMap: Array.from(settings.serverIslandNameMap),
+		key: encodedKey,
+		sessionConfig: settings.config.session,
+		csp,
+	};
+}
+
+===== packages/astro/src/core/config/schemas/base.ts:82-102 =====
+	},
+	integrations: [],
+	markdown: markdownConfigDefaults,
+	vite: {},
+	legacy: {
+		collections: false,
+	},
+	redirects: {},
+	security: {
+		checkOrigin: true,
+		allowedDomains: [],
+	},
+	env: {
+		schema: {},
+		validateSecrets: false,
+	},
+	session: undefined,
+	experimental: {
+		clientPrerender: false,
+		contentIntellisense: false,
+		headingIdCompat: false,
+
+===== packages/astro/src/core/config/schemas/base.ts:416-445 =====
+						}),
+					)
+					.optional()
+					.default({}),
+			})
+			.optional(),
+	),
+	security: z
+		.object({
+			checkOrigin: z.boolean().default(ASTRO_CONFIG_DEFAULTS.security.checkOrigin),
+			allowedDomains: z
+				.array(
+					z.object({
+						hostname: z.string().optional(),
+						protocol: z.string().optional(),
+						port: z.string().optional(),
+					}),
+				)
+				.optional()
+				.default(ASTRO_CONFIG_DEFAULTS.security.allowedDomains),
+		})
+		.optional()
+		.default(ASTRO_CONFIG_DEFAULTS.security),
+	env: z
+		.object({
+			schema: EnvSchema.optional().default(ASTRO_CONFIG_DEFAULTS.env.schema),
+			validateSecrets: z.boolean().optional().default(ASTRO_CONFIG_DEFAULTS.env.validateSecrets),
+		})
+		.strict()
+		.optional()
+
+===== packages/astro/src/types/public/config.ts:19-40 =====
+import type { Logger, LoggerLevel } from '../../core/logger/core.js';
+import type { EnvSchema } from '../../env/schema.js';
+import type { AstroIntegration } from './integrations.js';
+
+export type Locales = (string | { codes: [string, ...string[]]; path: string })[];
+
+export type { AstroFontProvider as FontProvider };
+
+export type { CspAlgorithm };
+
+export type { RemotePattern };
+
+type NormalizeLocales<T extends Locales> = {
+	[K in keyof T]: T[K] extends string
+		? T[K]
+		: T[K] extends { codes: Array<string> }
+			? T[K]['codes'][number]
+			: never;
+}[number];
+
+export interface ImageServiceConfig<T extends Record<string, any> = Record<string, any>> {
+	entrypoint: 'astro/assets/services/sharp' | (string & {});
+
+===== packages/astro/src/types/public/config.ts:584-642 =====
+		 *
+		 * Performs a check that the "origin" header, automatically passed by all modern browsers, matches the URL sent by each `Request`. This is used to provide Cross-Site Request Forgery (CSRF) protection.
+		 *
+		 * The "origin" check is executed only for pages rendered on demand, and only for the requests `POST`, `PATCH`, `DELETE` and `PUT` with
+		 * one of the following `content-type` headers: `'application/x-www-form-urlencoded'`, `'multipart/form-data'`, `'text/plain'`.
+		 *
+		 * If the "origin" header doesn't match the `pathname` of the request, Astro will return a 403 status code and will not render the page.
+		 */
+
+		checkOrigin?: boolean;
+
+		/**
+		 * @docs
+		 * @name security.allowedDomains
+		 * @type {RemotePattern[]}
+		 * @default `[]`
+		 * @version 5.15.0
+		 * @description
+		 *
+		 * Defines a list of permitted host patterns for incoming requests when using SSR. When configured, Astro will validate the `X-Forwarded-Host` header
+		 * against these patterns for security. If the header doesn't match any allowed pattern, the header is ignored and the request's original host is used instead.
+		 *
+		 * This prevents host header injection attacks where malicious actors can manipulate the `Astro.url` value by sending crafted `X-Forwarded-Host` headers.
+		 *
+		 * Each pattern can specify `protocol`, `hostname`, and `port`. All three are validated if provided.
+		 * The patterns support wildcards for flexible hostname matching:
+		 *
+		 * ```js
+		 * {
+		 *   security: {
+		 *     // Example: Allow any subdomain of example.com on https
+		 *     allowedDomains: [
+		 *       {
+		 *         hostname: '**.example.com',
+		 *         protocol: 'https'
+		 *       },
+		 *       {
+		 *         hostname: 'staging.myapp.com',
+		 *         protocol: 'https',
+		 *         port: '443'
+		 *       }
+		 *     ]
+		 *   }
+		 * }
+		 * ```
+		 *
+		 * When not configured, `X-Forwarded-Host` headers are not trusted and will be ignored.
+		 */
+		allowedDomains?: Partial<RemotePattern>[];
+	};
+
+	/**
+	 * @docs
+	 * @name vite
+	 * @typeraw {ViteUserConfig}
+	 * @description
+	 *
+	 * Pass additional configuration options to Vite. Useful when Astro doesn't support some advanced configuration that you may need.
+	 *
+
+===== packages/integrations/node/src/serve-app.ts:5-68 =====
+/**
+ * Creates a Node.js http listener for on-demand rendered pages, compatible with http.createServer and Connect middleware.
+ * If the next callback is provided, it will be called if the request does not have a matching route.
+ * Intended to be used in both standalone and middleware mode.
+ */
+export function createAppHandler(app: NodeApp, options: Options): RequestHandler {
+	/**
+	 * Keep track of the current request path using AsyncLocalStorage.
+	 * Used to log unhandled rejections with a helpful message.
+	 */
+	const als = new AsyncLocalStorage<string>();
+	const logger = app.getAdapterLogger();
+	process.on('unhandledRejection', (reason) => {
+		const requestUrl = als.getStore();
+		logger.error(`Unhandled rejection while rendering ${requestUrl}`);
+		console.error(reason);
+	});
+
+	const originUrl = options.experimentalErrorPageHost
+		? new URL(options.experimentalErrorPageHost)
+		: undefined;
+
+	const prerenderedErrorPageFetch = originUrl
+		? (url: string) => {
+				const errorPageUrl = new URL(url);
+				errorPageUrl.protocol = originUrl.protocol;
+				errorPageUrl.host = originUrl.host;
+				return fetch(errorPageUrl);
+			}
+		: undefined;
+
+	return async (req, res, next, locals) => {
+		let request: Request;
+		try {
+			request = NodeApp.createRequest(req, {
+				allowedDomains: app.getAllowedDomains()
+			});
+		} catch (err) {
+			logger.error(`Could not render ${req.url}`);
+			console.error(err);
+			res.statusCode = 500;
+			res.end('Internal Server Error');
+			return;
+		}
+
+		const routeData = app.match(request);
+		if (routeData) {
+			const response = await als.run(request.url, () =>
+				app.render(request, {
+					addCookieHeader: true,
+					locals,
+					routeData,
+					prerenderedErrorPageFetch,
+				}),
+			);
+			await NodeApp.writeResponse(response, res);
+		} else if (next) {
+			return next();
+		} else {
+			const response = await app.render(req, { addCookieHeader: true, prerenderedErrorPageFetch });
+			await NodeApp.writeResponse(response, res);
+		}
+	};
+}

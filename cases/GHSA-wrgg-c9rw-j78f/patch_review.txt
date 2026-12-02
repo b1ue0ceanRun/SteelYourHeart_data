@@ -1,0 +1,1670 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java b/zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java
+--- a/zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java
++++ b/zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java
+@@ -191,7 +191,7 @@ void prepare() {
+     @Measurement(iterations = 3, time = 10, timeUnit = TimeUnit.SECONDS)
+     public void testTriggerConcentrateWatch(InvocationState state) throws Exception {
+         for (String path : state.paths) {
+-            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID);
++            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+         }
+     }
+ 
+@@ -225,7 +225,7 @@ public void tearDown() {
+ 
+             // clear all the watches
+             for (String path : paths) {
+-                watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID);
++                watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+             }
+         }
+     }
+@@ -294,7 +294,7 @@ public void prepare() {
+     @Measurement(iterations = 3, time = 10, timeUnit = TimeUnit.SECONDS)
+     public void testTriggerSparseWatch(TriggerSparseWatchState state) throws Exception {
+         for (String path : state.paths) {
+-            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID);
++            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+         }
+     }
+ }
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java
+@@ -445,7 +445,10 @@ public void createNode(final String path, byte[] data, List<ACL> acl, long ephem
+         if (parent == null) {
+             throw new NoNodeException();
+         }
++        List<ACL> parentAcl;
+         synchronized (parent) {
++            parentAcl = getACL(parent);
++
+             // Add the ACL to ACL cache first, to avoid the ACL not being
+             // created race condition during fuzzy snapshot sync.
+             //
+@@ -518,8 +521,9 @@ public void createNode(final String path, byte[] data, List<ACL> acl, long ephem
+             updateQuotaStat(lastPrefix, bytes, 1);
+         }
+         updateWriteStat(path, bytes);
+-        dataWatches.triggerWatch(path, Event.EventType.NodeCreated, zxid);
+-        childWatches.triggerWatch(parentName.equals("") ? "/" : parentName, Event.EventType.NodeChildrenChanged, zxid);
++        dataWatches.triggerWatch(path, Event.EventType.NodeCreated, zxid, acl);
++        childWatches.triggerWatch(parentName.equals("") ? "/" : parentName,
++            Event.EventType.NodeChildrenChanged, zxid, parentAcl);
+     }
+ 
+     /**
+@@ -559,8 +563,10 @@ public void deleteNode(String path, long zxid) throws NoNodeException {
+         if (node == null) {
+             throw new NoNodeException();
+         }
++        List<ACL> acl;
+         nodes.remove(path);
+         synchronized (node) {
++            acl = getACL(node);
+             aclCache.removeUsage(node.acl);
+             nodeDataSize.addAndGet(-getNodeSize(path, node.data));
+         }
+@@ -568,7 +574,9 @@ public void deleteNode(String path, long zxid) throws NoNodeException {
+         // Synchronized to sync the containers and ttls change, probably
+         // only need to sync on containers and ttls, will update it in a
+         // separate patch.
++        List<ACL> parentAcl;
+         synchronized (parent) {
++            parentAcl = getACL(parent);
+             long owner = node.stat.getEphemeralOwner();
+             EphemeralType ephemeralType = EphemeralType.get(owner);
+             if (ephemeralType == EphemeralType.CONTAINER) {
+@@ -615,9 +623,10 @@ public void deleteNode(String path, long zxid) throws NoNodeException {
+                 "childWatches.triggerWatch " + parentName);
+         }
+ 
+-        WatcherOrBitSet processed = dataWatches.triggerWatch(path, EventType.NodeDeleted, zxid);
+-        childWatches.triggerWatch(path, EventType.NodeDeleted, zxid, processed);
+-        childWatches.triggerWatch("".equals(parentName) ? "/" : parentName, EventType.NodeChildrenChanged, zxid);
++        WatcherOrBitSet processed = dataWatches.triggerWatch(path, EventType.NodeDeleted, zxid, acl);
++        childWatches.triggerWatch(path, EventType.NodeDeleted, zxid, acl, processed);
++        childWatches.triggerWatch("".equals(parentName) ? "/" : parentName,
++            EventType.NodeChildrenChanged, zxid, parentAcl);
+     }
+ 
+     public Stat setData(String path, byte[] data, int version, long zxid, long time) throws NoNodeException {
+@@ -626,8 +635,10 @@ public Stat setData(String path, byte[] data, int version, long zxid, long time)
+         if (n == null) {
+             throw new NoNodeException();
+         }
++        List<ACL> acl;
+         byte[] lastData;
+         synchronized (n) {
++            acl = getACL(n);
+             lastData = n.data;
+             nodes.preChange(path, n);
+             n.data = data;
+@@ -649,7 +660,7 @@ public Stat setData(String path, byte[] data, int version, long zxid, long time)
+         nodeDataSize.addAndGet(getNodeSize(path, data) - getNodeSize(path, lastData));
+ 
+         updateWriteStat(path, dataBytes);
+-        dataWatches.triggerWatch(path, EventType.NodeDataChanged, zxid);
++        dataWatches.triggerWatch(path, EventType.NodeDataChanged, zxid, acl);
+         return s;
+     }
+ 
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java
+@@ -22,8 +22,10 @@
+ import java.net.InetSocketAddress;
+ import java.nio.ByteBuffer;
+ import java.security.cert.Certificate;
++import java.util.List;
+ import org.apache.jute.Record;
+ import org.apache.zookeeper.WatchedEvent;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.data.Stat;
+ import org.apache.zookeeper.proto.ReplyHeader;
+ 
+@@ -51,7 +53,7 @@ void setSessionTimeout(int sessionTimeout) {
+     }
+ 
+     @Override
+-    public void process(WatchedEvent event) {
++    public void process(WatchedEvent event, List<ACL> znodeAcl) {
+         mostRecentEventType = event.getType();
+         mostRecentZxid = event.getZxid();
+         mostRecentPath = event.getPath();
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java
+@@ -30,14 +30,17 @@
+ import java.nio.channels.SelectionKey;
+ import java.nio.channels.SocketChannel;
+ import java.security.cert.Certificate;
++import java.util.List;
+ import java.util.Queue;
+ import java.util.concurrent.LinkedBlockingQueue;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import org.apache.jute.BinaryInputArchive;
+ import org.apache.jute.Record;
+ import org.apache.zookeeper.ClientCnxn;
++import org.apache.zookeeper.KeeperException;
+ import org.apache.zookeeper.WatchedEvent;
+ import org.apache.zookeeper.ZooDefs;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.data.Id;
+ import org.apache.zookeeper.data.Stat;
+ import org.apache.zookeeper.proto.ConnectRequest;
+@@ -704,7 +707,18 @@ public int sendResponse(ReplyHeader h, Record r, String tag, String cacheKey, St
+      * @see org.apache.zookeeper.server.ServerCnxnIface#process(org.apache.zookeeper.proto.WatcherEvent)
+      */
+     @Override
+-    public void process(WatchedEvent event) {
++    public void process(WatchedEvent event, List<ACL> znodeAcl) {
++        try {
++            zkServer.checkACL(this, znodeAcl, ZooDefs.Perms.READ, getAuthInfo(), event.getPath(), null);
++        } catch (KeeperException.NoAuthException e) {
++            if (LOG.isTraceEnabled()) {
++                ZooTrace.logTraceMessage(
++                    LOG,
++                    ZooTrace.EVENT_DELIVERY_TRACE_MASK,
++                    "Not delivering event " + event + " to 0x" + Long.toHexString(this.sessionId) + " (filtered by ACL)");
++            }
++            return;
++        }
+         ReplyHeader h = new ReplyHeader(ClientCnxn.NOTIFICATION_XID, event.getZxid(), 0);
+         if (LOG.isTraceEnabled()) {
+             ZooTrace.logTraceMessage(
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java
+@@ -38,11 +38,15 @@
+ import java.nio.channels.SelectionKey;
+ import java.security.cert.Certificate;
+ import java.util.Arrays;
++import java.util.List;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import org.apache.jute.BinaryInputArchive;
+ import org.apache.jute.Record;
+ import org.apache.zookeeper.ClientCnxn;
++import org.apache.zookeeper.KeeperException;
+ import org.apache.zookeeper.WatchedEvent;
++import org.apache.zookeeper.ZooDefs;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.data.Id;
+ import org.apache.zookeeper.data.Stat;
+ import org.apache.zookeeper.proto.ConnectRequest;
+@@ -161,7 +165,18 @@ public int getSessionTimeout() {
+     }
+ 
+     @Override
+-    public void process(WatchedEvent event) {
++    public void process(WatchedEvent event, List<ACL> znodeAcl) {
++        try {
++            zkServer.checkACL(this, znodeAcl, ZooDefs.Perms.READ, getAuthInfo(), event.getPath(), null);
++        } catch (KeeperException.NoAuthException e) {
++            if (LOG.isTraceEnabled()) {
++                ZooTrace.logTraceMessage(
++                    LOG,
++                    ZooTrace.EVENT_DELIVERY_TRACE_MASK,
++                    "Not delivering event " + event + " to 0x" + Long.toHexString(this.sessionId) + " (filtered by ACL)");
++            }
++            return;
++        }
+         ReplyHeader h = new ReplyHeader(ClientCnxn.NOTIFICATION_XID, event.getZxid(), 0);
+         if (LOG.isTraceEnabled()) {
+             ZooTrace.logTraceMessage(
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java
+@@ -37,9 +37,9 @@
+ import org.apache.jute.Record;
+ import org.apache.zookeeper.Quotas;
+ import org.apache.zookeeper.WatchedEvent;
+-import org.apache.zookeeper.Watcher;
+ import org.apache.zookeeper.ZooDefs.OpCode;
+ import org.apache.zookeeper.compat.ProtocolManager;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.data.Id;
+ import org.apache.zookeeper.data.Stat;
+ import org.apache.zookeeper.metrics.Counter;
+@@ -52,7 +52,7 @@
+  * Interface to a Server connection - represents a connection from a client
+  * to the server.
+  */
+-public abstract class ServerCnxn implements Stats, Watcher {
++public abstract class ServerCnxn implements Stats, ServerWatcher {
+ 
+     // This is just an arbitrary object to represent requests issued by
+     // (aka owned by) this class
+@@ -254,7 +254,11 @@ protected ByteBuffer[] serialize(ReplyHeader h, Record r, String cacheKey, Stat
+     /* notify the client the session is closing and close/cleanup socket */
+     public abstract void sendCloseSession();
+ 
+-    public abstract void process(WatchedEvent event);
++    public void process(WatchedEvent event) {
++        process(event, null);
++    }
++
++    public abstract void process(WatchedEvent event, List<ACL> znodeAcl);
+ 
+     public abstract long getSessionId();
+ 
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerWatcher.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerWatcher.java
+new file mode 100644
+--- /dev/null
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerWatcher.java
+@@ -0,0 +1,29 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements.  See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership.  The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License.  You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.zookeeper.server;
++
++import java.util.List;
++import org.apache.zookeeper.WatchedEvent;
++import org.apache.zookeeper.Watcher;
++import org.apache.zookeeper.data.ACL;
++
++public interface ServerWatcher extends Watcher {
++
++  void process(WatchedEvent event, List<ACL> znodeAcl);
++
++}
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java
+@@ -19,9 +19,11 @@
+ package org.apache.zookeeper.server.watch;
+ 
+ import java.io.PrintWriter;
++import java.util.List;
+ import javax.annotation.Nullable;
+ import org.apache.zookeeper.Watcher;
+ import org.apache.zookeeper.Watcher.Event.EventType;
++import org.apache.zookeeper.data.ACL;
+ 
+ public interface IWatchManager {
+ 
+@@ -114,10 +116,11 @@ default boolean removeWatcher(String path, Watcher watcher, WatcherMode watcherM
+      * @param path znode path
+      * @param type the watch event type
+      * @param zxid the zxid for the corresponding change that triggered this event
++     * @param acl ACL of the znode in path
+      *
+      * @return the watchers have been notified
+      */
+-    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid);
++    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl);
+ 
+     /**
+      * Distribute the watch event for the given path, but ignore those
+@@ -130,7 +133,7 @@ default boolean removeWatcher(String path, Watcher watcher, WatcherMode watcherM
+      *
+      * @return the watchers have been notified
+      */
+-    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, WatcherOrBitSet suppress);
++    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet suppress);
+ 
+     /**
+      * Get the size of watchers.
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java
+@@ -23,6 +23,7 @@
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.Iterator;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.Set;
+@@ -30,8 +31,10 @@
+ import org.apache.zookeeper.Watcher;
+ import org.apache.zookeeper.Watcher.Event.EventType;
+ import org.apache.zookeeper.Watcher.Event.KeeperState;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.server.ServerCnxn;
+ import org.apache.zookeeper.server.ServerMetrics;
++import org.apache.zookeeper.server.ServerWatcher;
+ import org.apache.zookeeper.server.ZooTrace;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+@@ -129,12 +132,12 @@ public synchronized void removeWatcher(Watcher watcher) {
+     }
+ 
+     @Override
+-    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid) {
+-        return triggerWatch(path, type, zxid, null);
++    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl) {
++        return triggerWatch(path, type, zxid, acl, null);
+     }
+ 
+     @Override
+-    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, WatcherOrBitSet supress) {
++    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet supress) {
+         WatchedEvent e = new WatchedEvent(type, KeeperState.SyncConnected, path, zxid);
+         Set<Watcher> watchers = new HashSet<>();
+         synchronized (this) {
+@@ -182,7 +185,11 @@ public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, Watc
+             if (supress != null && supress.contains(w)) {
+                 continue;
+             }
+-            w.process(e);
++            if (w instanceof ServerWatcher) {
++                ((ServerWatcher) w).process(e, acl);
++            } else {
++                w.process(e);
++            }
+         }
+ 
+         switch (type) {
+diff --git a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java
+--- a/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java
++++ b/zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java
+@@ -22,6 +22,7 @@
+ import java.util.BitSet;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.Set;
+@@ -31,8 +32,10 @@
+ import org.apache.zookeeper.Watcher;
+ import org.apache.zookeeper.Watcher.Event.EventType;
+ import org.apache.zookeeper.Watcher.Event.KeeperState;
++import org.apache.zookeeper.data.ACL;
+ import org.apache.zookeeper.server.ServerCnxn;
+ import org.apache.zookeeper.server.ServerMetrics;
++import org.apache.zookeeper.server.ServerWatcher;
+ import org.apache.zookeeper.server.util.BitHashSet;
+ import org.apache.zookeeper.server.util.BitMap;
+ import org.slf4j.Logger;
+@@ -202,12 +205,12 @@ public void processDeadWatchers(Set<Integer> deadWatchers) {
+     }
+ 
+     @Override
+-    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid) {
+-        return triggerWatch(path, type, zxid, null);
++    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl) {
++        return triggerWatch(path, type, zxid, acl, null);
+     }
+ 
+     @Override
+-    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, WatcherOrBitSet suppress) {
++    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet suppress) {
+         WatchedEvent e = new WatchedEvent(type, KeeperState.SyncConnected, path, zxid);
+ 
+         BitHashSet watchers = remove(path);
+@@ -232,7 +235,11 @@ public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, Watc
+                     continue;
+                 }
+ 
+-                w.process(e);
++                if (w instanceof ServerWatcher) {
++                    ((ServerWatcher) w).process(e, acl);
++                } else {
++                    w.process(e);
++                }
+                 triggeredWatches++;
+             }
+         }
+
+===== zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java:181-198 =====
+    /**
+     * Test trigger watches in concenrate case.
+     *
+     * The output of this test is the time used to trigger those watches on
+     * all paths.
+     */
+    @Benchmark
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.MILLISECONDS)
+    @Warmup(iterations = 1, time = 10, timeUnit = TimeUnit.SECONDS)
+    @Measurement(iterations = 3, time = 10, timeUnit = TimeUnit.SECONDS)
+    public void testTriggerConcentrateWatch(InvocationState state) throws Exception {
+        for (String path : state.paths) {
+            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+        }
+    }
+
+    @State(Scope.Benchmark)
+
+===== zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java:216-244 =====
+        @TearDown(Level.Invocation)
+        public void tearDown() {
+            long memUsed = getMemoryUse() - memWhenSetup;
+            System.out.println("Memory used: " + watchesAdded + " " + memUsed);
+
+            double memPerMillionWatchesMB = memUsed * 1.0 / watchesAdded ;
+            System.out.println(
+                    "Memory used per million sparse watches " +
+                    String.format("%.2f", memPerMillionWatchesMB) + "MB");
+
+            // clear all the watches
+            for (String path : paths) {
+                watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+            }
+        }
+    }
+
+    /**
+     * Test sparse watch case where only one watcher watches all paths, and
+     * only one path being watched by all watchers.
+     *
+     * The output of this test will be the average time used to add those
+     * sparse watches.
+     */
+    @Benchmark
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.MILLISECONDS)
+    @Warmup(iterations = 1, time = 10, timeUnit = TimeUnit.SECONDS)
+    @Measurement(iterations = 3, time = 10, timeUnit = TimeUnit.SECONDS)
+
+===== zookeeper-it/src/main/java/org/apache/zookeeper/server/watch/WatchBench.java:284-300 =====
+    /**
+     * Test trigger watches in sparse case.
+     *
+     * The output of this test is the time used to trigger those watches on
+     * all paths.
+     */
+    @Benchmark
+    @BenchmarkMode(Mode.AverageTime)
+    @OutputTimeUnit(TimeUnit.MILLISECONDS)
+    @Warmup(iterations = 1, time = 10, timeUnit = TimeUnit.SECONDS)
+    @Measurement(iterations = 3, time = 10, timeUnit = TimeUnit.SECONDS)
+    public void testTriggerSparseWatch(TriggerSparseWatchState state) throws Exception {
+        for (String path : state.paths) {
+            state.watchManager.triggerWatch(path, event, WatchedEvent.NO_ZXID, null);
+        }
+    }
+}
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java:420-672 =====
+    /**
+     * Add a new node to the DataTree.
+     * @param path
+     *            Path for the new node.
+     * @param data
+     *            Data to store in the node.
+     * @param acl
+     *            Node acls
+     * @param ephemeralOwner
+     *            the session id that owns this node. -1 indicates this is not
+     *            an ephemeral node.
+     * @param zxid
+     *            Transaction ID
+     * @param time
+     * @param outputStat
+     *            A Stat object to store Stat output results into.
+     * @throws NodeExistsException
+     * @throws NoNodeException
+     */
+    public void createNode(final String path, byte[] data, List<ACL> acl, long ephemeralOwner, int parentCVersion, long zxid, long time, Stat outputStat) throws NoNodeException, NodeExistsException {
+        int lastSlash = path.lastIndexOf('/');
+        String parentName = path.substring(0, lastSlash);
+        String childName = path.substring(lastSlash + 1);
+        StatPersisted stat = createStat(zxid, time, ephemeralOwner);
+        DataNode parent = nodes.get(parentName);
+        if (parent == null) {
+            throw new NoNodeException();
+        }
+        List<ACL> parentAcl;
+        synchronized (parent) {
+            parentAcl = getACL(parent);
+
+            // Add the ACL to ACL cache first, to avoid the ACL not being
+            // created race condition during fuzzy snapshot sync.
+            //
+            // This is the simplest fix, which may add ACL reference count
+            // again if it's already counted in the ACL map of fuzzy
+            // snapshot, which might also happen for deleteNode txn, but
+            // at least it won't cause the ACL not exist issue.
+            //
+            // Later we can audit and delete all non-referenced ACLs from
+            // ACL map when loading the snapshot/txns from disk, like what
+            // we did for the global sessions.
+            Long acls = aclCache.convertAcls(acl);
+
+            Set<String> children = parent.getChildren();
+            if (children.contains(childName)) {
+                throw new NodeExistsException();
+            }
+
+            nodes.preChange(parentName, parent);
+            if (parentCVersion == -1) {
+                parentCVersion = parent.stat.getCversion();
+                parentCVersion++;
+            }
+            // There is possibility that we'll replay txns for a node which
+            // was created and then deleted in the fuzzy range, and it's not
+            // exist in the snapshot, so replay the creation might revert the
+            // cversion and pzxid, need to check and only update when it's
+            // larger.
+            if (parentCVersion > parent.stat.getCversion()) {
+                parent.stat.setCversion(parentCVersion);
+                parent.stat.setPzxid(zxid);
+            }
+            DataNode child = new DataNode(data, acls, stat);
+            parent.addChild(childName);
+            nodes.postChange(parentName, parent);
+            nodeDataSize.addAndGet(getNodeSize(path, child.data));
+            nodes.put(path, child);
+            EphemeralType ephemeralType = EphemeralType.get(ephemeralOwner);
+            if (ephemeralType == EphemeralType.CONTAINER) {
+                containers.add(path);
+            } else if (ephemeralType == EphemeralType.TTL) {
+                ttls.add(path);
+            } else if (ephemeralOwner != 0) {
+                HashSet<String> list = ephemerals.computeIfAbsent(ephemeralOwner, k -> new HashSet<>());
+                synchronized (list) {
+                    list.add(path);
+                }
+            }
+            if (outputStat != null) {
+                child.copyStat(outputStat);
+            }
+        }
+        // now check if its one of the zookeeper node child
+        if (parentName.startsWith(quotaZookeeper)) {
+            // now check if it's the limit node
+            if (Quotas.limitNode.equals(childName)) {
+                // this is the limit node
+                // get the parent and add it to the trie
+                pTrie.addPath(Quotas.trimQuotaPath(parentName));
+            }
+            if (Quotas.statNode.equals(childName)) {
+                updateQuotaForPath(Quotas.trimQuotaPath(parentName));
+            }
+        }
+
+        String lastPrefix = getMaxPrefixWithQuota(path);
+        long bytes = data == null ? 0 : data.length;
+        // also check to update the quotas for this node
+        if (lastPrefix != null) {    // ok we have some match and need to update
+            updateQuotaStat(lastPrefix, bytes, 1);
+        }
+        updateWriteStat(path, bytes);
+        dataWatches.triggerWatch(path, Event.EventType.NodeCreated, zxid, acl);
+        childWatches.triggerWatch(parentName.equals("") ? "/" : parentName,
+            Event.EventType.NodeChildrenChanged, zxid, parentAcl);
+    }
+
+    /**
+     * remove the path from the datatree
+     *
+     * @param path
+     *            the path to of the node to be deleted
+     * @param zxid
+     *            the current zxid
+     * @throws NoNodeException
+     */
+    public void deleteNode(String path, long zxid) throws NoNodeException {
+        int lastSlash = path.lastIndexOf('/');
+        String parentName = path.substring(0, lastSlash);
+        String childName = path.substring(lastSlash + 1);
+
+        // The child might already be deleted during taking fuzzy snapshot,
+        // but we still need to update the pzxid here before throw exception
+        // for no such child
+        DataNode parent = nodes.get(parentName);
+        if (parent == null) {
+            throw new NoNodeException();
+        }
+        synchronized (parent) {
+            nodes.preChange(parentName, parent);
+            parent.removeChild(childName);
+            // Only update pzxid when the zxid is larger than the current pzxid,
+            // otherwise we might override some higher pzxid set by a CreateTxn,
+            // which could cause the cversion and pzxid inconsistent
+            if (zxid > parent.stat.getPzxid()) {
+                parent.stat.setPzxid(zxid);
+            }
+            nodes.postChange(parentName, parent);
+        }
+
+        DataNode node = nodes.get(path);
+        if (node == null) {
+            throw new NoNodeException();
+        }
+        List<ACL> acl;
+        nodes.remove(path);
+        synchronized (node) {
+            acl = getACL(node);
+            aclCache.removeUsage(node.acl);
+            nodeDataSize.addAndGet(-getNodeSize(path, node.data));
+        }
+
+        // Synchronized to sync the containers and ttls change, probably
+        // only need to sync on containers and ttls, will update it in a
+        // separate patch.
+        List<ACL> parentAcl;
+        synchronized (parent) {
+            parentAcl = getACL(parent);
+            long owner = node.stat.getEphemeralOwner();
+            EphemeralType ephemeralType = EphemeralType.get(owner);
+            if (ephemeralType == EphemeralType.CONTAINER) {
+                containers.remove(path);
+            } else if (ephemeralType == EphemeralType.TTL) {
+                ttls.remove(path);
+            } else if (owner != 0) {
+                Set<String> nodes = ephemerals.get(owner);
+                if (nodes != null) {
+                    synchronized (nodes) {
+                        nodes.remove(path);
+                    }
+                }
+            }
+        }
+
+        if (parentName.startsWith(procZookeeper) && Quotas.limitNode.equals(childName)) {
+            // delete the node in the trie.
+            // we need to update the trie as well
+            pTrie.deletePath(Quotas.trimQuotaPath(parentName));
+        }
+
+        // also check to update the quotas for this node
+        String lastPrefix = getMaxPrefixWithQuota(path);
+        if (lastPrefix != null) {
+            // ok we have some match and need to update
+            long bytes;
+            synchronized (node) {
+                bytes = (node.data == null ? 0 : -(node.data.length));
+            }
+            updateQuotaStat(lastPrefix, bytes, -1);
+        }
+
+        updateWriteStat(path, 0L);
+
+        if (LOG.isTraceEnabled()) {
+            ZooTrace.logTraceMessage(
+                LOG,
+                ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                "dataWatches.triggerWatch " + path);
+            ZooTrace.logTraceMessage(
+                LOG,
+                ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                "childWatches.triggerWatch " + parentName);
+        }
+
+        WatcherOrBitSet processed = dataWatches.triggerWatch(path, EventType.NodeDeleted, zxid, acl);
+        childWatches.triggerWatch(path, EventType.NodeDeleted, zxid, acl, processed);
+        childWatches.triggerWatch("".equals(parentName) ? "/" : parentName,
+            EventType.NodeChildrenChanged, zxid, parentAcl);
+    }
+
+    public Stat setData(String path, byte[] data, int version, long zxid, long time) throws NoNodeException {
+        Stat s = new Stat();
+        DataNode n = nodes.get(path);
+        if (n == null) {
+            throw new NoNodeException();
+        }
+        List<ACL> acl;
+        byte[] lastData;
+        synchronized (n) {
+            acl = getACL(n);
+            lastData = n.data;
+            nodes.preChange(path, n);
+            n.data = data;
+            n.stat.setMtime(time);
+            n.stat.setMzxid(zxid);
+            n.stat.setVersion(version);
+            n.copyStat(s);
+            nodes.postChange(path, n);
+        }
+
+        // first do a quota check if the path is in a quota subtree.
+        String lastPrefix = getMaxPrefixWithQuota(path);
+        long bytesDiff = (data == null ? 0 : data.length) - (lastData == null ? 0 : lastData.length);
+        // now update if the path is in a quota subtree.
+        long dataBytes = data == null ? 0 : data.length;
+        if (lastPrefix != null) {
+            updateQuotaStat(lastPrefix, bytesDiff, 0);
+        }
+        nodeDataSize.addAndGet(getNodeSize(path, data) - getNodeSize(path, lastData));
+
+        updateWriteStat(path, dataBytes);
+        dataWatches.triggerWatch(path, EventType.NodeDataChanged, zxid, acl);
+        return s;
+    }
+
+    /**
+     * If there is a quota set, return the appropriate prefix for that quota
+     * Else return null
+     * @param path The ZK path to check for quota
+     * @return Max quota prefix, or null if none
+     */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/DataTree.java:1490-1527 =====
+    public void setWatches(long relativeZxid, List<String> dataWatches, List<String> existWatches, List<String> childWatches,
+                           List<String> persistentWatches, List<String> persistentRecursiveWatches, Watcher watcher) {
+        for (String path : dataWatches) {
+            DataNode node = getNode(path);
+            if (node == null) {
+                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+            } else if (node.stat.getMzxid() > relativeZxid) {
+                watcher.process(new WatchedEvent(EventType.NodeDataChanged, KeeperState.SyncConnected, path));
+            } else {
+                this.dataWatches.addWatch(path, watcher);
+            }
+        }
+        for (String path : existWatches) {
+            DataNode node = getNode(path);
+            if (node != null) {
+                watcher.process(new WatchedEvent(EventType.NodeCreated, KeeperState.SyncConnected, path));
+            } else {
+                this.dataWatches.addWatch(path, watcher);
+            }
+        }
+        for (String path : childWatches) {
+            DataNode node = getNode(path);
+            if (node == null) {
+                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+            } else if (node.stat.getPzxid() > relativeZxid) {
+                watcher.process(new WatchedEvent(EventType.NodeChildrenChanged, KeeperState.SyncConnected, path));
+            } else {
+                this.childWatches.addWatch(path, watcher);
+            }
+        }
+        for (String path : persistentWatches) {
+            this.childWatches.addWatch(path, watcher, WatcherMode.PERSISTENT);
+            this.dataWatches.addWatch(path, watcher, WatcherMode.PERSISTENT);
+        }
+        for (String path : persistentRecursiveWatches) {
+            this.dataWatches.addWatch(path, watcher, WatcherMode.PERSISTENT_RECURSIVE);
+        }
+    }
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java:1-34 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.security.cert.Certificate;
+import java.util.List;
+import org.apache.jute.Record;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.proto.ReplyHeader;
+
+/**
+ * A empty watcher implementation used in bench and unit test.
+ */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/DumbWatcher.java:53-60 =====
+    }
+
+    @Override
+    public void process(WatchedEvent event, List<ACL> znodeAcl) {
+        mostRecentEventType = event.getType();
+        mostRecentZxid = event.getZxid();
+        mostRecentPath = event.getPath();
+    }
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/FinalRequestProcessor.java:394-421 =====
+            case OpCode.setWatches: {
+                lastOp = "SETW";
+                SetWatches setWatches = request.readRequestRecord(SetWatches::new);
+                long relativeZxid = setWatches.getRelativeZxid();
+                zks.getZKDatabase()
+                   .setWatches(
+                       relativeZxid,
+                       setWatches.getDataWatches(),
+                       setWatches.getExistWatches(),
+                       setWatches.getChildWatches(),
+                       Collections.emptyList(),
+                       Collections.emptyList(),
+                       cnxn);
+                break;
+            }
+            case OpCode.setWatches2: {
+                lastOp = "STW2";
+                SetWatches2 setWatches = request.readRequestRecord(SetWatches2::new);
+                long relativeZxid = setWatches.getRelativeZxid();
+                zks.getZKDatabase().setWatches(relativeZxid,
+                        setWatches.getDataWatches(),
+                        setWatches.getExistWatches(),
+                        setWatches.getChildWatches(),
+                        setWatches.getPersistentWatches(),
+                        setWatches.getPersistentRecursiveWatches(),
+                        cnxn);
+                break;
+            }
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java:1-61 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.Writer;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.SocketChannel;
+import java.security.cert.Certificate;
+import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.jute.BinaryInputArchive;
+import org.apache.jute.Record;
+import org.apache.zookeeper.ClientCnxn;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.ZooDefs;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.data.Id;
+import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.proto.ConnectRequest;
+import org.apache.zookeeper.proto.ReplyHeader;
+import org.apache.zookeeper.proto.RequestHeader;
+import org.apache.zookeeper.proto.WatcherEvent;
+import org.apache.zookeeper.server.NIOServerCnxnFactory.SelectorThread;
+import org.apache.zookeeper.server.command.CommandExecutor;
+import org.apache.zookeeper.server.command.FourLetterCommands;
+import org.apache.zookeeper.server.command.NopCommand;
+import org.apache.zookeeper.server.command.SetTraceMaskCommand;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * This class handles communication with clients using NIO. There is one per
+ * client, but only one thread doing the communication.
+ */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/NIOServerCnxn.java:704-745 =====
+    /*
+     * (non-Javadoc)
+     *
+     * @see org.apache.zookeeper.server.ServerCnxnIface#process(org.apache.zookeeper.proto.WatcherEvent)
+     */
+    @Override
+    public void process(WatchedEvent event, List<ACL> znodeAcl) {
+        try {
+            zkServer.checkACL(this, znodeAcl, ZooDefs.Perms.READ, getAuthInfo(), event.getPath(), null);
+        } catch (KeeperException.NoAuthException e) {
+            if (LOG.isTraceEnabled()) {
+                ZooTrace.logTraceMessage(
+                    LOG,
+                    ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                    "Not delivering event " + event + " to 0x" + Long.toHexString(this.sessionId) + " (filtered by ACL)");
+            }
+            return;
+        }
+        ReplyHeader h = new ReplyHeader(ClientCnxn.NOTIFICATION_XID, event.getZxid(), 0);
+        if (LOG.isTraceEnabled()) {
+            ZooTrace.logTraceMessage(
+                LOG,
+                ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                "Deliver event " + event + " to 0x" + Long.toHexString(this.sessionId) + " through " + this);
+        }
+
+        // Convert WatchedEvent to a type that can be sent over the wire
+        WatcherEvent e = event.getWrapper();
+
+        // The last parameter OpCode here is used to select the response cache.
+        // Passing OpCode.error (with a value of -1) means we don't care, as we don't need
+        // response cache on delivering watcher events.
+        int responseSize = sendResponse(h, e, "notification", null, null, ZooDefs.OpCode.error);
+        ServerMetrics.getMetrics().WATCH_BYTES.add(responseSize);
+    }
+
+    /*
+     * (non-Javadoc)
+     *
+     * @see org.apache.zookeeper.server.ServerCnxnIface#getSessionId()
+     */
+    @Override
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java:1-61 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.CompositeByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.GenericFutureListener;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.Writer;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.security.cert.Certificate;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.jute.BinaryInputArchive;
+import org.apache.jute.Record;
+import org.apache.zookeeper.ClientCnxn;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.ZooDefs;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.data.Id;
+import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.proto.ConnectRequest;
+import org.apache.zookeeper.proto.ReplyHeader;
+import org.apache.zookeeper.proto.RequestHeader;
+import org.apache.zookeeper.proto.WatcherEvent;
+import org.apache.zookeeper.server.command.CommandExecutor;
+import org.apache.zookeeper.server.command.FourLetterCommands;
+import org.apache.zookeeper.server.command.NopCommand;
+import org.apache.zookeeper.server.command.SetTraceMaskCommand;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/NettyServerCnxn.java:165-200 =====
+    }
+
+    @Override
+    public void process(WatchedEvent event, List<ACL> znodeAcl) {
+        try {
+            zkServer.checkACL(this, znodeAcl, ZooDefs.Perms.READ, getAuthInfo(), event.getPath(), null);
+        } catch (KeeperException.NoAuthException e) {
+            if (LOG.isTraceEnabled()) {
+                ZooTrace.logTraceMessage(
+                    LOG,
+                    ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                    "Not delivering event " + event + " to 0x" + Long.toHexString(this.sessionId) + " (filtered by ACL)");
+            }
+            return;
+        }
+        ReplyHeader h = new ReplyHeader(ClientCnxn.NOTIFICATION_XID, event.getZxid(), 0);
+        if (LOG.isTraceEnabled()) {
+            ZooTrace.logTraceMessage(
+                LOG,
+                ZooTrace.EVENT_DELIVERY_TRACE_MASK,
+                "Deliver event " + event + " to 0x" + Long.toHexString(this.sessionId) + " through " + this);
+        }
+
+        // Convert WatchedEvent to a type that can be sent over the wire
+        WatcherEvent e = event.getWrapper();
+
+        try {
+            int responseSize = sendResponse(h, e, "notification");
+            ServerMetrics.getMetrics().WATCH_BYTES.add(responseSize);
+        } catch (IOException e1) {
+            LOG.debug("Problem sending to {}", getRemoteSocketAddress(), e1);
+            close();
+        }
+    }
+
+    @Override
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java:1-70 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server;
+
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.security.cert.Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.jute.Record;
+import org.apache.zookeeper.Quotas;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.ZooDefs.OpCode;
+import org.apache.zookeeper.compat.ProtocolManager;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.data.Id;
+import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.metrics.Counter;
+import org.apache.zookeeper.proto.ReplyHeader;
+import org.apache.zookeeper.proto.RequestHeader;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Interface to a Server connection - represents a connection from a client
+ * to the server.
+ */
+public abstract class ServerCnxn implements Stats, ServerWatcher {
+
+    // This is just an arbitrary object to represent requests issued by
+    // (aka owned by) this class
+    public static final Object me = new Object();
+    private static final Logger LOG = LoggerFactory.getLogger(ServerCnxn.class);
+
+    public final ProtocolManager protocolManager = new ProtocolManager();
+    private final Set<Id> authInfo = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final AtomicLong outstandingCount = new AtomicLong();
+
+    /** The ZooKeeperServer for this connection. May be null if the server
+     * is not currently serving requests (for example if the server is not
+     * an active quorum participant.
+     */
+    final ZooKeeperServer zkServer;
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerCnxn.java:193-267 =====
+    protected ByteBuffer[] serialize(ReplyHeader h, Record r, String cacheKey, Stat stat, int opCode) throws IOException {
+        byte[] header = RequestRecord.fromRecord(h).readBytes();
+        byte[] data = null;
+        if (r != null) {
+            ResponseCache cache = null;
+            Counter cacheHit = null, cacheMiss = null;
+            switch (opCode) {
+                case OpCode.getData : {
+                    cache = zkServer.getReadResponseCache();
+                    cacheHit = ServerMetrics.getMetrics().RESPONSE_PACKET_CACHE_HITS;
+                    cacheMiss = ServerMetrics.getMetrics().RESPONSE_PACKET_CACHE_MISSING;
+                    break;
+                }
+                case OpCode.getChildren2 : {
+                    cache = zkServer.getGetChildrenResponseCache();
+                    cacheHit = ServerMetrics.getMetrics().RESPONSE_PACKET_GET_CHILDREN_CACHE_HITS;
+                    cacheMiss = ServerMetrics.getMetrics().RESPONSE_PACKET_GET_CHILDREN_CACHE_MISSING;
+                    break;
+                }
+                default:
+                    // op codes where response cache is not supported.
+            }
+
+            if (cache != null && stat != null && cacheKey != null && !cacheKey.endsWith(Quotas.statNode)) {
+                // Use cache to get serialized data.
+                //
+                // NB: Tag is ignored both during cache lookup and serialization,
+                // since it is not used in read responses, which are being cached.
+                data = cache.get(cacheKey, stat);
+                if (data == null) {
+                    // Cache miss, serialize the response and put it in cache.
+                    data = RequestRecord.fromRecord(r).readBytes();
+                    cache.put(cacheKey, data, stat);
+                    cacheMiss.add(1);
+                } else {
+                    cacheHit.add(1);
+                }
+            } else {
+                data = RequestRecord.fromRecord(r).readBytes();
+            }
+        }
+        int dataLength = data == null ? 0 : data.length;
+        int packetLength = header.length + dataLength;
+        ServerStats serverStats = serverStats();
+        if (serverStats != null) {
+            serverStats.updateClientResponseSize(packetLength);
+        }
+        ByteBuffer lengthBuffer = ByteBuffer.allocate(4).putInt(packetLength);
+        lengthBuffer.rewind();
+
+        int bufferLen = data != null ? 3 : 2;
+        ByteBuffer[] buffers = new ByteBuffer[bufferLen];
+
+        buffers[0] = lengthBuffer;
+        buffers[1] = ByteBuffer.wrap(header);
+        if (data != null) {
+            buffers[2] = ByteBuffer.wrap(data);
+        }
+        return buffers;
+    }
+
+    /* notify the client the session is closing and close/cleanup socket */
+    public abstract void sendCloseSession();
+
+    public void process(WatchedEvent event) {
+        process(event, null);
+    }
+
+    public abstract void process(WatchedEvent event, List<ACL> znodeAcl);
+
+    public abstract long getSessionId();
+
+    abstract void setSessionId(long sessionId);
+
+    /** auth info for the cnxn, returns an unmodifyable list */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/ServerWatcher.java:1-29 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.zookeeper.server;
+
+import java.util.List;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.data.ACL;
+
+public interface ServerWatcher extends Watcher {
+
+  void process(WatchedEvent event, List<ACL> znodeAcl);
+
+}
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/ZKDatabase.java:523-526 =====
+    public void setWatches(long relativeZxid, List<String> dataWatches, List<String> existWatches, List<String> childWatches,
+                           List<String> persistentWatches, List<String> persistentRecursiveWatches, Watcher watcher) {
+        dataTree.setWatches(relativeZxid, dataWatches, existWatches, childWatches, persistentWatches, persistentRecursiveWatches, watcher);
+    }
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/ZooKeeperServer.java:2081-2118 =====
+    public void checkACL(ServerCnxn cnxn, List<ACL> acl, int perm, List<Id> ids, String path, List<ACL> setAcls) throws KeeperException.NoAuthException {
+        if (skipACL) {
+            return;
+        }
+
+        LOG.debug("Permission requested: {} ", perm);
+        LOG.debug("ACLs for node: {}", acl);
+        LOG.debug("Client credentials: {}", ids);
+
+        if (acl == null || acl.size() == 0) {
+            return;
+        }
+        for (Id authId : ids) {
+            if (authId.getScheme().equals("super")) {
+                return;
+            }
+        }
+        for (ACL a : acl) {
+            Id id = a.getId();
+            if ((a.getPerms() & perm) != 0) {
+                if (id.getScheme().equals("world") && id.getId().equals("anyone")) {
+                    return;
+                }
+                ServerAuthenticationProvider ap = ProviderRegistry.getServerProvider(id.getScheme());
+                if (ap != null) {
+                    for (Id authId : ids) {
+                        if (authId.getScheme().equals(id.getScheme())
+                            && ap.matches(
+                                new ServerAuthenticationProvider.ServerObjs(this, cnxn),
+                                new ServerAuthenticationProvider.MatchValues(path, authId.getId(), id.getId(), perm, setAcls))) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        throw new KeeperException.NoAuthException();
+    }
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java:1-29 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server.watch;
+
+import java.io.PrintWriter;
+import java.util.List;
+import javax.annotation.Nullable;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.Watcher.Event.EventType;
+import org.apache.zookeeper.data.ACL;
+
+public interface IWatchManager {
+
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/IWatchManager.java:91-183 =====
+    /**
+     * Removes the specified watcher for the given path and mode.
+     *
+     * @param path znode path
+     * @param watcher watcher object reference
+     * @param watcherMode watcher mode, null to remove all modes
+     * @return true if the watcher successfully removed, false otherwise
+     */
+    default boolean removeWatcher(String path, Watcher watcher, WatcherMode watcherMode) {
+        if (watcherMode == null || watcherMode == WatcherMode.DEFAULT_WATCHER_MODE) {
+            return removeWatcher(path, watcher);
+        }
+        throw new UnsupportedOperationException("persistent watch");
+    }
+
+    /**
+     * The entry to remove the watcher when the cnxn is closed.
+     *
+     * @param watcher watcher object reference
+     */
+    void removeWatcher(Watcher watcher);
+
+    /**
+     * Distribute the watch event for the given path.
+     *
+     * @param path znode path
+     * @param type the watch event type
+     * @param zxid the zxid for the corresponding change that triggered this event
+     * @param acl ACL of the znode in path
+     *
+     * @return the watchers have been notified
+     */
+    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl);
+
+    /**
+     * Distribute the watch event for the given path, but ignore those
+     * suppressed ones.
+     *
+     * @param path znode path
+     * @param type the watch event type
+     * @param zxid the zxid for the corresponding change that triggered this event
+     * @param suppress the suppressed watcher set
+     *
+     * @return the watchers have been notified
+     */
+    WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet suppress);
+
+    /**
+     * Get the size of watchers.
+     *
+     * @return the watchers number managed in this class.
+     */
+    int size();
+
+    /**
+     * Clean up the watch manager.
+     */
+    void shutdown();
+
+    /**
+     * Returns a watch summary.
+     *
+     * @return watch summary
+     * @see WatchesSummary
+     */
+    WatchesSummary getWatchesSummary();
+
+    /**
+     * Returns a watch report.
+     *
+     * @return watch report
+     * @see WatchesReport
+     */
+    WatchesReport getWatches();
+
+    /**
+     * Returns a watch report by path.
+     *
+     * @return watch report
+     * @see WatchesPathReport
+     */
+    WatchesPathReport getWatchesByPath();
+
+    /**
+     * String representation of watches. Warning, may be large!
+     *
+     * @param pwriter the writer to dump the watches
+     * @param byPath iff true output watches by paths, otw output
+     * watches by connection
+     *
+     */
+    void dumpWatches(PrintWriter pwriter, boolean byPath);
+}
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java:1-45 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server.watch;
+
+import java.io.PrintWriter;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Set;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.Watcher.Event.EventType;
+import org.apache.zookeeper.Watcher.Event.KeeperState;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.server.ServerCnxn;
+import org.apache.zookeeper.server.ServerMetrics;
+import org.apache.zookeeper.server.ServerWatcher;
+import org.apache.zookeeper.server.ZooTrace;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * This class manages watches. It allows watches to be associated with a string
+ * and removes watchers and their watches in addition to managing triggers.
+ */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManager.java:132-219 =====
+    }
+
+    @Override
+    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl) {
+        return triggerWatch(path, type, zxid, acl, null);
+    }
+
+    @Override
+    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet supress) {
+        WatchedEvent e = new WatchedEvent(type, KeeperState.SyncConnected, path, zxid);
+        Set<Watcher> watchers = new HashSet<>();
+        synchronized (this) {
+            PathParentIterator pathParentIterator = getPathParentIterator(path);
+            for (String localPath : pathParentIterator.asIterable()) {
+                Set<Watcher> thisWatchers = watchTable.get(localPath);
+                if (thisWatchers == null || thisWatchers.isEmpty()) {
+                    continue;
+                }
+                Iterator<Watcher> iterator = thisWatchers.iterator();
+                while (iterator.hasNext()) {
+                    Watcher watcher = iterator.next();
+                    Map<String, WatchStats> paths = watch2Paths.getOrDefault(watcher, Collections.emptyMap());
+                    WatchStats stats = paths.get(localPath);
+                    if (stats == null) {
+                        LOG.warn("inconsistent watch table for watcher {}, {} not in path list", watcher, localPath);
+                        continue;
+                    }
+                    if (!pathParentIterator.atParentPath()) {
+                        watchers.add(watcher);
+                        WatchStats newStats = stats.removeMode(WatcherMode.STANDARD);
+                        if (newStats == WatchStats.NONE) {
+                            iterator.remove();
+                            paths.remove(localPath);
+                        } else if (newStats != stats) {
+                            paths.put(localPath, newStats);
+                        }
+                    } else if (stats.hasMode(WatcherMode.PERSISTENT_RECURSIVE)) {
+                        watchers.add(watcher);
+                    }
+                }
+                if (thisWatchers.isEmpty()) {
+                    watchTable.remove(localPath);
+                }
+            }
+        }
+        if (watchers.isEmpty()) {
+            if (LOG.isTraceEnabled()) {
+                ZooTrace.logTraceMessage(LOG, ZooTrace.EVENT_DELIVERY_TRACE_MASK, "No watchers for " + path);
+            }
+            return null;
+        }
+
+        for (Watcher w : watchers) {
+            if (supress != null && supress.contains(w)) {
+                continue;
+            }
+            if (w instanceof ServerWatcher) {
+                ((ServerWatcher) w).process(e, acl);
+            } else {
+                w.process(e);
+            }
+        }
+
+        switch (type) {
+            case NodeCreated:
+                ServerMetrics.getMetrics().NODE_CREATED_WATCHER.add(watchers.size());
+                break;
+
+            case NodeDeleted:
+                ServerMetrics.getMetrics().NODE_DELETED_WATCHER.add(watchers.size());
+                break;
+
+            case NodeDataChanged:
+                ServerMetrics.getMetrics().NODE_CHANGED_WATCHER.add(watchers.size());
+                break;
+
+            case NodeChildrenChanged:
+                ServerMetrics.getMetrics().NODE_CHILDREN_WATCHER.add(watchers.size());
+                break;
+            default:
+                // Other types not logged.
+                break;
+        }
+
+        return new WatcherOrBitSet(watchers);
+    }
+
+    @Override
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java:1-56 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.zookeeper.server.watch;
+
+import java.io.PrintWriter;
+import java.util.BitSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.Watcher.Event.EventType;
+import org.apache.zookeeper.Watcher.Event.KeeperState;
+import org.apache.zookeeper.data.ACL;
+import org.apache.zookeeper.server.ServerCnxn;
+import org.apache.zookeeper.server.ServerMetrics;
+import org.apache.zookeeper.server.ServerWatcher;
+import org.apache.zookeeper.server.util.BitHashSet;
+import org.apache.zookeeper.server.util.BitMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Optimized in memory and time complexity, compared to WatchManager, both the
+ * memory consumption and time complexity improved a lot, but it cannot
+ * efficiently remove the watcher when the session or socket is closed, for
+ * majority use case this is not a problem.
+ *
+ * Changed made compared to WatchManager:
+ *
+ * - Use HashSet and BitSet to store the watchers to find a balance between
+ *   memory usage and time complexity
+ * - Use ReadWriteLock instead of synchronized to reduce lock retention
+ * - Lazily clean up the closed watchers
+ */
+
+===== zookeeper-server/src/main/java/org/apache/zookeeper/server/watch/WatchManagerOptimized.java:205-251 =====
+    }
+
+    @Override
+    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl) {
+        return triggerWatch(path, type, zxid, acl, null);
+    }
+
+    @Override
+    public WatcherOrBitSet triggerWatch(String path, EventType type, long zxid, List<ACL> acl, WatcherOrBitSet suppress) {
+        WatchedEvent e = new WatchedEvent(type, KeeperState.SyncConnected, path, zxid);
+
+        BitHashSet watchers = remove(path);
+        if (watchers == null) {
+            return null;
+        }
+
+        int triggeredWatches = 0;
+
+        // Avoid race condition between dead watcher cleaner in
+        // WatcherCleaner and iterating here
+        synchronized (watchers) {
+            for (Integer wBit : watchers) {
+                if (suppress != null && suppress.contains(wBit)) {
+                    continue;
+                }
+
+                Watcher w = watcherBitIdMap.get(wBit);
+
+                // skip dead watcher
+                if (w == null || isDeadWatcher(w)) {
+                    continue;
+                }
+
+                if (w instanceof ServerWatcher) {
+                    ((ServerWatcher) w).process(e, acl);
+                } else {
+                    w.process(e);
+                }
+                triggeredWatches++;
+            }
+        }
+
+        updateMetrics(type, triggeredWatches);
+        return new WatcherOrBitSet(watchers);
+    }
+
+    @Override

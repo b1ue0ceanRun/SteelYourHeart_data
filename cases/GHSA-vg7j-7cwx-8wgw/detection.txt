@@ -1,0 +1,366 @@
+Determine whether the following code contains an exploitable NoSQL injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== lib/cast.js:35-35 =====
+module.exports = function cast(schema, obj, options, context) {
+
+===== lib/cast.js:60-95 =====
+  while (i--) {
+    path = paths[i];
+    val = obj[path];
+
+    if (path === '$or' || path === '$nor' || path === '$and') {
+      if (!Array.isArray(val)) {
+        throw new CastError('Array', val, path);
+      }
+      for (let k = val.length - 1; k >= 0; k--) {
+        if (val[k] == null || typeof val[k] !== 'object') {
+          throw new CastError('Object', val[k], path + '.' + k);
+        }
+
+        const beforeCastKeysLength = Object.keys(val[k]).length;
+        val[k] = cast(schema, val[k], options, context);
+        if (Object.keys(val[k]).length === 0 && beforeCastKeysLength !== 0) {
+          val.splice(k, 1);
+        }
+      }
+
+      // delete empty: {$or: []} -> {}
+      if (val.length === 0) {
+        delete obj[path];
+      }
+    } else if (path === '$where') {
+      type = typeof val;
+
+      if (type !== 'string' && type !== 'function') {
+        throw new Error('Must have a string or function for $where');
+      }
+
+      if (type === 'function') {
+        obj[path] = val.toString();
+      }
+
+      continue;
+
+===== lib/helpers/populate/assignVals.js:243-309 =====
+
+function valueFilter(val, assignmentOpts, populateOptions, allIds) {
+  const userSpecifiedTransform = typeof populateOptions.transform === 'function';
+  const transform = userSpecifiedTransform ? populateOptions.transform : v => v;
+  if (Array.isArray(val)) {
+    // find logic
+    const ret = [];
+    const numValues = val.length;
+    for (let i = 0; i < numValues; ++i) {
+      let subdoc = val[i];
+      const _allIds = Array.isArray(allIds) ? allIds[i] : allIds;
+      if (!isPopulatedObject(subdoc) && (!populateOptions.retainNullValues || subdoc != null) && !userSpecifiedTransform) {
+        continue;
+      } else if (!populateOptions.retainNullValues && subdoc == null) {
+        continue;
+      } else if (userSpecifiedTransform) {
+        subdoc = transform(isPopulatedObject(subdoc) ? subdoc : null, _allIds);
+      }
+      maybeRemoveId(subdoc, assignmentOpts);
+      ret.push(subdoc);
+      if (assignmentOpts.originalLimit &&
+          ret.length >= assignmentOpts.originalLimit) {
+        break;
+      }
+    }
+
+    const rLen = ret.length;
+    // Since we don't want to have to create a new mongoosearray, make sure to
+    // modify the array in place
+    while (val.length > rLen) {
+      Array.prototype.pop.apply(val, []);
+    }
+    let i = 0;
+    if (utils.isMongooseArray(val)) {
+      for (i = 0; i < rLen; ++i) {
+        val.set(i, ret[i], true);
+      }
+    } else {
+      for (i = 0; i < rLen; ++i) {
+        val[i] = ret[i];
+      }
+    }
+    return val;
+  }
+
+  // findOne
+  if (isPopulatedObject(val) || utils.isPOJO(val)) {
+    maybeRemoveId(val, assignmentOpts);
+    return transform(val, allIds);
+  }
+  if (val instanceof Map) {
+    return val;
+  }
+
+  if (populateOptions.justOne === false) {
+    return [];
+  }
+
+  return val == null ? transform(val, allIds) : transform(null, allIds);
+}
+
+/**
+ * Remove _id from `subdoc` if user specified "lean" query option
+ * @param {Document} subdoc
+ * @param {Object} assignmentOpts
+ * @api private
+ */
+
+===== lib/helpers/populate/assignVals.js:328-337 =====
+function isPopulatedObject(obj) {
+  if (obj == null) {
+    return false;
+  }
+
+  return Array.isArray(obj) ||
+    obj.$isMongooseMap ||
+    obj.$__ != null ||
+    leanPopulateMap.has(obj);
+}
+
+===== lib/helpers/populate/createPopulateQueryFilter.js:8-16 =====
+module.exports = function createPopulateQueryFilter(ids, _match, _foreignField, model, skipInvalidIds) {
+  const match = _formatMatch(_match);
+
+  if (_foreignField.size === 1) {
+    const foreignField = Array.from(_foreignField)[0];
+    const foreignSchemaType = model.schema.path(foreignField);
+    if (foreignField !== '_id' || !match['_id']) {
+      ids = _filterInvalidIds(ids, foreignSchemaType, skipInvalidIds);
+      match[foreignField] = trusted({ $in: ids });
+
+===== lib/helpers/populate/createPopulateQueryFilter.js:55-56 =====
+  return match;
+};
+
+===== lib/helpers/populate/createPopulateQueryFilter.js:89-97 =====
+function _formatMatch(match) {
+  if (Array.isArray(match)) {
+    if (match.length > 1) {
+      return { $or: [].concat(match.map(m => Object.assign({}, m))) };
+    }
+    return Object.assign({}, match[0]);
+  }
+  return Object.assign({}, match);
+}
+
+===== lib/helpers/populate/getModelsMapForPopulate.js:175-203 =====
+
+    const id = String(utils.getValue(foreignField, doc));
+    options._docs[id] = Array.isArray(ret) ? ret.slice() : ret;
+
+    let match = get(options, 'match', null);
+
+    const hasMatchFunction = typeof match === 'function';
+    if (hasMatchFunction) {
+      match = match.call(doc, doc);
+    }
+    if (Array.isArray(match)) {
+      for (const item of match) {
+        if (item != null && item.$where) {
+          throw new MongooseError('Cannot use $where filter with populate() match');
+        }
+      }
+    } else if (match != null && match.$where != null) {
+      throw new MongooseError('Cannot use $where filter with populate() match');
+    }
+    data.match = match;
+    data.hasMatchFunction = hasMatchFunction;
+    data.isRefPath = isRefPath;
+    data.modelNamesInOrder = modelNamesInOrder;
+
+    if (isRefPath) {
+      const embeddedDiscriminatorModelNames = _findRefPathForDiscriminators(doc,
+        modelSchema, data, options, normalizedRefPath, ret);
+
+      modelNames = embeddedDiscriminatorModelNames || modelNames;
+
+===== lib/helpers/populate/getModelsMapForPopulate.js:462-491 =====
+      }
+
+      localField = localField[0];
+      foreignField = foreignField[0];
+    }
+    data.localField = localField;
+    data.foreignField = foreignField;
+    data.match = match;
+    data.hasMatchFunction = hasMatchFunction;
+
+    if (Array.isArray(match)) {
+      for (const item of match) {
+        if (item != null && item.$where) {
+          throw new MongooseError('Cannot use $where filter with populate() match');
+        }
+      }
+    } else if (match != null && match.$where != null) {
+      throw new MongooseError('Cannot use $where filter with populate() match');
+    }
+
+    // Get local fields
+    const ret = _getLocalFieldValues(doc, localField, model, options, virtual);
+
+    try {
+      addModelNamesToMap(model, map, available, modelNames, options, data, ret, doc);
+    } catch (err) {
+      return err;
+    }
+  }
+
+
+===== lib/helpers/populate/getModelsMapForPopulate.js:499-511 =====
+function addModelNamesToMap(model, map, available, modelNames, options, data, ret, doc, schemaOptions, unpopulatedValue) {
+  // `PopulateOptions#connection`: if the model is passed as a string, the
+  // connection matters because different connections have different models.
+  const connection = options.connection != null ? options.connection : model.db;
+
+  unpopulatedValue = unpopulatedValue === void 0 ? ret : unpopulatedValue;
+  if (Array.isArray(unpopulatedValue)) {
+    unpopulatedValue = utils.cloneArrays(unpopulatedValue);
+  }
+
+  if (modelNames == null) {
+    return;
+  }
+
+===== lib/helpers/populate/getModelsMapForPopulate.js:548-578 =====
+    if (!available[modelName] || perDocumentLimit != null) {
+      const currentOptions = {
+        model: Model
+      };
+      if (data.isVirtual && get(data.virtual, 'options.options')) {
+        currentOptions.options = utils.clone(data.virtual.options.options);
+      } else if (schemaOptions != null) {
+        currentOptions.options = Object.assign({}, schemaOptions);
+      }
+      utils.merge(currentOptions, options);
+
+      // Used internally for checking what model was used to populate this
+      // path.
+      options[populateModelSymbol] = Model;
+      available[modelName] = {
+        model: Model,
+        options: currentOptions,
+        match: data.hasMatchFunction ? [data.match] : data.match,
+        docs: [doc],
+        ids: [ids],
+        allIds: [ret],
+        unpopulatedValues: [unpopulatedValue],
+        localField: new Set([data.localField]),
+        foreignField: new Set([data.foreignField]),
+        justOne: data.justOne,
+        isVirtual: data.isVirtual,
+        virtual: data.virtual,
+        count: data.count,
+        [populateModelSymbol]: Model
+      };
+      map.push(available[modelName]);
+
+===== lib/model.js:4878-4885 =====
+  const modelsMap = getModelsMapForPopulate(model, docs, populateOptions);
+
+  if (modelsMap instanceof MongooseError) {
+    return immediate(function() {
+      callback(modelsMap);
+    });
+  }
+  const len = modelsMap.length;
+
+===== lib/model.js:4896-4900 =====
+  for (let i = 0; i < len; ++i) {
+    const mod = modelsMap[i];
+    let select = mod.options.select;
+    let ids = utils.array.flatten(mod.ids, flatten);
+    ids = utils.array.unique(ids);
+
+===== lib/model.js:4929-4934 =====
+    hasOne = true;
+    if (typeof populateOptions.foreignField === 'string') {
+      mod.foreignField.clear();
+      mod.foreignField.add(populateOptions.foreignField);
+    }
+    const match = createPopulateQueryFilter(ids, mod.match, mod.foreignField, mod.model, mod.options.skipInvalidIds);
+
+===== lib/model.js:4953-4953 =====
+    params.push([mod, match, select, assignmentOpts, _next]);
+
+===== lib/model.js:4971-4973 =====
+  for (const arr of params) {
+    _execPopulateQuery.apply(null, arr);
+  }
+
+===== lib/model.js:5017-5035 =====
+function _execPopulateQuery(mod, match, select, assignmentOpts, callback) {
+  let subPopulate = utils.clone(mod.options.populate);
+  const queryOptions = Object.assign({
+    skip: mod.options.skip,
+    limit: mod.options.limit,
+    perDocumentLimit: mod.options.perDocumentLimit
+  }, mod.options.options);
+
+  if (mod.count) {
+    delete queryOptions.skip;
+  }
+
+  if (queryOptions.perDocumentLimit != null) {
+    queryOptions.limit = queryOptions.perDocumentLimit;
+    delete queryOptions.perDocumentLimit;
+  } else if (queryOptions.limit != null) {
+    queryOptions.limit = queryOptions.limit * mod.ids.length;
+  }
+  const query = mod.model.find(match, select, queryOptions);
+
+===== lib/query.js:2214-2234 =====
+Query.prototype._castConditions = function() {
+  let sanitizeFilterOpt = undefined;
+  if (this.model != null && utils.hasUserDefinedProperty(this.model.db.options, 'sanitizeFilter')) {
+    sanitizeFilterOpt = this.model.db.options.sanitizeFilter;
+  } else if (this.model != null && utils.hasUserDefinedProperty(this.model.base.options, 'sanitizeFilter')) {
+    sanitizeFilterOpt = this.model.base.options.sanitizeFilter;
+  } else {
+    sanitizeFilterOpt = this._mongooseOptions.sanitizeFilter;
+  }
+
+  if (sanitizeFilterOpt) {
+    sanitizeFilter(this._conditions);
+  }
+
+  try {
+    this.cast(this.model);
+    this._unsetCastError();
+  } catch (err) {
+    this.error(err);
+  }
+};
+
+===== lib/query.js:2255-2256 =====
+Query.prototype._find = wrapThunk(function(callback) {
+  this._castConditions();
+
+===== lib/query.js:5329-5351 =====
+Query.prototype.cast = function(model, obj) {
+  obj || (obj = this._conditions);
+
+  model = model || this.model;
+  const discriminatorKey = model.schema.options.discriminatorKey;
+  if (obj != null &&
+      obj.hasOwnProperty(discriminatorKey)) {
+    model = getDiscriminatorByValue(model.discriminators, obj[discriminatorKey]) || model;
+  }
+
+  const opts = { upsert: this.options && this.options.upsert };
+  if (this.options) {
+    if ('strict' in this.options) {
+      opts.strict = this.options.strict;
+      opts.strictQuery = opts.strict;
+    }
+    if ('strictQuery' in this.options) {
+      opts.strictQuery = this.options.strictQuery;
+    }
+  }
+
+  try {
+    return cast(model.schema, obj, opts, this);

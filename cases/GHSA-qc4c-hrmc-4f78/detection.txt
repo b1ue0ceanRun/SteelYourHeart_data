@@ -1,0 +1,510 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== modules/documents-files.php:1-253 =====
+<?php
+/**
+ ***********************************************************************************************
+ * Show content of the documents module and handle the navigation
+ *
+ * @copyright The Admidio Team
+ * @see https://www.admidio.org/
+ * @license https://www.gnu.org/licenses/gpl-2.0.html GNU General Public License v2.0 only
+ *
+ * Parameters:
+ *
+ * mode : list          - Show all documents and files of the current folder
+ *     new_folder       - Show form to create a new folder
+ *     new_folder_save  - Save the data of the new folder form
+ *     folder_rename    - Show form to edit the current folder or create a new folder
+ *     folder_rename_save - Save the data of the folder edit form
+ *     folder_delete    - Delete the selected folder with all files and subfolders
+ *     file_rename      - Show form to edit the current folder or create a new folder
+ *     file_rename_save - Save the data of the file edit form
+ *     move             - Move a file or folder to another folder
+ *     move_save        - Move a file or folder to another folder
+ *     permissions      - Show form to set the permissions of the current folder
+ *     permissions_save - Save the data of the permissions form
+ *     add              - Add unmanaged file or folder to database
+ *     download         - Download a file
+ * folder_uuid        : UUID of the folder that should be shown, edited or saved
+ * file_uuid          : UUID of the file that should be edited
+ * name               : Name of un unmanaged file or folder that should be added to the database
+ * view               : Could be set in **download+* mode. If set to true, then the file output will directly be shown in the browser.
+ ***********************************************************************************************
+ */
+
+use Admidio\Documents\Entity\File;
+use Admidio\Documents\Entity\Folder;
+use Admidio\Documents\Service\DocumentsService;
+use Admidio\Infrastructure\Exception;
+use Admidio\Infrastructure\Utils\SecurityUtils;
+use Admidio\UI\Presenter\DocumentsPresenter;
+
+try {
+    require_once(__DIR__ . '/../system/common.php');
+
+    // Initialize and check the parameters
+    $getMode = admFuncVariableIsValid($_GET, 'mode', 'string',
+        array(
+            'defaultValue' => 'list',
+            'validValues' => array(
+                'list',
+                'new_folder',
+                'new_folder_save',
+                'folder_rename',
+                'folder_rename_save',
+                'folder_delete',
+                'file_rename',
+                'file_rename_save',
+                'file_delete',
+                'move',
+                'move_save',
+                'permissions',
+                'permissions_save',
+                'add',
+                'download')
+        )
+    );
+    $getFolderUUID = admFuncVariableIsValid($_GET, 'folder_uuid', 'uuid',
+        array(
+            'requireValue' => !in_array($getMode, array('list', 'file_delete', 'download'))
+        )
+    );
+    $getFileUUID = admFuncVariableIsValid($_GET, 'file_uuid', 'uuid');
+
+    // Check if the module is activated
+    if ($gSettingsManager->getInt('documents_files_module_enabled') === 0) {
+        throw new Exception('SYS_MODULE_DISABLED');
+    } elseif ($gSettingsManager->getInt('documents_files_module_enabled') === 2 && !$gValidLogin) {
+        throw new Exception('SYS_NO_RIGHTS');
+    }
+
+    if ($getMode != 'list') {
+        // check the rights of the current folder
+        // user must be administrator or must have the right to upload files
+        $folder = new Folder($gDb);
+        $folder->getFolderForDownload($getFolderUUID);
+
+        if (!$folder->hasUploadRight()) {
+            $gMessage->show($gL10n->get('SYS_NO_RIGHTS'));
+            // => EXIT
+        }
+    }
+
+    switch ($getMode) {
+        case 'list':
+            // create an HTML page object
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createList();
+            if ($getFolderUUID !== '') {
+                $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            } else {
+                $gNavigation->addStartUrl(CURRENT_URL, $page->getHeadline(), 'bi-file-earmark-arrow-down-fill');
+            }
+            $page->show();
+            break;
+
+        case 'new_folder':
+            // create an HTML page object
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createFolderNewForm();
+            $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            $page->show();
+            break;
+
+        case 'new_folder_save':
+            $documentsService = new DocumentsService($gDb, $getFolderUUID);
+            $documentsService->saveNewFolder();
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'folder_rename':
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createFolderRenameForm();
+            $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            $page->show();
+            break;
+
+        case 'folder_rename_save':
+            $documentsService = new DocumentsService($gDb, $getFolderUUID);
+            $documentsService->renameFolder();
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'folder_delete':
+            if ($getFolderUUID === '') {
+                // the uuid of the current folder must be set
+                throw new Exception('SYS_INVALID_PAGE_VIEW');
+            } else {
+                SecurityUtils::validateCsrfToken($_POST['adm_csrf_token']);
+
+                $folder = new Folder($gDb);
+                $folder->getFolderForDownload($getFolderUUID);
+
+                $folder->delete();
+                echo json_encode(array('status' => 'success'));
+            }
+            break;
+
+        case 'file_rename':
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createFileRenameForm($getFileUUID);
+            $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            $page->show();
+            break;
+
+        case 'file_rename_save':
+            $documentsService = new DocumentsService($gDb, $getFolderUUID);
+            $documentsService->renameFile($getFileUUID);
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'file_delete':
+            if ($getFileUUID === '') {
+                // if no file id was set then show error
+                throw new Exception('SYS_INVALID_PAGE_VIEW');
+            } else {
+                SecurityUtils::validateCsrfToken($_POST['adm_csrf_token']);
+
+                $file = new File($gDb);
+                $file->getFileForDownload($getFileUUID);
+
+                $file->delete();
+                echo json_encode(array('status' => 'success'));
+            }
+            break;
+
+        case 'move':
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createFolderFileMoveForm($getFileUUID);
+            $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            $page->show();
+            break;
+
+        case 'move_save':
+            // check form field input and sanitized it from malicious content
+            $documentsFilesMoveForm = $gCurrentSession->getFormObject($_POST['adm_csrf_token']);
+            $formValues = $documentsFilesMoveForm->validate($_POST);
+
+            if ($getFileUUID !== '') {
+                $file = new File($gDb);
+                $file->readDataByUuid($getFileUUID);
+                $file->moveToFolder($formValues['adm_destination_folder_uuid']);
+            } else {
+                $folder = new Folder($gDb);
+                $folder->readDataByUuid($getFolderUUID);
+                $folder->moveToFolder($formValues['adm_destination_folder_uuid']);
+            }
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'permissions':
+            $page = new DocumentsPresenter($getFolderUUID);
+            $page->createFolderPermissionsForm();
+            $gNavigation->addUrl(CURRENT_URL, $page->getHeadline());
+            $page->show();
+            break;
+
+        case 'permissions_save':
+            $documentsService = new DocumentsService($gDb, $getFolderUUID);
+            $documentsService->savePermissions();
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'add':
+            $getName = admFuncVariableIsValid($_GET, 'name', 'string');
+
+            // only users with download administration rights should set new roles rights
+            if (!$gCurrentUser->isAdministratorDocumentsFiles()) {
+                throw new Exception('SYS_NO_RIGHTS');
+            }
+
+            // add the file or folder recursively to the database
+            $folder = new Folder($gDb);
+            $folder->readDataByUuid($getFolderUUID);
+            $folder->addFolderOrFileToDatabase($getName);
+
+            // back to the previous page
+            $gNavigation->addUrl(CURRENT_URL);
+            admRedirect(ADMIDIO_URL . FOLDER_SYSTEM . '/back.php');
+            // => EXIT
+            break;
+
+        case 'download':
+            $getView = admFuncVariableIsValid($_GET, 'view', 'bool', array('defaultValue' => false));
+
+            $documentsService = new DocumentsService($gDb);
+            $documentsService->downloadFile($getFileUUID, $getView);
+            break;
+    }
+} catch (Throwable $e) {
+    if ($e->getMessage() === 'LOGIN') {
+        require_once(ADMIDIO_PATH . FOLDER_SYSTEM . '/login_valid.php');
+    } else {
+        handleException($e, in_array($getMode, array('new_folder_save', 'folder_rename_save', 'folder_delete', 'file_rename_save', 'file_delete', 'move_save', 'permissions_save')));
+    }
+}
+
+===== src/Documents/Entity/File.php:33-76 =====
+    public function __construct(Database $database, int $filId = 0)
+    {
+        // read also data of assigned folder
+        $this->connectAdditionalTable(TBL_FOLDERS, 'fol_id', 'fil_fol_id');
+
+        parent::__construct($database, TBL_FILES, 'fil', $filId);
+    }
+
+    /**
+     * Check if the file extension of the current file format is allowed for upload and the
+     * documents and files module.
+     * @return bool Return true if the file extension is allowed to be used within Admidio.
+     * @throws Exception
+     */
+    public function allowedFileExtension(): bool
+    {
+        return FileSystemUtils::allowedFileExtension($this->getValue('fil_name', 'database'));
+    }
+
+    /**
+     * Deletes the selected record of the table and the associated file in the file system.
+     * After that the class will be initialized.
+     * @return bool **true** if no error occurred
+     * @throws Exception
+     */
+    public function delete(): bool
+    {
+        global $gLogger;
+
+        try {
+            FileSystemUtils::deleteFileIfExists($this->getFullFilePath());
+        } catch (\RuntimeException $exception) {
+            $gLogger->error('Could not delete file!', array('filePath' => $this->getFullFilePath()));
+            // TODO
+        }
+
+        // Even if delete won't work, return true, so that the entry of the DB disappears
+        return parent::delete();
+    }
+
+    /**
+     * Gets the absolute path of the folder (with folder-name)
+     * @return string Returns the folder path of the current file.
+     * @throws Exception
+
+===== src/Documents/Entity/File.php:112-148 =====
+    public function getFileForDownload(string $fileUuid): bool
+    {
+        global $gCurrentUser;
+
+        $this->readDataByUuid($fileUuid);
+
+        // Check if a dataset is found
+        if ((int)$this->getValue('fil_id') === 0) {
+            throw new Exception('SYS_INVALID_PAGE_VIEW');
+        }
+
+        // If current user has download-admin-rights => allow
+        if ($gCurrentUser->isAdministratorDocumentsFiles()) {
+            return true;
+        }
+
+        // If file is locked (and no download-admin-rights) => throw exception
+        if ($this->getValue('fil_locked')) {
+            $this->clear();
+            throw new Exception('SYS_FOLDER_NO_RIGHTS');
+        }
+
+        // If folder is public (and file is not locked) => allow
+        if ($this->getValue('fol_public')) {
+            return true;
+        }
+
+        // check if user has a membership in a role that is assigned to the current folder
+        $folderViewRolesObject = new RolesRights($this->db, 'folder_view', (int)$this->getValue('fol_id'));
+
+        if ($folderViewRolesObject->hasRight($gCurrentUser->getRoleMemberships())) {
+            return true;
+        }
+
+        $this->clear();
+        throw new Exception('SYS_FOLDER_NO_RIGHTS');
+    }
+
+===== src/Documents/Entity/Folder.php:408-485 =====
+    public function getFolderForDownload(string $folderUuid): bool
+    {
+        global $gCurrentUser, $gCurrentOrgId, $gValidLogin;
+
+        if ($folderUuid !== '') {
+            // get folder of the parameter
+            $condition = ' fol_uuid   = ? -- $folderUuid
+                       AND fol_type = \'DOCUMENTS\' ';
+            $queryParams = array($folderUuid);
+        } else {
+            // get first folder of current organization
+            $condition = ' fol_fol_id_parent IS NULL
+                       AND fol_org_id = ? -- $gCurrentOrgId
+                       AND fol_type   = \'DOCUMENTS\' ';
+            $queryParams = array($gCurrentOrgId);
+        }
+        $this->readData($condition, $queryParams);
+
+        // Check if a dataset is found
+        if ((int)$this->getValue('fol_id') === 0) {
+            throw new Exception('SYS_FOLDER_NOT_FOUND', array($folderUuid));
+        }
+
+        // If the current user has download-admin-rights => allow
+        if ($gCurrentUser->isAdministratorDocumentsFiles()) {
+            return true;
+        }
+
+        // If the folder is public (and the file is not locked) => allow
+        if ($this->getValue('fol_public') && !$this->getValue('fol_locked')) {
+            return true;
+        }
+
+        // check if the user has a membership in a role that is assigned to the current folder
+        if ($this->folderViewRolesObject->hasRight($gCurrentUser->getRoleMemberships())
+            && !$this->getValue('fol_locked')) {
+            return true;
+        }
+
+        $this->clear();
+        if ($gValidLogin) {
+            throw new Exception('SYS_FOLDER_NO_RIGHTS');
+        } else {
+            if ($folderUuid !== '') {
+                throw new Exception('LOGIN');
+            } else {
+                throw new Exception('SYS_FOLDER_NO_FILES_VISITOR');
+            }
+        }
+    }
+
+    /**
+     * Create a unique folder name for the root folder of the download module that contains
+     * the shortname of the current organization.
+     * @param string $type The folder type of which the root should be determined.
+     *                                      If no type is set, then **documents** will be set.
+     * @param string $organizationShortname The shortname of the organization for which the folder name should be returned
+     *                                      If no shortname is set, then a shortname of the current organization will be set.
+     * @return string Returns the root folder name for the download module.
+     * @throws Exception
+     */
+    public static function getRootFolderName(string $type = 'documents', string $organizationShortname = ''): string
+    {
+        global $gCurrentOrganization;
+
+        if ($organizationShortname === '') {
+            $organizationShortname = $gCurrentOrganization->getValue('org_shortname');
+        }
+
+        $organizationShortname = FileSystemUtils::getSanitizedPathEntry($organizationShortname);
+
+        return StringUtils::strToLower($type) . '_' . strtolower($organizationShortname);
+    }
+
+    /**
+     * Returns an array with all role IDs that have the right to view the folder.
+     * @return array<int,int> Returns an array with all role ids that have the right to view the folder.
+     */
+
+===== src/Documents/Entity/Folder.php:618-640 =====
+     * Checks if the current user has the right to upload files to the current folder.
+     * @return bool Return **true** if the user has the right to upload files
+     * @throws Exception
+     */
+    public function hasUploadRight(): bool
+    {
+        global $gCurrentUser;
+
+        return $this->folderUploadRolesObject->hasRight($gCurrentUser->getRoleMemberships()) || $gCurrentUser->isAdministratorDocumentsFiles();
+    }
+
+    /**
+     * Checks if the current user has the right to view files of the current folder.
+     * @return bool Return **true** if the user has the right to view files
+     * @throws Exception
+     */
+    public function hasViewRight(): bool
+    {
+        global $gCurrentUser;
+
+        return $this->folderViewRolesObject->hasRight($gCurrentUser->getRoleMemberships()) || $gCurrentUser->isAdministratorDocumentsFiles();
+    }
+
+
+===== src/Documents/Entity/Folder.php:693-704 =====
+    protected function readData(string $sqlWhereCondition, array $queryParams = array()): bool
+    {
+        if (parent::readData($sqlWhereCondition, $queryParams)) {
+            $folId = (int)$this->getValue('fol_id');
+            $this->folderViewRolesObject = new RolesRights($this->db, 'folder_view', $folId);
+            $this->folderUploadRolesObject = new RolesRights($this->db, 'folder_upload', $folId);
+
+            return true;
+        }
+
+        return false;
+    }
+
+===== src/Roles/Entity/RolesRights.php:67-75 =====
+    public function __construct(Database $database, string $rolesRightName, int $objectId)
+    {
+        parent::__construct($database, TBL_ROLES_RIGHTS, 'ror');
+
+        $this->rolesRightName = $rolesRightName;
+        $this->objectId = $objectId;
+
+        $this->readDataByColumns(array('ror_name_intern' => $rolesRightName));
+    }
+
+===== src/Roles/Entity/RolesRights.php:136-172 =====
+    {
+        return $this->rolesIds;
+    }
+
+    /**
+     * Get all names of the roles that where assigned to the current roles right and the selected object.
+     * @return array<int,string> Returns an array with all roles names
+     * @throws Exception
+     */
+    public function getRolesNames(): array
+    {
+        $arrRolesNames = array();
+
+        if (count($this->rolesIds) > 0) {
+            $sql = 'SELECT rol_name
+                      FROM '.TBL_ROLES.'
+                     WHERE rol_id IN ('.Database::getQmForValues($this->rolesIds).') ';
+            $rolesStatement = $this->db->queryPrepared($sql, $this->rolesIds);
+
+            while ($rowRole = $rolesStatement->fetch()) {
+                $arrRolesNames[] = $rowRole['rol_name'];
+            }
+        }
+
+        return $arrRolesNames;
+    }
+
+    /**
+     * Check if one of the assigned roles is also a role of the current object.
+     * Method will return true if at least one role was found.
+     * @param array<int,int> $assignedRoles Array with all assigned roles of the user whose rights should be checked
+     * @return bool Return **true** if at least one role of the assigned roles exists at the current object.
+     */
+    public function hasRight(array $assignedRoles): bool
+    {
+        return count($assignedRoles) > 0 && count(array_intersect($this->rolesIds, $assignedRoles)) > 0;
+    }

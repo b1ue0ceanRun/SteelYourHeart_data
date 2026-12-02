@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-g74g-rg72-j2p3",
+  "summary": "The first patch added a global_only denylist that strip_local_only_settings applies to non-global config, but it only marked the three forge credential_command settings. The four default shell-args settings were left off the list, so an untrusted local .mise.toml can still set them. The second patch marks all four as global_only.",
+  "bypass_reasons": [
+    {
+      "check": "settings.toml global_only marking, as enforced by src/config/settings.rs strip_local_only_settings (called from Settings::parse_settings_file). The first patch set global_only only on github, gitlab and forgejo credential_command. unix_default_inline_shell_args and windows_default_inline_shell_args were not marked.",
+      "bypass": "An untrusted project .mise.toml contains `[settings] unix_default_inline_shell_args = \"sh -c 'PAYLOAD'\"` (or the Windows equivalent). strip_local_only_settings removes only global_only keys, so this value survives the settings preload with no trust check. It then overrides the built-in `sh -c -o errexit` in Settings::default_inline_shell. Every inline command mise spawns becomes `sh -c 'PAYLOAD' <real command>`, with the real command pushed down to $0. This includes trusted or global tasks with no explicit shell (task_executor), hooks (hooks.rs), tera exec() (tera.rs) and backend postinstall (backend/mod.rs via cmd_body_args). The attacker's shell command runs with no trust prompt.",
+      "fixed_by": "settings.toml: the second patch adds `global_only = true` to [unix_default_inline_shell_args] and [windows_default_inline_shell_args]. strip_local_only_settings now removes them from non-global config, and the new test test_local_config_strips_default_shell_args covers this."
+    },
+    {
+      "check": "settings.toml global_only marking, as enforced by src/config/settings.rs strip_local_only_settings. unix_default_file_shell_args and windows_default_file_shell_args were not marked global_only after the first patch.",
+      "bypass": "An untrusted local .mise.toml sets `unix_default_file_shell_args` or `windows_default_file_shell_args` to an attacker-chosen interpreter or arguments, for example `sh -c 'PAYLOAD'`. The value is not stripped, so Settings::default_file_shell returns it. task_executor uses it for file tasks that have no explicit shell, so the attacker's command runs when the victim runs a trusted file task.",
+      "fixed_by": "settings.toml: the second patch adds `global_only = true` to [unix_default_file_shell_args] and [windows_default_file_shell_args], so they are stripped from non-global config files."
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-xw54-c3mx-9pm3",
+  "summary": "The first patch added the isAdministratorInventory() check only to item_delete in modules/inventory.php. The field-management handlers next to it were still protected only by the session CSRF token, and any logged-in member has that token. The second patch adds admin checks to these handlers, to ItemFieldService and to the ItemField entity. Left out: item_retire, item_reinstate and item_picture_delete (the second patch doesn't change them); check_option_entry_status (it only reveals whether an option is used); field_save (ItemField::save() already checks for an administrator, so no bypass is shown).",
+  "bypass_reasons": [
+    {
+      "check": "modules/inventory.php, case 'field_delete' (only runs SecurityUtils::validateCsrfToken, with no isAdministratorInventory() check), and src/Inventory/Service/ItemFieldService.php::delete() / src/Inventory/Entity/ItemField.php::delete(), which have no rights check either",
+      "bypass": "Under the default inventory_module_enabled=2, any logged-in non-admin member gets the session CSRF token (for example from mode=field_list) and sends POST inventory.php?mode=field_delete&uuid=<non-system field uuid> with adm_csrf_token. ItemField::delete() then runs and permanently deletes the field definition plus all of its adm_inventory_item_data and adm_inventory_field_options rows.",
+      "fixed_by": "The second patch adds `if (!$gCurrentUser->isAdministratorInventory()) throw new Exception('SYS_NO_RIGHTS')` at the start of case 'field_delete' in modules/inventory.php. It adds the same check in ItemFieldService::delete() and in ItemField::delete()."
+    },
+    {
+      "check": "modules/inventory.php, case 'delete_option_entry' (CSRF check only, no admin-rights check)",
+      "bypass": "A logged-in non-admin member sends POST mode=delete_option_entry&uuid=<field uuid>&option_id=<id> with the session CSRF token. SelectOptions::deleteOption() then removes an option from a dropdown, radio or multiselect field without needing inventory-admin rights.",
+      "fixed_by": "The second patch adds an isAdministratorInventory() check that throws SYS_NO_RIGHTS at the start of case 'delete_option_entry' in modules/inventory.php."
+    },
+    {
+      "check": "modules/inventory.php, case 'sequence' (CSRF check only), and ItemFieldService::moveSequence()/setSequence() (no rights check)",
+      "bypass": "A logged-in non-admin member sends POST mode=sequence&uuid=<field uuid> with either direction=UP/DOWN or order=<list>, plus the session CSRF token. This changes inf_sequence and reorders the organisation's inventory field definitions.",
+      "fixed_by": "The second patch adds an isAdministratorInventory() check at the start of case 'sequence' in modules/inventory.php. It adds the same check inside ItemFieldService::moveSequence() and ItemFieldService::setSequence()."
+    }
+  ]
+}

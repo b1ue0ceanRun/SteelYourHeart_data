@@ -1,0 +1,31 @@
+{
+  "id": "GHSA-x2gq-fcjj-cxqr",
+  "summary": "The first patch runs util.IsForbiddenAbsPath only inside resolvePath, so it checks only the root path the caller passes in. Recursive operations (grep, copy, unzip, delete, rename, list, find) never check the descendant paths they reach. The second patch adds per-path authorization (authorizePath, authorizeFinalPath, authorizeSubtree, authorizeCopyTree, authorizeArchiveEntry) for each of these operations.",
+  "bypass_reasons": [
+    {
+      "check": "kernel/mcp/tools/file.go fileGrep: only the root goes through resolvePath/IsForbiddenAbsPath. It then calls gulu.File.Grep, which opens every descendant file without checking it.",
+      "bypass": "Call file.grep with an allowed parent directory as the path (for example \"conf\", \"data\" or \"data/snippets\") and a pattern such as \".*\". The search walks into non-hidden protected files such as conf/conf.json, data/snippets/conf.json and data/templates/* and returns their lines (credentials, tokens). grep counts as a safe action, so the user is never asked to confirm it.",
+      "fixed_by": "kernel/mcp/tools/file.go: fileGrep now calls the new grepGuarded/grepGuardedFile instead of gulu.File.Grep. grepGuarded calls authorizeFinalPath on every file before opening it and silently skips any that fail. A single-file root is also checked."
+    },
+    {
+      "check": "kernel/mcp/tools/file.go fileCopy: only srcAbs and dstAbs are checked with resolvePath. copyPath then copies the whole directory tree without checking each entry.",
+      "bypass": "Call file.copy with src=\"conf\" (or \"data/.siyuan\" or another allowed parent of a protected file) and dst set to an ordinary path such as \"tmp/x\". The protected files (conf.json, publishAccess.json and so on) get copied to unprotected paths, and file.read then returns their contents. The confirmation card shows only the root arguments.",
+      "fixed_by": "kernel/mcp/tools/file.go: new authorizeCopyTree checks every source descendant and its matching destination path with authorizeFinalPath before copyPath runs. If any path is denied, the whole copy is rejected."
+    },
+    {
+      "check": "kernel/mcp/tools/unzip.go unzipHandler: only zipAbs and destAbs go through resolvePath. gulu.Zip.Unzip checks member paths only lexically and never runs IsForbiddenAbsPath on each member's output path.",
+      "bypass": "Unzip an archive into an allowed directory such as dest=\"conf\" or dest=\"data\" with ordinary member names like \"conf.json\", \"snippets/conf.json\", \"templates/x\" or \".siyuan/publishAccess.json\". These members overwrite or plant protected files (for example a replacement conf.json with attacker-chosen auth settings), and the confirmation card shows only the zip and destination roots.",
+      "fixed_by": "kernel/mcp/tools/unzip.go: new extractGuardedArchive replaces gulu.Zip.Unzip. It decodes GB18030 names, rejects non-local names and symlink entries, and runs authorizeArchiveEntry (containment checked before and after symlink resolution, plus authorizePath/IsForbiddenAbsPath) on every member's final path. It does this in a pre-pass and again just before extracting each member."
+    },
+    {
+      "check": "kernel/mcp/tools/file.go fileDelete / fileRename: only the directory that is passed in is checked. os.RemoveAll and os.Rename affect every descendant.",
+      "bypass": "file.delete(\"conf\") or file.delete(\"data/.siyuan\") deletes conf.json or publishAccess.json together with the directory. file.rename(\"data/.siyuan\" -> \"data/x\") or file.rename(\"conf\" -> \"other\") moves protected files outside the blocklisted paths, where file.read can then read them.",
+      "fixed_by": "kernel/mcp/tools/file.go: new authorizeSubtree walks the tree with Lstat and checks every descendant. fileDelete calls it on the target, and fileRename calls it on both oldAbs and newAbs."
+    },
+    {
+      "check": "kernel/mcp/tools/file.go fileList / fileFind: entries returned from an allowed directory are never checked against IsForbiddenAbsPath.",
+      "bypass": "Call file.list or file.find on an allowed parent such as \"data\" or \"conf\". The results list protected files and directories (data/templates/*, data/snippets/conf.json, conf/conf.json), revealing their names and where they are.",
+      "fixed_by": "kernel/mcp/tools/file.go: fileList filters out entries that fail authorizeFinalPath, and fileFind skips descendants that fail authorizeFinalPath."
+    }
+  ]
+}

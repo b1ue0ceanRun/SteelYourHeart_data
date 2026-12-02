@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-j432-4w3j-3w8j",
+  "summary": "",
+  "bypass_reasons": [
+    {
+      "check": "objects/functions.php, isSSRFSafeURL(): the same-domain shortcut returns true when the URL host equals the host of webSiteRootURL, and it never compares the port (or scheme). The first patch made downloadVideoFromDownloadURL() in objects/aVideoEncoder.json.php call isSSRFSafeURL() every time, but that left this shortcut as the only gate.",
+      "bypass": "An authenticated uploader (User::canUpload, or a valid video_id_hash) sends downloadURL=http://<webSiteRootURL host>:<internal port>/name.mp4 to objects/aVideoEncoder.json.php. The allowed-extension check passes. isSSRFSafeURL() matches the hostname and returns true early, skipping the loopback and private-IP blocks. url_get_contents() then fetches whatever service is on that port of the AVideo host (for example 9998, the target the first patch tried to block via 127.0.0.1). If the response is at least 20KB (5KB for .mp3), it is written to Video::getStoragePath().'cache/tmpFile/'.basename(url), which is publicly downloadable, so the internal response can be exfiltrated.",
+      "fixed_by": "objects/functions.php, isSSRFSafeURL(): the second patch works out the site's scheme and port (explicit port, or 443 for https / 80 for http) and the URL's scheme and port the same way. The early return now only fires when host === siteHost and urlPort === sitePort. Requests to the site's hostname on any other port fall through to the normal loopback and private-IP checks."
+    }
+  ]
+}

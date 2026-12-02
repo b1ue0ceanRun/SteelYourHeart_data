@@ -1,0 +1,86 @@
+The following is a fix for a CRLF injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/utils/internal/event-stream.ts b/src/utils/internal/event-stream.ts
+--- a/src/utils/internal/event-stream.ts
++++ b/src/utils/internal/event-stream.ts
+@@ -168,24 +168,37 @@ export
+ }
+ 
+ export function formatEventStreamComment(comment: string): string {
+-  return `: ${comment}\n\n`;
++  return (
++    comment
++      .split("\n")
++      .map((l) => `: ${l}\n`)
++      .join("") + "\n"
++  );
+ }
+ 
+ export function formatEventStreamMessage(message: EventStreamMessage): string {
+   let result = "";
+   if (message.id) {
+-    result += `id: ${message.id}\n`;
++    result += `id: ${_sanitizeSingleLine(message.id)}\n`;
+   }
+   if (message.event) {
+-    result += `event: ${message.event}\n`;
++    result += `event: ${_sanitizeSingleLine(message.event)}\n`;
+   }
+   if (typeof message.retry === "number" && Number.isInteger(message.retry)) {
+     result += `retry: ${message.retry}\n`;
+   }
+-  result += `data: ${message.data}\n\n`;
++  const data = typeof message.data === "string" ? message.data : "";
++  for (const line of data.split("\n")) {
++    result += `data: ${line}\n`;
++  }
++  result += "\n";
+   return result;
+ }
+ 
++function _sanitizeSingleLine(value: string): string {
++  return value.replace(/[\n\r]/g, "");
++}
++
+ export function formatEventStreamMessages(messages: EventStreamMessage[]): string {
+   let result = "";
+   for (const msg of messages) {
+
+===== src/utils/internal/event-stream.ts:168-204 =====
+}
+
+export function formatEventStreamComment(comment: string): string {
+  return (
+    comment
+      .split("\n")
+      .map((l) => `: ${l}\n`)
+      .join("") + "\n"
+  );
+}
+
+export function formatEventStreamMessage(message: EventStreamMessage): string {
+  let result = "";
+  if (message.id) {
+    result += `id: ${_sanitizeSingleLine(message.id)}\n`;
+  }
+  if (message.event) {
+    result += `event: ${_sanitizeSingleLine(message.event)}\n`;
+  }
+  if (typeof message.retry === "number" && Number.isInteger(message.retry)) {
+    result += `retry: ${message.retry}\n`;
+  }
+  const data = typeof message.data === "string" ? message.data : "";
+  for (const line of data.split("\n")) {
+    result += `data: ${line}\n`;
+  }
+  result += "\n";
+  return result;
+}
+
+function _sanitizeSingleLine(value: string): string {
+  return value.replace(/[\n\r]/g, "");
+}
+
+export function formatEventStreamMessages(messages: EventStreamMessage[]): string {
+  let result = "";
+  for (const msg of messages) {

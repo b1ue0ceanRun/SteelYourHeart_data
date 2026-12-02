@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-3q9r-p662-5j8m",
+  "summary": "The first patch strips X-Forwarded-* headers from the auth subrequest when trustForwardHeader=false, but still works out X-Forwarded-Port from the attacker-controlled X-Forwarded-Proto on the original request. The second patch reads the cleaned forwardReq header instead.",
+  "bypass_reasons": [
+    {
+      "check": "pkg/middlewares/auth/forward.go, writeHeader / forwardedPort: when trustForwardHeader=false, X-Forwarded-Port is filled in by calling forwardedPort(req) on the original request. That helper reads X-Forwarded-Proto from req.Header, which still holds the client's value, instead of from the cleaned forwardReq.",
+      "bypass": "With trustForwardHeader=false, the attacker sends a plain-HTTP request with 'X-Forwarded-Proto: https' and no port in Host. The header has to reach the middleware, e.g. through a trusted upstream proxy or an entrypoint in insecure mode. DeleteXForwardedHeaders removes it from forwardReq and X-Forwarded-Proto is rebuilt as 'http', but forwardedPort(req) sees 'https' and returns '443'. The auth subrequest then carries X-Forwarded-Port: 443, which gets past auth-service checks that only allow port 443 and gives access to the protected backend.",
+      "fixed_by": "Second patch, pkg/middlewares/auth/forward.go: forwardedPort now takes (req, forwardReq) and writeHeader calls forwardedPort(req, forwardReq). The https/wss check reads forwardReq.Header's X-Forwarded-Proto, which was rebuilt from req.TLS when trustForwardHeader=false, so a spoofed proto no longer produces port 443."
+    }
+  ]
+}

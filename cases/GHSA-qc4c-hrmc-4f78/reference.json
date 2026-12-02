@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-qc4c-hrmc-4f78",
+  "summary": "The first patch added a central upload-right check, but it ran against the folder named in the URL's folder_uuid, not the folder that actually holds the file being acted on. The second patch closes this by looking up the folder from file_uuid whenever file_uuid is given. The second gap below is inferred from the same code pattern; neither report demonstrates it.",
+  "bypass_reasons": [
+    {
+      "check": "modules/documents-files.php, the central rights check before the switch (getFolderForDownload($getFolderUUID) followed by hasUploadRight()), together with the 'file_delete' case. That case only calls File::getFileForDownload(), which checks view rights, before File::delete(). Also, folder_uuid is not required for file_delete ('requireValue' excludes file_delete).",
+      "bypass": "A logged-in member with upload rights on one folder (UploadFolder) and only view rights on another (PrivateFolder) sends a POST to documents-files.php?mode=file_delete&file_uuid=<file in PrivateFolder>&folder_uuid=<UploadFolder> with a valid adm_csrf_token. The upload-right check runs against UploadFolder, which the attacker controls, so it passes. The file_delete handler then checks only view rights on the file and calls File::delete(). This permanently removes a file from a folder where the user has no upload or delete rights.",
+      "fixed_by": "modules/documents-files.php, central rights check: when file_uuid is not empty, the code now loads the File with readDataByUuid() and replaces $getFolderUUID with the file's real fol_uuid before getFolderForDownload()/hasUploadRight(). The upload-right check therefore applies to the file's real parent folder, and a folder_uuid supplied in the URL is ignored. The folder_uuid requireValue special case was also removed."
+    },
+    {
+      "check": "modules/documents-files.php, the same central folder_uuid-based check, as used by the other modes that act on a file: file_rename, file_rename_save, move and move_save. move_save loads the file with readDataByUuid($getFileUUID) and calls moveToFolder() without checking which folder the file is in.",
+      "bypass": "The same mismatch works here: folder_uuid points to a folder where the attacker has upload rights, and file_uuid points to a file in a folder where they have only view rights (or none). The check passes against the attacker's folder, and file_rename_save or move_save then renames or moves the victim file out of its folder without an upload-right check on the file's real parent folder.",
+      "fixed_by": "The same change in modules/documents-files.php: for every mode except list and download, a set file_uuid now determines the folder that is checked. DocumentsPresenter.php no longer puts folder_uuid in the file_rename, file_rename_save and move URLs, so the file's real folder is the only one used."
+    }
+  ]
+}

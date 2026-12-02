@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-584p-f93j-wpgc",
+  "summary": "The first patch added an edit-token check only inside actionSaveSubmission. actionSubmit uses the same shared loader (_populateSubmission) and was left without any check. The second patch moves authorization into that shared loader. It also adds some hardening that doesn't address a bypass of the first fix: save-submission now refuses to create new submissions on site requests, and the title/statusId/isSpam/sendNotifications/triggerIntegrations parameters now only work on control-panel requests.",
+  "bypass_reasons": [
+    {
+      "check": "src/controllers/SubmissionsController.php, actionSubmit and the shared _populateSubmission helper. The first patch's edit-token check (_validateSubmissionEditToken) runs only in actionSaveSubmission. _populateSubmission loads whatever submission matches the client-supplied submissionId and doesn't check the session, an edit token, or the form ID.",
+      "bypass": "An unauthenticated attacker POSTs to the anonymous front-end action formie/submissions/submit with handle=<form> and a guessed sequential submissionId. The request needs no editingSubmission flag and no submissionEditToken. _populateSubmission loads another user's incomplete (multi-page / save-for-later) submission, and actionSubmit overwrites its field values with the attacker's data and saves it. When that submission is completed, the tampered data goes out through notifications and integrations. Because the loader didn't check that the submission belongs to the posted form, a submission ID from a different form could also be loaded.",
+      "fixed_by": "src/controllers/SubmissionsController.php, _populateSubmission. On site requests it now calls the new _authorizeExistingSubmission. If editingSubmission is set, a valid submissionEditToken is required. Otherwise the submission ID must match the session-bound $form->getCurrentSubmission(), or the request gets ForbiddenHttpException. It also rejects any submission whose formId differs from the posted form's ID. Since this check sits in the shared loader, it now protects both submit and save-submission, and the separate check in actionSaveSubmission is removed."
+    }
+  ]
+}

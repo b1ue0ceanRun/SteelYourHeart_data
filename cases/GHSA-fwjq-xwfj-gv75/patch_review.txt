@@ -1,0 +1,959 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/agents/tools/session-status-tool.ts b/src/agents/tools/session-status-tool.ts
+--- a/src/agents/tools/session-status-tool.ts
++++ b/src/agents/tools/session-status-tool.ts
+@@ -242,21 +242,19 @@       const normalizeVisibilityTargetSessionKey = (sessionKey: string, sessionAg
+         }
+         return trimmed;
+       };
+-      const visibilityGuard =
+-        opts?.sandboxed === true
+-          ? await createSessionVisibilityGuard({
+-              action: "status",
+-              requesterSessionKey: visibilityRequesterKey,
+-              visibility: resolveEffectiveSessionToolsVisibility({
+-                cfg,
+-                sandboxed: true,
+-              }),
+-              a2aPolicy,
+-            })
+-          : null;
++      const visibilityGuard = await createSessionVisibilityGuard({
++        action: "status",
++        requesterSessionKey: visibilityRequesterKey,
++        visibility: resolveEffectiveSessionToolsVisibility({
++          cfg,
++          sandboxed: opts?.sandboxed === true,
++        }),
++        a2aPolicy,
++      });
+ 
+       const requestedKeyParam = readStringParam(params, "sessionKey");
+       let requestedKeyRaw = requestedKeyParam ?? opts?.agentSessionKey;
++      let resolvedTargetViaSessionId = false;
+       if (!requestedKeyRaw?.trim()) {
+         throw new Error("sessionKey required");
+       }
+@@ -278,10 +276,10 @@       const ensureAgentAccess = (targetAgentId: string) => {
+       if (requestedKeyRaw.startsWith("agent:")) {
+         const requestedAgentId = resolveAgentIdFromSessionKey(requestedKeyRaw);
+         ensureAgentAccess(requestedAgentId);
+-        const access = visibilityGuard?.check(
++        const access = visibilityGuard.check(
+           normalizeVisibilityTargetSessionKey(requestedKeyRaw, requestedAgentId),
+         );
+-        if (access && !access.allowed) {
++        if (!access.allowed) {
+           throw new Error(access.error);
+         }
+       }
+@@ -331,6 +329,7 @@       const ensureAgentAccess = (targetAgentId: string) => {
+           }
+           // If resolution points at another agent, enforce A2A policy before switching stores.
+           ensureAgentAccess(resolveAgentIdFromSessionKey(visibleSession.key));
++          resolvedTargetViaSessionId = true;
+           requestedKeyRaw = visibleSession.key;
+           agentId = resolveAgentIdFromSessionKey(visibleSession.key);
+           storePath = resolveStorePath(cfg.session?.store, { agentId });
+@@ -368,7 +367,7 @@       const ensureAgentAccess = (targetAgentId: string) => {
+         throw new Error(`Unknown ${kind}: ${requestedKeyRaw}`);
+       }
+ 
+-      if (visibilityGuard && !isExplicitAgentKey) {
++      if (resolvedTargetViaSessionId || (opts?.sandboxed === true && !isExplicitAgentKey)) {
+         const access = visibilityGuard.check(
+           normalizeVisibilityTargetSessionKey(resolved.key, agentId),
+         );
+
+===== src/agents/tools/common.ts:58-93 =====
+function readParamRaw(params: Record<string, unknown>, key: string): unknown {
+  return readSnakeCaseParamRaw(params, key);
+}
+
+export function readStringParam(
+  params: Record<string, unknown>,
+  key: string,
+  options: StringParamOptions & { required: true },
+): string;
+export function readStringParam(
+  params: Record<string, unknown>,
+  key: string,
+  options?: StringParamOptions,
+): string | undefined;
+export function readStringParam(
+  params: Record<string, unknown>,
+  key: string,
+  options: StringParamOptions = {},
+) {
+  const { required = false, trim = true, label = key, allowEmpty = false } = options;
+  const raw = readParamRaw(params, key);
+  if (typeof raw !== "string") {
+    if (required) {
+      throw new ToolInputError(`${label} required`);
+    }
+    return undefined;
+  }
+  const value = trim ? raw.trim() : raw;
+  if (!value && !allowEmpty) {
+    if (required) {
+      throw new ToolInputError(`${label} required`);
+    }
+    return undefined;
+  }
+  return value;
+}
+
+===== src/agents/tools/session-status-tool.ts:55-119 =====
+function resolveSessionEntry(params: {
+  store: Record<string, SessionEntry>;
+  keyRaw: string;
+  alias: string;
+  mainKey: string;
+  requesterInternalKey?: string;
+  includeAliasFallback?: boolean;
+}): { key: string; entry: SessionEntry } | null {
+  const keyRaw = params.keyRaw.trim();
+  if (!keyRaw) {
+    return null;
+  }
+  const includeAliasFallback = params.includeAliasFallback ?? true;
+  const internal = resolveInternalSessionKey({
+    key: keyRaw,
+    alias: params.alias,
+    mainKey: params.mainKey,
+    requesterInternalKey: params.requesterInternalKey,
+  });
+
+  const candidates: string[] = [keyRaw];
+  if (!keyRaw.startsWith("agent:")) {
+    candidates.push(`agent:${DEFAULT_AGENT_ID}:${keyRaw}`);
+  }
+  if (includeAliasFallback && internal !== keyRaw) {
+    candidates.push(internal);
+  }
+  if (includeAliasFallback && !keyRaw.startsWith("agent:")) {
+    const agentInternal = `agent:${DEFAULT_AGENT_ID}:${internal}`;
+    const agentRaw = `agent:${DEFAULT_AGENT_ID}:${keyRaw}`;
+    if (agentInternal !== agentRaw) {
+      candidates.push(agentInternal);
+    }
+  }
+  if (includeAliasFallback && (keyRaw === "main" || keyRaw === "current")) {
+    const defaultMainKey = buildAgentMainSessionKey({
+      agentId: DEFAULT_AGENT_ID,
+      mainKey: params.mainKey,
+    });
+    if (!candidates.includes(defaultMainKey)) {
+      candidates.push(defaultMainKey);
+    }
+  }
+
+  for (const key of candidates) {
+    const entry = params.store[key];
+    if (entry) {
+      return { key, entry };
+    }
+  }
+
+  return null;
+}
+
+function resolveStoreScopedRequesterKey(params: {
+  requesterKey: string;
+  agentId: string;
+  mainKey: string;
+}) {
+  const parsed = parseAgentSessionKey(params.requesterKey);
+  if (!parsed || parsed.agentId !== params.agentId) {
+    return params.requesterKey;
+  }
+  return parsed.rest === params.mainKey ? params.mainKey : params.requesterKey;
+}
+
+===== src/agents/tools/session-status-tool.ts:121-183 =====
+async function resolveModelOverride(params: {
+  cfg: OpenClawConfig;
+  raw: string;
+  sessionEntry?: SessionEntry;
+  agentId: string;
+}): Promise<
+  | { kind: "reset" }
+  | {
+      kind: "set";
+      provider: string;
+      model: string;
+      isDefault: boolean;
+    }
+> {
+  const raw = params.raw.trim();
+  if (!raw) {
+    return { kind: "reset" };
+  }
+  if (raw.toLowerCase() === "default") {
+    return { kind: "reset" };
+  }
+
+  const configDefault = resolveDefaultModelForAgent({
+    cfg: params.cfg,
+    agentId: params.agentId,
+  });
+  const currentProvider = params.sessionEntry?.providerOverride?.trim() || configDefault.provider;
+  const currentModel = params.sessionEntry?.modelOverride?.trim() || configDefault.model;
+
+  const aliasIndex = buildModelAliasIndex({
+    cfg: params.cfg,
+    defaultProvider: currentProvider,
+  });
+  const catalog = await loadModelCatalog({ config: params.cfg });
+  const allowed = buildAllowedModelSet({
+    cfg: params.cfg,
+    catalog,
+    defaultProvider: currentProvider,
+    defaultModel: currentModel,
+    agentId: params.agentId,
+  });
+
+  const resolved = resolveModelRefFromString({
+    raw,
+    defaultProvider: currentProvider,
+    aliasIndex,
+  });
+  if (!resolved) {
+    throw new Error(`Unrecognized model "${raw}".`);
+  }
+  const key = modelKey(resolved.ref.provider, resolved.ref.model);
+  if (allowed.allowedKeys.size > 0 && !allowed.allowedKeys.has(key)) {
+    throw new Error(`Model "${key}" is not allowed.`);
+  }
+  const isDefault =
+    resolved.ref.provider === configDefault.provider && resolved.ref.model === configDefault.model;
+  return {
+    kind: "set",
+    provider: resolved.ref.provider,
+    model: resolved.ref.model,
+    isDefault,
+  };
+}
+
+===== src/agents/tools/session-status-tool.ts:185-552 =====
+export function createSessionStatusTool(opts?: {
+  agentSessionKey?: string;
+  config?: OpenClawConfig;
+  sandboxed?: boolean;
+}): AnyAgentTool {
+  return {
+    label: "Session Status",
+    name: "session_status",
+    description:
+      "Show a /status-equivalent session status card (usage + time + cost when available). Use for model-use questions (📊 session_status). Optional: set per-session model override (model=default resets overrides).",
+    parameters: SessionStatusToolSchema,
+    execute: async (_toolCallId, args) => {
+      const params = args as Record<string, unknown>;
+      const cfg = opts?.config ?? loadConfig();
+      const { mainKey, alias, effectiveRequesterKey } = resolveSandboxedSessionToolContext({
+        cfg,
+        agentSessionKey: opts?.agentSessionKey,
+        sandboxed: opts?.sandboxed,
+      });
+      const a2aPolicy = createAgentToAgentPolicy(cfg);
+      const requesterAgentId = resolveAgentIdFromSessionKey(
+        opts?.agentSessionKey ?? effectiveRequesterKey,
+      );
+      const visibilityRequesterKey = effectiveRequesterKey.trim();
+      const usesLegacyMainAlias = alias === mainKey;
+      const isLegacyMainVisibilityKey = (sessionKey: string) => {
+        const trimmed = sessionKey.trim();
+        return usesLegacyMainAlias && (trimmed === "main" || trimmed === mainKey);
+      };
+      const resolveVisibilityMainSessionKey = (sessionAgentId: string) => {
+        const requesterParsed = parseAgentSessionKey(visibilityRequesterKey);
+        if (
+          resolveAgentIdFromSessionKey(visibilityRequesterKey) === sessionAgentId &&
+          (requesterParsed?.rest === mainKey || isLegacyMainVisibilityKey(visibilityRequesterKey))
+        ) {
+          return visibilityRequesterKey;
+        }
+        return buildAgentMainSessionKey({
+          agentId: sessionAgentId,
+          mainKey,
+        });
+      };
+      const normalizeVisibilityTargetSessionKey = (sessionKey: string, sessionAgentId: string) => {
+        const trimmed = sessionKey.trim();
+        if (!trimmed) {
+          return trimmed;
+        }
+        if (trimmed.startsWith("agent:")) {
+          const parsed = parseAgentSessionKey(trimmed);
+          if (parsed?.rest === mainKey) {
+            return resolveVisibilityMainSessionKey(sessionAgentId);
+          }
+          return trimmed;
+        }
+        // Preserve legacy bare main keys for requester tree checks.
+        if (isLegacyMainVisibilityKey(trimmed)) {
+          return resolveVisibilityMainSessionKey(sessionAgentId);
+        }
+        return trimmed;
+      };
+      const visibilityGuard = await createSessionVisibilityGuard({
+        action: "status",
+        requesterSessionKey: visibilityRequesterKey,
+        visibility: resolveEffectiveSessionToolsVisibility({
+          cfg,
+          sandboxed: opts?.sandboxed === true,
+        }),
+        a2aPolicy,
+      });
+
+      const requestedKeyParam = readStringParam(params, "sessionKey");
+      let requestedKeyRaw = requestedKeyParam ?? opts?.agentSessionKey;
+      let resolvedTargetViaSessionId = false;
+      if (!requestedKeyRaw?.trim()) {
+        throw new Error("sessionKey required");
+      }
+      const ensureAgentAccess = (targetAgentId: string) => {
+        if (targetAgentId === requesterAgentId) {
+          return;
+        }
+        // Gate cross-agent access behind tools.agentToAgent settings.
+        if (!a2aPolicy.enabled) {
+          throw new Error(
+            "Agent-to-agent status is disabled. Set tools.agentToAgent.enabled=true to allow cross-agent access.",
+          );
+        }
+        if (!a2aPolicy.isAllowed(requesterAgentId, targetAgentId)) {
+          throw new Error("Agent-to-agent session status denied by tools.agentToAgent.allow.");
+        }
+      };
+
+      if (requestedKeyRaw.startsWith("agent:")) {
+        const requestedAgentId = resolveAgentIdFromSessionKey(requestedKeyRaw);
+        ensureAgentAccess(requestedAgentId);
+        const access = visibilityGuard.check(
+          normalizeVisibilityTargetSessionKey(requestedKeyRaw, requestedAgentId),
+        );
+        if (!access.allowed) {
+          throw new Error(access.error);
+        }
+      }
+
+      const isExplicitAgentKey = requestedKeyRaw.startsWith("agent:");
+      let agentId = isExplicitAgentKey
+        ? resolveAgentIdFromSessionKey(requestedKeyRaw)
+        : requesterAgentId;
+      let storePath = resolveStorePath(cfg.session?.store, { agentId });
+      let store = loadSessionStore(storePath);
+      let storeScopedRequesterKey = resolveStoreScopedRequesterKey({
+        requesterKey: effectiveRequesterKey,
+        agentId,
+        mainKey,
+      });
+
+      // Resolve against the requester-scoped store first to avoid leaking default agent data.
+      let resolved = resolveSessionEntry({
+        store,
+        keyRaw: requestedKeyRaw,
+        alias,
+        mainKey,
+        requesterInternalKey: storeScopedRequesterKey,
+        includeAliasFallback: requestedKeyRaw !== "current",
+      });
+
+      if (
+        !resolved &&
+        (requestedKeyRaw === "current" || shouldResolveSessionIdInput(requestedKeyRaw))
+      ) {
+        const resolvedSession = await resolveSessionReference({
+          sessionKey: requestedKeyRaw,
+          alias,
+          mainKey,
+          requesterInternalKey: effectiveRequesterKey,
+          restrictToSpawned: opts?.sandboxed === true,
+        });
+        if (resolvedSession.ok && resolvedSession.resolvedViaSessionId) {
+          const visibleSession = await resolveVisibleSessionReference({
+            resolvedSession,
+            requesterSessionKey: effectiveRequesterKey,
+            restrictToSpawned: opts?.sandboxed === true,
+            visibilitySessionKey: requestedKeyRaw,
+          });
+          if (!visibleSession.ok) {
+            throw new Error("Session status visibility is restricted to the current session tree.");
+          }
+          // If resolution points at another agent, enforce A2A policy before switching stores.
+          ensureAgentAccess(resolveAgentIdFromSessionKey(visibleSession.key));
+          resolvedTargetViaSessionId = true;
+          requestedKeyRaw = visibleSession.key;
+          agentId = resolveAgentIdFromSessionKey(visibleSession.key);
+          storePath = resolveStorePath(cfg.session?.store, { agentId });
+          store = loadSessionStore(storePath);
+          storeScopedRequesterKey = resolveStoreScopedRequesterKey({
+            requesterKey: effectiveRequesterKey,
+            agentId,
+            mainKey,
+          });
+          resolved = resolveSessionEntry({
+            store,
+            keyRaw: requestedKeyRaw,
+            alias,
+            mainKey,
+            requesterInternalKey: storeScopedRequesterKey,
+          });
+        } else if (!resolvedSession.ok && opts?.sandboxed === true) {
+          throw new Error("Session status visibility is restricted to the current session tree.");
+        }
+      }
+
+      if (!resolved && requestedKeyRaw === "current") {
+        resolved = resolveSessionEntry({
+          store,
+          keyRaw: requestedKeyRaw,
+          alias,
+          mainKey,
+          requesterInternalKey: storeScopedRequesterKey,
+          includeAliasFallback: true,
+        });
+      }
+
+      if (!resolved) {
+        const kind = shouldResolveSessionIdInput(requestedKeyRaw) ? "sessionId" : "sessionKey";
+        throw new Error(`Unknown ${kind}: ${requestedKeyRaw}`);
+      }
+
+      if (resolvedTargetViaSessionId || (opts?.sandboxed === true && !isExplicitAgentKey)) {
+        const access = visibilityGuard.check(
+          normalizeVisibilityTargetSessionKey(resolved.key, agentId),
+        );
+        if (!access.allowed) {
+          throw new Error(access.error);
+        }
+      }
+
+      const configured = resolveDefaultModelForAgent({ cfg, agentId });
+      const modelRaw = readStringParam(params, "model");
+      let changedModel = false;
+      if (typeof modelRaw === "string") {
+        const selection = await resolveModelOverride({
+          cfg,
+          raw: modelRaw,
+          sessionEntry: resolved.entry,
+          agentId,
+        });
+        const nextEntry: SessionEntry = { ...resolved.entry };
+        const applied = applyModelOverrideToSessionEntry({
+          entry: nextEntry,
+          selection:
+            selection.kind === "reset"
+              ? {
+                  provider: configured.provider,
+                  model: configured.model,
+                  isDefault: true,
+                }
+              : {
+                  provider: selection.provider,
+                  model: selection.model,
+                  isDefault: selection.isDefault,
+                },
+        });
+        if (applied.updated) {
+          store[resolved.key] = nextEntry;
+          await updateSessionStore(storePath, (nextStore) => {
+            nextStore[resolved.key] = nextEntry;
+          });
+          resolved.entry = nextEntry;
+          changedModel = true;
+        }
+      }
+
+      const agentDir = resolveAgentDir(cfg, agentId);
+      const runtimeModelIdentity = resolveSessionModelIdentityRef(
+        cfg,
+        resolved.entry,
+        agentId,
+        `${configured.provider}/${configured.model}`,
+      );
+      const hasExplicitModelOverride = Boolean(
+        resolved.entry.providerOverride?.trim() || resolved.entry.modelOverride?.trim(),
+      );
+      const runtimeProviderForCard = runtimeModelIdentity.provider?.trim();
+      const runtimeModelForCard = runtimeModelIdentity.model.trim();
+      const defaultProviderForCard = hasExplicitModelOverride
+        ? configured.provider
+        : (runtimeProviderForCard ?? "");
+      const defaultModelForCard = hasExplicitModelOverride
+        ? configured.model
+        : runtimeModelForCard || configured.model;
+      // Preserve the "provider unknown" case for legacy runtime-only sessions so the
+      // status card does not synthesize a configured provider/model pair that never ran.
+      const statusSessionEntry =
+        !hasExplicitModelOverride && !runtimeProviderForCard && runtimeModelForCard
+          ? { ...resolved.entry, providerOverride: "" }
+          : resolved.entry;
+      const providerOverrideForCard = statusSessionEntry.providerOverride?.trim();
+      const providerForCard = providerOverrideForCard ?? defaultProviderForCard;
+      const usageProvider = resolveUsageProviderId(providerForCard);
+      let usageLine: string | undefined;
+      if (usageProvider) {
+        try {
+          const usageSummary = await loadProviderUsageSummary({
+            timeoutMs: 3500,
+            providers: [usageProvider],
+            agentDir,
+          });
+          const snapshot = usageSummary.providers.find((entry) => entry.provider === usageProvider);
+          if (snapshot) {
+            const formatted = formatUsageWindowSummary(snapshot, {
+              now: Date.now(),
+              maxWindows: 2,
+              includeResets: true,
+            });
+            if (formatted && !formatted.startsWith("error:")) {
+              usageLine = `📊 Usage: ${formatted}`;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const isGroup =
+        resolved.entry.chatType === "group" ||
+        resolved.entry.chatType === "channel" ||
+        resolved.key.includes(":group:") ||
+        resolved.key.includes(":channel:");
+      const groupActivation = isGroup
+        ? (normalizeGroupActivation(resolved.entry.groupActivation) ?? "mention")
+        : undefined;
+
+      const queueSettings = resolveQueueSettings({
+        cfg,
+        channel:
+          resolved.entry.channel ??
+          resolved.entry.lastChannel ??
+          resolved.entry.origin?.provider ??
+          "unknown",
+        sessionEntry: resolved.entry,
+      });
+      const queueKey = resolved.key ?? resolved.entry.sessionId;
+      const queueDepth = queueKey ? getFollowupQueueDepth(queueKey) : 0;
+      const queueOverrides = Boolean(
+        resolved.entry.queueDebounceMs ?? resolved.entry.queueCap ?? resolved.entry.queueDrop,
+      );
+
+      const userTimezone = resolveUserTimezone(cfg.agents?.defaults?.userTimezone);
+      const userTimeFormat = resolveUserTimeFormat(cfg.agents?.defaults?.timeFormat);
+      const userTime = formatUserTime(new Date(), userTimezone, userTimeFormat);
+      const timeLine = userTime
+        ? `🕒 Time: ${userTime} (${userTimezone})`
+        : `🕒 Time zone: ${userTimezone}`;
+
+      const agentDefaults = cfg.agents?.defaults ?? {};
+      const agentConfig = resolveAgentConfig(cfg, agentId);
+      const defaultLabel = defaultProviderForCard
+        ? `${defaultProviderForCard}/${defaultModelForCard}`
+        : defaultModelForCard;
+      const agentModel =
+        typeof agentDefaults.model === "object" && agentDefaults.model
+          ? { ...agentDefaults.model, primary: defaultLabel }
+          : { primary: defaultLabel };
+      const statusText = buildStatusMessage({
+        config: cfg,
+        agent: {
+          ...agentDefaults,
+          model: agentModel,
+          thinkingDefault: agentConfig?.thinkingDefault ?? agentDefaults.thinkingDefault,
+        },
+        agentId,
+        explicitConfiguredContextTokens:
+          typeof agentDefaults.contextTokens === "number" && agentDefaults.contextTokens > 0
+            ? agentDefaults.contextTokens
+            : undefined,
+        sessionEntry: statusSessionEntry,
+        sessionKey: resolved.key,
+        sessionStorePath: storePath,
+        groupActivation,
+        modelAuth: resolveModelAuthLabel({
+          provider: providerForCard,
+          cfg,
+          sessionEntry: statusSessionEntry,
+          agentDir,
+        }),
+        usageLine,
+        timeLine,
+        queue: {
+          mode: queueSettings.mode,
+          depth: queueDepth,
+          debounceMs: queueSettings.debounceMs,
+          cap: queueSettings.cap,
+          dropPolicy: queueSettings.dropPolicy,
+          showDetails: queueOverrides,
+        },
+        includeTranscriptUsage: true,
+      });
+
+      return {
+        content: [{ type: "text", text: statusText }],
+        details: {
+          ok: true,
+          sessionKey: resolved.key,
+          changedModel,
+          statusText,
+        },
+      };
+    },
+  };
+}
+
+===== src/agents/tools/sessions-access.ts:23-88 =====
+export function resolveSessionToolsVisibility(cfg: OpenClawConfig): SessionToolsVisibility {
+  const raw = (cfg.tools as { sessions?: { visibility?: unknown } } | undefined)?.sessions
+    ?.visibility;
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "self" || value === "tree" || value === "agent" || value === "all") {
+    return value;
+  }
+  return "tree";
+}
+
+export function resolveEffectiveSessionToolsVisibility(params: {
+  cfg: OpenClawConfig;
+  sandboxed: boolean;
+}): SessionToolsVisibility {
+  const visibility = resolveSessionToolsVisibility(params.cfg);
+  if (!params.sandboxed) {
+    return visibility;
+  }
+  const sandboxClamp = params.cfg.agents?.defaults?.sandbox?.sessionToolsVisibility ?? "spawned";
+  if (sandboxClamp === "spawned" && visibility !== "tree") {
+    return "tree";
+  }
+  return visibility;
+}
+
+export function resolveSandboxSessionToolsVisibility(cfg: OpenClawConfig): "spawned" | "all" {
+  return cfg.agents?.defaults?.sandbox?.sessionToolsVisibility ?? "spawned";
+}
+
+export function resolveSandboxedSessionToolContext(params: {
+  cfg: OpenClawConfig;
+  agentSessionKey?: string;
+  sandboxed?: boolean;
+}): {
+  mainKey: string;
+  alias: string;
+  visibility: "spawned" | "all";
+  requesterInternalKey: string | undefined;
+  effectiveRequesterKey: string;
+  restrictToSpawned: boolean;
+} {
+  const { mainKey, alias } = resolveMainSessionAlias(params.cfg);
+  const visibility = resolveSandboxSessionToolsVisibility(params.cfg);
+  const requesterInternalKey =
+    typeof params.agentSessionKey === "string" && params.agentSessionKey.trim()
+      ? resolveInternalSessionKey({
+          key: params.agentSessionKey,
+          alias,
+          mainKey,
+        })
+      : undefined;
+  const effectiveRequesterKey = requesterInternalKey ?? alias;
+  const restrictToSpawned =
+    params.sandboxed === true &&
+    visibility === "spawned" &&
+    !!requesterInternalKey &&
+    !isSubagentSessionKey(requesterInternalKey);
+  return {
+    mainKey,
+    alias,
+    visibility,
+    requesterInternalKey,
+    effectiveRequesterKey,
+    restrictToSpawned,
+  };
+}
+
+===== src/agents/tools/sessions-access.ts:186-252 =====
+export async function createSessionVisibilityGuard(params: {
+  action: SessionAccessAction;
+  requesterSessionKey: string;
+  visibility: SessionToolsVisibility;
+  a2aPolicy: AgentToAgentPolicy;
+}): Promise<{
+  check: (targetSessionKey: string) => SessionAccessResult;
+}> {
+  const requesterAgentId = resolveAgentIdFromSessionKey(params.requesterSessionKey);
+  const spawnedKeys =
+    params.visibility === "tree"
+      ? await listSpawnedSessionKeys({ requesterSessionKey: params.requesterSessionKey })
+      : null;
+
+  const check = (targetSessionKey: string): SessionAccessResult => {
+    const targetAgentId = resolveAgentIdFromSessionKey(targetSessionKey);
+    const isCrossAgent = targetAgentId !== requesterAgentId;
+    if (isCrossAgent) {
+      if (params.visibility !== "all") {
+        return {
+          allowed: false,
+          status: "forbidden",
+          error: crossVisibilityMessage(params.action),
+        };
+      }
+      if (!params.a2aPolicy.enabled) {
+        return {
+          allowed: false,
+          status: "forbidden",
+          error: a2aDisabledMessage(params.action),
+        };
+      }
+      if (!params.a2aPolicy.isAllowed(requesterAgentId, targetAgentId)) {
+        return {
+          allowed: false,
+          status: "forbidden",
+          error: a2aDeniedMessage(params.action),
+        };
+      }
+      return { allowed: true };
+    }
+
+    if (params.visibility === "self" && targetSessionKey !== params.requesterSessionKey) {
+      return {
+        allowed: false,
+        status: "forbidden",
+        error: selfVisibilityMessage(params.action),
+      };
+    }
+
+    if (
+      params.visibility === "tree" &&
+      targetSessionKey !== params.requesterSessionKey &&
+      !spawnedKeys?.has(targetSessionKey)
+    ) {
+      return {
+        allowed: false,
+        status: "forbidden",
+        error: treeVisibilityMessage(params.action),
+      };
+    }
+
+    return { allowed: true };
+  };
+
+  return { check };
+}
+
+===== src/agents/tools/sessions-resolution.ts:21-51 =====
+export function resolveMainSessionAlias(cfg: OpenClawConfig) {
+  const mainKey = normalizeMainKey(cfg.session?.mainKey);
+  const scope = cfg.session?.scope ?? "per-sender";
+  const alias = scope === "global" ? "global" : mainKey;
+  return { mainKey, alias, scope };
+}
+
+export function resolveDisplaySessionKey(params: { key: string; alias: string; mainKey: string }) {
+  if (params.key === params.alias) {
+    return "main";
+  }
+  if (params.key === params.mainKey) {
+    return "main";
+  }
+  return params.key;
+}
+
+export function resolveInternalSessionKey(params: {
+  key: string;
+  alias: string;
+  mainKey: string;
+  requesterInternalKey?: string;
+}) {
+  if (params.key === "current") {
+    return params.requesterInternalKey ?? params.key;
+  }
+  if (params.key === "main") {
+    return params.alias;
+  }
+  return params.key;
+}
+
+===== src/param-key.ts:8-17 =====
+export function readSnakeCaseParamRaw(params: Record<string, unknown>, key: string): unknown {
+  if (Object.hasOwn(params, key)) {
+    return params[key];
+  }
+  const snakeKey = toSnakeCaseKey(key);
+  if (snakeKey !== key && Object.hasOwn(params, snakeKey)) {
+    return params[snakeKey];
+  }
+  return undefined;
+}
+
+===== src/routing/session-key.ts:19-20 =====
+export const DEFAULT_AGENT_ID = "main";
+export const DEFAULT_MAIN_KEY = "main";
+
+===== src/routing/session-key.ts:73-107 =====
+export function resolveAgentIdFromSessionKey(sessionKey: string | undefined | null): string {
+  const parsed = parseAgentSessionKey(sessionKey);
+  return normalizeAgentId(parsed?.agentId ?? DEFAULT_AGENT_ID);
+}
+
+export function classifySessionKeyShape(sessionKey: string | undefined | null): SessionKeyShape {
+  const raw = (sessionKey ?? "").trim();
+  if (!raw) {
+    return "missing";
+  }
+  if (parseAgentSessionKey(raw)) {
+    return "agent";
+  }
+  return raw.toLowerCase().startsWith("agent:") ? "malformed_agent" : "legacy_or_alias";
+}
+
+export function normalizeAgentId(value: string | undefined | null): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) {
+    return DEFAULT_AGENT_ID;
+  }
+  // Keep it path-safe + shell-friendly.
+  if (VALID_ID_RE.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  // Best-effort fallback: collapse invalid characters to "-"
+  return (
+    trimmed
+      .toLowerCase()
+      .replace(INVALID_CHARS_RE, "-")
+      .replace(LEADING_DASH_RE, "")
+      .replace(TRAILING_DASH_RE, "")
+      .slice(0, 64) || DEFAULT_AGENT_ID
+  );
+}
+
+===== src/sessions/model-overrides.ts:9-112 =====
+export function applyModelOverrideToSessionEntry(params: {
+  entry: SessionEntry;
+  selection: ModelOverrideSelection;
+  profileOverride?: string;
+  profileOverrideSource?: "auto" | "user";
+}): { updated: boolean } {
+  const { entry, selection, profileOverride } = params;
+  const profileOverrideSource = params.profileOverrideSource ?? "user";
+  let updated = false;
+  let selectionUpdated = false;
+
+  if (selection.isDefault) {
+    if (entry.providerOverride) {
+      delete entry.providerOverride;
+      updated = true;
+      selectionUpdated = true;
+    }
+    if (entry.modelOverride) {
+      delete entry.modelOverride;
+      updated = true;
+      selectionUpdated = true;
+    }
+  } else {
+    if (entry.providerOverride !== selection.provider) {
+      entry.providerOverride = selection.provider;
+      updated = true;
+      selectionUpdated = true;
+    }
+    if (entry.modelOverride !== selection.model) {
+      entry.modelOverride = selection.model;
+      updated = true;
+      selectionUpdated = true;
+    }
+  }
+
+  // Model overrides supersede previously recorded runtime model identity.
+  // If runtime fields are stale (or the override changed), clear them so status
+  // surfaces reflect the selected model immediately.
+  const runtimeModel = typeof entry.model === "string" ? entry.model.trim() : "";
+  const runtimeProvider = typeof entry.modelProvider === "string" ? entry.modelProvider.trim() : "";
+  const runtimePresent = runtimeModel.length > 0 || runtimeProvider.length > 0;
+  const runtimeAligned =
+    runtimeModel === selection.model &&
+    (runtimeProvider.length === 0 || runtimeProvider === selection.provider);
+  if (runtimePresent && (selectionUpdated || !runtimeAligned)) {
+    if (entry.model !== undefined) {
+      delete entry.model;
+      updated = true;
+    }
+    if (entry.modelProvider !== undefined) {
+      delete entry.modelProvider;
+      updated = true;
+    }
+  }
+
+  // contextTokens are derived from the active session model. When the selected
+  // model changes (or runtime model is already stale), the cached window can
+  // pin the session to an older/smaller limit until another run refreshes it.
+  if (
+    entry.contextTokens !== undefined &&
+    (selectionUpdated || (runtimePresent && !runtimeAligned))
+  ) {
+    delete entry.contextTokens;
+    updated = true;
+  }
+
+  if (profileOverride) {
+    if (entry.authProfileOverride !== profileOverride) {
+      entry.authProfileOverride = profileOverride;
+      updated = true;
+    }
+    if (entry.authProfileOverrideSource !== profileOverrideSource) {
+      entry.authProfileOverrideSource = profileOverrideSource;
+      updated = true;
+    }
+    if (entry.authProfileOverrideCompactionCount !== undefined) {
+      delete entry.authProfileOverrideCompactionCount;
+      updated = true;
+    }
+  } else {
+    if (entry.authProfileOverride) {
+      delete entry.authProfileOverride;
+      updated = true;
+    }
+    if (entry.authProfileOverrideSource) {
+      delete entry.authProfileOverrideSource;
+      updated = true;
+    }
+    if (entry.authProfileOverrideCompactionCount !== undefined) {
+      delete entry.authProfileOverrideCompactionCount;
+      updated = true;
+    }
+  }
+
+  // Clear stale fallback notice when the user explicitly switches models.
+  if (updated) {
+    delete entry.fallbackNoticeSelectedModel;
+    delete entry.fallbackNoticeActiveModel;
+    delete entry.fallbackNoticeReason;
+    entry.updatedAt = Date.now();
+  }
+
+  return { updated };
+}
+
+===== src/sessions/session-key-utils.ts:12-32 =====
+export function parseAgentSessionKey(
+  sessionKey: string | undefined | null,
+): ParsedAgentSessionKey | null {
+  const raw = (sessionKey ?? "").trim().toLowerCase();
+  if (!raw) {
+    return null;
+  }
+  const parts = raw.split(":").filter(Boolean);
+  if (parts.length < 3) {
+    return null;
+  }
+  if (parts[0] !== "agent") {
+    return null;
+  }
+  const agentId = parts[1]?.trim();
+  const rest = parts.slice(2).join(":");
+  if (!agentId || !rest) {
+    return null;
+  }
+  return { agentId, rest };
+}

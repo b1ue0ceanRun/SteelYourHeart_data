@@ -1,0 +1,166 @@
+The following is a fix for an unsafe deserialization vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable unsafe deserialization vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/includes/formatting.php b/includes/formatting.php
+--- a/includes/formatting.php
++++ b/includes/formatting.php
+@@ -735,6 +735,7 @@ function give_get_cache_key($action, $query_args)
+  * Clean variables using sanitize_text_field. Arrays are cleaned recursively.
+  * Non-scalar values are ignored.
+  *
++ * @unreleased Don't unserialize data by default and return an empty string when data is serialized and $allow_serialized_data is false
+  * @since 3.17.2 Safe unserialize data by default
+  * @since  1.8
+  *
+@@ -748,8 +749,8 @@ function give_clean($var, $allow_serialized_data = false)
+         return array_map('give_clean', $var);
+     }
+ 
+-    if ( ! $allow_serialized_data) {
+-        $var = Utils::safeUnserialize($var);
++    if ( Utils::isSerialized($var)) {
++        $var = $allow_serialized_data ? Utils::safeUnserialize($var) : '';
+     }
+ 
+     return is_scalar($var) ? sanitize_text_field(wp_unslash($var)) : $var;
+diff --git a/src/Helpers/Utils.php b/src/Helpers/Utils.php
+--- a/src/Helpers/Utils.php
++++ b/src/Helpers/Utils.php
+@@ -130,9 +130,9 @@ public static function removeBackslashes($data)
+     }
+ 
+     /**
+-     * The regular expression attempts to capture the basic structure of a serialized array
+-     * or object. This is more robust than the is_serialized() function but still not perfect.
++     * The regular expression attempts to capture the basic structure of all data types that can be serialized by PHP.
+      *
++     * @unreleased Support all types of serialized data instead of only objects and arrays
+      * @since 3.17.2
+      */
+     public static function containsSerializedDataRegex($data): bool
+@@ -141,7 +141,15 @@ public static function containsSerializedDataRegex($data): bool
+             return false;
+         }
+ 
+-        $pattern = '/(a:\d+:\{.*\})|(O:\d+:"[^"]+":\{.*\})/';
++        $pattern = '/
++        (a:\d+:\{.*\}) |         # Matches arrays (e.g: a:2:{i:0;s:5:"hello";i:1;i:42;})
++        (O:\d+:"[^"]+":\{.*\}) | # Matches objects (e.g: O:8:"stdClass":1:{s:4:"name";s:5:"James";})
++        (s:\d+:"[^"]*";) |       # Matches strings (e.g: s:5:"hello";)
++        (i:\d+;) |               # Matches integers (e.g: i:42;)
++        (b:[01];) |              # Matches booleans (e.g: b:1; or b:0;)
++        (d:\d+(\.\d+)?;) |       # Matches floats (e.g: d:3.14;)
++        (N;)                     # Matches NULL (e.g: N;)
++        /x';
+ 
+         return preg_match($pattern, $data) === 1;
+     }
+
+===== includes/formatting.php:717-767 =====
+/**
+ * Get cache key.
+ *
+ * @since      1.7
+ *
+ * @param string $action     Cache key prefix.
+ * @param array  $query_args Query array.
+ *
+ * @return string
+ * @deprecated 1.8.7 You can access this function from Give_Cache.
+ *
+ */
+function give_get_cache_key($action, $query_args)
+{
+    return Give_Cache::get_key($action, $query_args);
+}
+
+/**
+ * Clean variables using sanitize_text_field. Arrays are cleaned recursively.
+ * Non-scalar values are ignored.
+ *
+ * @unreleased Don't unserialize data by default and return an empty string when data is serialized and $allow_serialized_data is false
+ * @since 3.17.2 Safe unserialize data by default
+ * @since  1.8
+ *
+ * @param string|array $var
+ *
+ * @return string|array
+ */
+function give_clean($var, $allow_serialized_data = false)
+{
+    if (is_array($var)) {
+        return array_map('give_clean', $var);
+    }
+
+    if ( Utils::isSerialized($var)) {
+        $var = $allow_serialized_data ? Utils::safeUnserialize($var) : '';
+    }
+
+    return is_scalar($var) ? sanitize_text_field(wp_unslash($var)) : $var;
+}
+
+/**
+ * Transforms php.ini notation for numbers (like '2M') to an integer.
+ *
+ * @since 1.8
+ *
+ * @param $size
+ *
+ * @return int
+ */
+
+===== src/Helpers/Utils.php:115-169 =====
+    /**
+     * @since 3.17.2
+     */
+    public static function removeBackslashes($data)
+    {
+        /**
+         * The stripslashes_deep() method removes only the first backslash occurrence from
+         * a given string, so we are using the ltrim() method to make sure we are removing
+         * all other occurrences. We need to remove these backslashes from the beginner of
+         * the input because attackers can use them to bypass the is_serialized() check.
+         */
+        $data = stripslashes_deep($data);
+        $data = is_string($data) ? ltrim($data, '\\') : $data;
+
+        return $data;
+    }
+
+    /**
+     * The regular expression attempts to capture the basic structure of all data types that can be serialized by PHP.
+     *
+     * @unreleased Support all types of serialized data instead of only objects and arrays
+     * @since 3.17.2
+     */
+    public static function containsSerializedDataRegex($data): bool
+    {
+        if ( ! is_string($data)) {
+            return false;
+        }
+
+        $pattern = '/
+        (a:\d+:\{.*\}) |         # Matches arrays (e.g: a:2:{i:0;s:5:"hello";i:1;i:42;})
+        (O:\d+:"[^"]+":\{.*\}) | # Matches objects (e.g: O:8:"stdClass":1:{s:4:"name";s:5:"James";})
+        (s:\d+:"[^"]*";) |       # Matches strings (e.g: s:5:"hello";)
+        (i:\d+;) |               # Matches integers (e.g: i:42;)
+        (b:[01];) |              # Matches booleans (e.g: b:1; or b:0;)
+        (d:\d+(\.\d+)?;) |       # Matches floats (e.g: d:3.14;)
+        (N;)                     # Matches NULL (e.g: N;)
+        /x';
+
+        return preg_match($pattern, $data) === 1;
+    }
+
+    /**
+     * @since 3.17.2
+     */
+    public static function isSerialized($data): bool
+    {
+        $data = self::removeBackslashes($data);
+
+        if (is_serialized($data) || self::containsSerializedDataRegex($data)) {
+            return true;
+        }
+
+        return false;
+    }

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-vg7j-7cwx-8wgw",
+  "summary": "The first patch checks only for a `$where` key at the top level of `match` (or on each item when `match` is an array). A `$where` nested inside a logical operator still reaches MongoDB. The second patch replaces the shallow check with a recursive `throwOn$where`.",
+  "bypass_reasons": [
+    {
+      "check": "lib/helpers/populate/getModelsMapForPopulate.js, getModelsMapForPopulate (regular ref/refPath populate): the `$where` check added after resolving `match` only tests `match.$where`, or `item.$where` for each item of an array `match`.",
+      "bypass": "A populate `match` (passed directly, or returned by a match function) that nests `$where` under a logical operator, e.g. `populate({ path: 'x', match: { $or: [{ $where: 'malicious JS' }] } })` or `{ $and: [{ $where: '...' }] }` / `{ $nor: [...] }`. There is no top-level `$where` key, so the check passes. `data.match` is then merged into the populate query and sent to MongoDB, which runs the server-side JavaScript in `$where`.",
+      "fixed_by": "The second patch replaces the inline check with `throwOn$where(match)`. This new helper walks every key of `match` recursively, including nested objects and arrays, and throws a MongooseError if it finds a `$where` key at any depth."
+    },
+    {
+      "check": "lib/helpers/populate/getModelsMapForPopulate.js, _virtualPopulate (virtual populate): the same shallow check, applied to `match` resolved from `options.match`, `virtual.options.match` or `virtual.options.options.match`.",
+      "bypass": "Virtual populate with a `match` such as `{ $or: [{ $where: '...' }] }`, or `$where` under any nested object or array. The check only looks at top-level keys, so the nested `$where` is passed to the foreign model's query and runs on the server.",
+      "fixed_by": "The second patch replaces the inline check in `_virtualPopulate` with the recursive `throwOn$where(match)`, which rejects `$where` at any depth."
+    }
+  ]
+}

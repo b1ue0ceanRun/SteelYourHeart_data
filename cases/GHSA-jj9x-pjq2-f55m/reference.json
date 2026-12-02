@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-jj9x-pjq2-f55m",
+  "summary": "The second patch adds the missing control-character and semicolon check for the deprecated **kwargs path in RequestHandler.set_cookie. The first patch only checked the lowercase named parameters.",
+  "bypass_reasons": [
+    {
+      "check": "tornado/web.py, RequestHandler.set_cookie: the first patch's new loop only checks the named parameters name, domain, path and samesite for control characters and ';'. Values passed through the deprecated **kwargs path are never checked.",
+      "bypass": "Pass a capitalized or legacy keyword argument instead of the lowercase one, for example set_cookie(\"n\", \"v\", Domain=\"example.com; SameSite=None\") or Path=\"/; Domain=evil.com\" or SameSite=\"Lax; Secure\". Python treats Domain= as a separate argument from domain=, so it lands in kwargs and skips the check. The `for k, v in kwargs.items(): morsel[k] = v` loop then writes it into the Morsel. Morsel's __setitem__ is case-insensitive, so the value becomes the real domain/path/samesite attribute. The stdlib does not reject ';' in attribute values, so the embedded '; Attr=...' is written as-is into the Set-Cookie header. This lets an attacker inject arbitrary cookie attributes and change the cookie's security attributes.",
+      "fixed_by": "tornado/web.py, RequestHandler.set_cookie: the second patch adds a loop over kwargs.items() that runs re.search(r\"[\\x00-\\x20\\x3b\\x7f]\", str(v)) on each value and raises http.cookies.CookieError before anything is written to the Morsel. This applies the same check to the deprecated or capitalized arguments."
+    }
+  ]
+}

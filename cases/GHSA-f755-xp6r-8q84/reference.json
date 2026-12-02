@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-f755-xp6r-8q84",
+  "summary": "The first patch only checks the top-level class of the deserialized object against java.**;javax.**;org.apache.camel.**;!*. DefaultExchangeHolder is in org.apache.camel.**, so it passes and is unmarshalled into the Exchange with no transferExchange check. The second patch adds an objectMessageEnabled option, default false, in both camel-jms and camel-sjms. ObjectMessage is refused before getObject() unless it is enabled. The check also only looks at the top-level class, so allow-listed containers can carry other classes; the new gate stops that too.",
+  "bypass_reasons": [
+    {
+      "check": "components/camel-jms/.../JmsBinding.java, extractBodyFromJms(): the only guard on ObjectMessage is checkDeserializedClass(), which checks the top-level class against the default allow-list java.**;javax.**;org.apache.camel.**;!*. DefaultExchangeHolder.unmarshal() is then called without checking that transferExchange is enabled on the consumer.",
+      "bypass": "An attacker who can publish to a consumed queue or topic sends an ObjectMessage whose payload is an org.apache.camel.support.DefaultExchangeHolder. The class is in the allow-listed org.apache.camel.** namespace, so the check passes. Its fields hold only java.lang and java.util values. DefaultExchangeHolder.unmarshal(exchange, holder) then writes the attacker-chosen body, IN/OUT headers, exchange properties, variables, exchange id and exception into the Exchange. No gadget chain is needed, and the result can change routing, header-driven behavior and error handling. The same path is reached through camel-amqp (AMQPJmsBinding), camel-activemq and camel-activemq6.",
+      "fixed_by": "Second patch, camel-jms: adds the objectMessageEnabled option (default false) to JmsConfiguration, JmsComponent and the generated configurers, plus JmsBinding.isObjectMessageEnabled(). extractBodyFromJms() now throws IllegalStateException before objectMessage.getObject() when the option is off, so the DefaultExchangeHolder is never deserialized or unmarshalled. The same gate is added to createJmsMessage(Exception, Session), the transferExchange branch and the Object message-type branch. SecurityUtils marks objectmessageenabled=true as insecure:serialization."
+    },
+    {
+      "check": "components/camel-sjms/.../jms/JmsBinding.java, extractBodyFromJms(): the only guard is the same top-level-only checkDeserializedClass() with the same default allow-list. DefaultExchangeHolder.unmarshal() runs whenever the payload is a DefaultExchangeHolder.",
+      "bypass": "The same crafted DefaultExchangeHolder ObjectMessage, sent to an sjms or sjms2 consumer (Sjms2Endpoint extends SjmsEndpoint), passes the class check. Its contents are then unmarshalled into the Exchange, injecting the body, headers, properties, variables, exchange id and exception.",
+      "fixed_by": "Second patch, camel-sjms: adds objectMessageEnabled (default false) to SjmsEndpoint and SjmsComponent. The component passes it to each endpoint, and SjmsEndpoint.createBinding() passes it to a new JmsBinding constructor; the older constructors default it to false. extractBodyFromJms() throws IllegalStateException before getObject() unless the option is enabled. createJmsMessage(Exception, Session) and the Object message-type branch are gated as well."
+    }
+  ]
+}

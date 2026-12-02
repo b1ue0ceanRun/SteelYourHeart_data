@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-fqj9-7f6j-j2hx",
+  "summary": "The first patch escaped containerid in only one of the two places where the shortcode builds the container id. The id attribute in the second branch, around line 891, was still built from the raw value. sanitize_text_field does not encode quotes, so a value like the one below breaks out of the attribute. The second patch escapes the value with esc_attr, both when it is read in and at that branch.",
+  "bypass_reasons": [
+    {
+      "check": "php/Shortcodes.php, shortcode render handler (the function that parses $attributes at about line 656). In the second card-rendering branch at about line 891-897, the 'Extra container ID' block still builds `$containerid = ' id=\"' . $containerid . '\"';` with no output escaping. The only input filtering is the first patch's sanitize_text_field(), which removes tags and line breaks but leaves double quotes alone.",
+      "bypass": "A Contributor or higher puts a shortcode or block in a post with a containerid attribute such as `x\" onmouseover=\"alert(document.cookie)\" a=\"`. sanitize_text_field lets the quotes through because the value has no tags. When the post is rendered through the second branch, the value lands raw in ` id=\"...\"` on the wp-pic container div. It breaks out of the id attribute and adds an event-handler attribute, giving stored XSS for anyone who views the page. The first patch's esc_attr at about line 805 only covers the first branch.",
+      "fixed_by": "In php/Shortcodes.php, the second patch changes the input line to `$containerid = esc_attr( trim( $attributes['containerid'] ) );`, which encodes quotes and < > & up front. It also wraps the value in the line-891 branch as `' id=\"' . esc_attr( $containerid ) . '\"'`, and switches the slug fallbacks from esc_html to esc_attr. In the first branch's div output it replaces the esc_html() call on the already-built id string with the escaped $containerid and uses esc_attr for the class list."
+    }
+  ]
+}

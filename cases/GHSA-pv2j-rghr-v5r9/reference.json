@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-pv2j-rghr-v5r9",
+  "summary": "The second patch adds 'format' and 'format_map' to _SANDBOX_BLOCKED_CALLS, so the first patch's call check (now also covering obj.method(...) calls) rejects the str.format read primitive. The second patch's other changes (approval registry, MCP SSE auth, platform delete permissions, webhooks, UI host binding, jobs path validation) are separate issues. Possible remaining issue, not checked: if _safe_getattr only blocks underscore names, getattr(s, \"for\"+\"mat\") might still reach format.",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai-agents/praisonaiagents/tools/python_tools.py, _SANDBOX_BLOCKED_CALLS used by _validate_code_ast (host-side) and the AST check inside the _execute_code_sandboxed wrapper: 'format'/'format_map' not in the blocked-call set; string-literal check only looks for blocked substrings in each literal on its own",
+      "bypass": "Build a dunder name at runtime (und = \"_\"*2; key = und+\"class\"+und) so no string literal contains a blocked name, then call (\"{0.\"+key+\".\"+und+\"qualname\"+und+\"}\").format(obj). str.format resolves dotted fields with C-level PyObject_GetAttr, never going through _safe_getattr or the attribute blocklist, which gives a read of any blocklisted attribute (__class__, __qualname__, __bases__, __globals__, __dict__, __self__) in the default sandbox mode.",
+      "fixed_by": "Second patch adds 'format' and 'format_map' to _SANDBOX_BLOCKED_CALLS in python_tools.py. The first patch's ast.Attribute call check (func.attr in blocked calls), run on the host in _validate_code_ast and inside the subprocess wrapper via blocked_calls = set(_SANDBOX_BLOCKED_CALLS), now rejects fmt.format(...) / fmt.format_map(...)."
+    }
+  ]
+}

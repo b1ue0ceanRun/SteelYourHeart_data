@@ -1,0 +1,41 @@
+The following is a fix for a server-side request forgery (SSRF) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable server-side request forgery (SSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java b/src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java
+--- a/src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java
++++ b/src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java
+@@ -488,7 +488,8 @@ private Locale _deSerializeBCP47Locale(String value, int ix, String first, Strin
+         }
+ 
+         protected InetSocketAddress _inetSocketAddress(String host, int port) {
+-            return new InetSocketAddress(host, port);
++            // 05-May-2026, tatu: [databind#5951] Prevent DNS lookup:
++            return InetSocketAddress.createUnresolved(host, port);
+         }
+     }
+ 
+
+===== src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java:115-122 =====
+        } else if (rawType == Charset.class) {
+            kind = Std.STD_CHARSET;
+        } else if (rawType == TimeZone.class) {
+            kind = Std.STD_TIME_ZONE;
+        } else if (rawType == InetAddress.class) {
+            kind = Std.STD_INET_ADDRESS;
+        } else if (rawType == InetSocketAddress.class) {
+            kind = Std.STD_INET_SOCKET_ADDRESS;
+
+===== src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java:353-355 =====
+            case STD_INET_ADDRESS:
+                return InetAddress.getByName(value);
+            case STD_INET_SOCKET_ADDRESS:
+
+===== src/main/java/com/fasterxml/jackson/databind/deser/std/FromStringDeserializer.java:488-496 =====
+        }
+
+        protected InetSocketAddress _inetSocketAddress(String host, int port) {
+            // 05-May-2026, tatu: [databind#5951] Prevent DNS lookup:
+            return InetSocketAddress.createUnresolved(host, port);
+        }
+    }
+
+    // @since 2.12 to simplify logic a bit: should not use coercions when reading

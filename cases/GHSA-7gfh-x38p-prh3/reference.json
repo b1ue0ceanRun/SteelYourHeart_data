@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-7gfh-x38p-prh3",
+  "summary": "The first patch only guarded the left-hand target of a #set path (set.ts resolveSetPath/isBlockedPathKey). Every read path in references.ts was left unfiltered, so an attacker can reach Function through constructor chains and get RCE. The second patch moves the guard into prototype-guard.ts and applies it to property, index, method and root-identifier reads.",
+  "bypass_reasons": [
+    {
+      "check": "src/compile/references.ts, References.getAttributes (the property branch). After the first patch it still returns baseRef[property.id] with no key filtering.",
+      "bypass": "The #set right-hand side (or any rendered reference) such as $x.constructor.constructor(\"return process.mainModule.require('child_process').execSync('whoami').toString()\") with context {x:{}}. Reading .constructor gives Object, and the next .constructor gives Function. Calling the result builds an attacker-controlled function, and #set($r=$f())$r runs it, which is arbitrary code execution. set.ts only checks the target $f, so this passes.",
+      "fixed_by": "references.ts getAttributes now calls isBlockedPathKey(baseRef, property.id), which is the shared isBlockedPrototypeKey in the new prototype-guard.ts, and returns undefined for __proto__, for prototype on functions, and for constructor/prototype keys the object does not own."
+    },
+    {
+      "check": "src/compile/references.ts, References.getPropMethod. It reads baseRef[id] and calls it with no key filtering.",
+      "bypass": "A method-call segment named constructor, as in the PoC's final .constructor(\"...\") call on Object, or $x.constructor(...) and similar. It resolves the inherited constructor (for example Function from Object) and invokes it with attacker-supplied arguments, which builds a Function from a code string.",
+      "fixed_by": "getPropMethod now checks isBlockedPathKey(baseRef, id) before reading baseRef[id] and throws a TypeError instead of calling it."
+    },
+    {
+      "check": "src/compile/references.ts, References.getPropIndex. It reads baseRef[key] for a bracket index with no filtering.",
+      "bypass": "Bracket syntax such as $x[\"constructor\"][\"constructor\"] or $x['__proto__']. It walks the prototype chain to Object/Function or Object.prototype the same way the dotted-property read does, so it would get past a fix that only covered .property access.",
+      "fixed_by": "getPropIndex now calls isBlockedPathKey(baseRef, String(key)) and returns undefined for blocked keys."
+    },
+    {
+      "check": "src/compile/references.ts, References.getReferences (root lookup context[ast.id] and `text in context`) and getLocal (`id in local[contextId]`). These used inherited-property lookups on the root identifier.",
+      "bypass": "Root references that name inherited keys of the context object, such as $constructor or $__proto__. context['constructor'] resolves to Object (and its .constructor to Function), and context['__proto__'] to Object.prototype. Because the `in` checks also match inherited members, these identifiers are treated as defined. That opens another starting point for reaching Function or Object.prototype without a property step on a user variable.",
+      "fixed_by": "getReferences now returns undefined for a root id that isBlockedPathKey(context, ast.id) blocks, and the `in` checks in getReferences and getLocal were replaced with own-property hasOwnProperty checks. set.ts resolveSetPath also now runs the root id through isBlockedPrototypeKey instead of comparing only against __proto__."
+    }
+  ]
+}

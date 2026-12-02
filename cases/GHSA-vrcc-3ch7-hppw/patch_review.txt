@@ -1,0 +1,605 @@
+The following is a fix for a denial of service vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable denial of service vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/openapi3filter/req_resp_decoder.go b/openapi3filter/req_resp_decoder.go
+--- a/openapi3filter/req_resp_decoder.go
++++ b/openapi3filter/req_resp_decoder.go
+@@ -1124,6 +1124,9 @@ func pathFromKeys(kk []string) []any {
+ // Every item is parsed as a primitive value.
+ // The function returns an error when an error happened while parse array's items.
+ func parseArray(raw []string, schemaRef *openapi3.SchemaRef) ([]any, error) {
++	if schemaRef.Value.Items == nil || schemaRef.Value.Items.Value == nil {
++		return nil, fmt.Errorf("array items schema is required for decoding")
++	}
+ 	var value []any
+ 	for i, v := range raw {
+ 		item, err := parsePrimitive(v, schemaRef.Value.Items)
+@@ -1418,6 +1421,9 @@ func UrlencodedBodyDecoder(body io.Reader, header http.Header, schema *openapi3.
+ 		case propType.Is("object"):
+ 			return nil, fmt.Errorf("unsupported schema of request body's property %q", propName)
+ 		case propType.Is("array"):
++			if propSchema.Value.Items == nil || propSchema.Value.Items.Value == nil {
++				return nil, fmt.Errorf("unsupported schema of request body's property %q: array items required", propName)
++			}
+ 			items := propSchema.Value.Items.Value
+ 			if !(items.Type.Is("string") || items.Type.Is("integer") || items.Type.Is("number") || items.Type.Is("boolean")) {
+ 				return nil, fmt.Errorf("unsupported schema of request body's property %q", propName)
+@@ -1561,6 +1567,9 @@ func MultipartBodyDecoder(body io.Reader, header http.Header, schema *openapi3.S
+ 				}
+ 			}
+ 			if valueSchema.Value.Type.Is("array") {
++				if valueSchema.Value.Items == nil {
++					return nil, fmt.Errorf("unsupported schema of multipart part %q: array items required", name)
++				}
+ 				valueSchema = valueSchema.Value.Items
+ 			}
+ 		}
+
+===== openapi3filter/req_resp_decoder.go:234-341 =====
+// decodeStyledParameter returns a value of an operation's parameter from HTTP request for
+// parameters defined using the style format, and whether the parameter is supplied in the input.
+// The function returns ParseError when HTTP request contains an invalid value of a parameter.
+func decodeStyledParameter(param *openapi3.Parameter, input *RequestValidationInput) (any, bool, error) {
+	sm, err := param.SerializationMethod()
+	if err != nil {
+		return nil, false, err
+	}
+
+	var dec valueDecoder
+	switch param.In {
+	case openapi3.ParameterInPath:
+		if len(input.PathParams) == 0 {
+			return nil, false, nil
+		}
+		dec = &pathParamDecoder{pathParams: input.PathParams}
+	case openapi3.ParameterInQuery:
+		if len(input.GetQueryParams()) == 0 {
+			return nil, false, nil
+		}
+		dec = &urlValuesDecoder{values: input.GetQueryParams()}
+	case openapi3.ParameterInHeader:
+		dec = &headerParamDecoder{header: input.Request.Header}
+	case openapi3.ParameterInCookie:
+		dec = &cookieParamDecoder{req: input.Request}
+	default:
+		return nil, false, fmt.Errorf("unsupported parameter's 'in': %s", param.In)
+	}
+
+	return decodeValue(dec, param.Name, sm, param.Schema, param.Required)
+}
+
+func decodeValue(dec valueDecoder, param string, sm *openapi3.SerializationMethod, schema *openapi3.SchemaRef, required bool) (any, bool, error) {
+	var found bool
+
+	if len(schema.Value.AllOf) > 0 {
+		var value any
+		var err error
+		for _, sr := range schema.Value.AllOf {
+			var f bool
+			value, f, err = decodeValue(dec, param, sm, sr, required)
+			found = found || f
+			if value == nil || err != nil {
+				break
+			}
+		}
+		return value, found, err
+	}
+
+	if len(schema.Value.AnyOf) > 0 {
+		for _, sr := range schema.Value.AnyOf {
+			value, f, _ := decodeValue(dec, param, sm, sr, required)
+			found = found || f
+			if value != nil {
+				return value, found, nil
+			}
+		}
+		if required {
+			return nil, found, fmt.Errorf("decoding anyOf for parameter %q failed", param)
+		}
+		return nil, found, nil
+	}
+
+	if len(schema.Value.OneOf) > 0 {
+		isMatched := 0
+		var value any
+		for _, sr := range schema.Value.OneOf {
+			v, f, _ := decodeValue(dec, param, sm, sr, required)
+			found = found || f
+			if v != nil {
+				value = v
+				isMatched++
+			}
+		}
+		if isMatched >= 1 {
+			return value, found, nil
+		}
+		if required {
+			return nil, found, fmt.Errorf("decoding oneOf failed: %q is required", param)
+		}
+		return nil, found, nil
+	}
+
+	if schema.Value.Not != nil {
+		// TODO(decode not): handle decoding "not" JSON Schema
+		return nil, found, errors.New("not implemented: decoding 'not'")
+	}
+
+	if schema.Value.Type != nil {
+		var decodeFn func(param string, sm *openapi3.SerializationMethod, schema *openapi3.SchemaRef) (any, bool, error)
+		switch {
+		case schema.Value.Type.Is("array"):
+			decodeFn = func(param string, sm *openapi3.SerializationMethod, schema *openapi3.SchemaRef) (any, bool, error) {
+				res, b, e := dec.DecodeArray(param, sm, schema)
+				if len(res) == 0 {
+					return nil, b, e
+				}
+				return res, b, e
+			}
+		case schema.Value.Type.Is("object"):
+			decodeFn = func(param string, sm *openapi3.SerializationMethod, schema *openapi3.SchemaRef) (any, bool, error) {
+				return dec.DecodeObject(param, sm, schema)
+			}
+		default:
+			decodeFn = dec.DecodePrimitive
+		}
+		return decodeFn(param, sm, schema)
+	}
+
+===== openapi3filter/req_resp_decoder.go:524-640 =====
+func (d *urlValuesDecoder) DecodeArray(param string, sm *openapi3.SerializationMethod, schema *openapi3.SchemaRef) ([]any, bool, error) {
+	if sm.Style == "deepObject" {
+		return nil, false, invalidSerializationMethodErr(sm)
+	}
+
+	values, ok := d.values[param]
+	if len(values) == 0 {
+		// HTTP request does not contain a value of the target query parameter.
+		return nil, ok, nil
+	}
+	if !sm.Explode {
+		var delim string
+		switch sm.Style {
+		case "form":
+			delim = ","
+		case "spaceDelimited":
+			delim = " "
+		case "pipeDelimited":
+			delim = "|"
+		}
+		// strings.Split always allocates a new slice, even when the delimiter
+		// is absent (single-element arrays — the common case). Reuse values[:1].
+		if strings.Contains(values[0], delim) {
+			values = strings.Split(values[0], delim)
+		} else {
+			values = values[:1]
+		}
+	}
+	val, err := d.parseArray(values, schema)
+	return val, ok, err
+}
+
+// parseArray returns an array that contains items from a raw array.
+// Every item is parsed as a primitive value.
+// The function returns an error when an error happened while parse array's items.
+func (d *urlValuesDecoder) parseArray(raw []string, schemaRef *openapi3.SchemaRef) ([]any, error) {
+	var value []any
+
+	for i, v := range raw {
+		item, err := d.parseValue(v, schemaRef.Value.Items)
+		if err != nil {
+			if v, ok := err.(*ParseError); ok {
+				return nil, &ParseError{path: []any{i}, Cause: v}
+			}
+			return nil, fmt.Errorf("item %d: %w", i, err)
+		}
+
+		// If the items are nil, then the array is nil. There shouldn't be case where some values are actual primitive
+		// values and some are nil values.
+		if item == nil {
+			return nil, nil
+		}
+		value = append(value, item)
+	}
+	// If the array has only one element and that element is an empty string, it means no value exists, so return nil.
+	if len(value) == 1 {
+		if str, ok := value[0].(string); ok && str == "" {
+			return nil, nil
+		}
+	}
+	return value, nil
+}
+
+func (d *urlValuesDecoder) parseValue(v string, schema *openapi3.SchemaRef) (any, error) {
+	if len(schema.Value.AllOf) > 0 {
+		var value any
+		var err error
+		for _, sr := range schema.Value.AllOf {
+			value, err = d.parseValue(v, sr)
+			if value == nil || err != nil {
+				break
+			}
+		}
+		return value, err
+	}
+
+	if len(schema.Value.AnyOf) > 0 {
+		var value any
+		var err error
+		for _, sr := range schema.Value.AnyOf {
+			if value, err = d.parseValue(v, sr); err == nil {
+				return value, nil
+			}
+		}
+
+		return nil, err
+	}
+
+	if len(schema.Value.OneOf) > 0 {
+		isMatched := 0
+		var value any
+		var err error
+		for _, sr := range schema.Value.OneOf {
+			result, err := d.parseValue(v, sr)
+			if err == nil {
+				value = result
+				isMatched++
+			}
+		}
+		if isMatched == 1 {
+			return value, nil
+		} else if isMatched > 1 {
+			return nil, fmt.Errorf("decoding oneOf failed: %d schemas matched", isMatched)
+		} else if isMatched == 0 {
+			return nil, fmt.Errorf("decoding oneOf failed: %d schemas matched", isMatched)
+		}
+
+		return nil, err
+	}
+
+	if schema.Value.Not != nil {
+		// TODO(decode not): handle decoding "not" JSON Schema
+		return nil, errors.New("not implemented: decoding 'not'")
+	}
+
+	return parsePrimitive(v, schema)
+}
+
+===== openapi3filter/req_resp_decoder.go:1123-1205 =====
+// parseArray returns an array that contains items from a raw array.
+// Every item is parsed as a primitive value.
+// The function returns an error when an error happened while parse array's items.
+func parseArray(raw []string, schemaRef *openapi3.SchemaRef) ([]any, error) {
+	if schemaRef.Value.Items == nil || schemaRef.Value.Items.Value == nil {
+		return nil, fmt.Errorf("array items schema is required for decoding")
+	}
+	var value []any
+	for i, v := range raw {
+		item, err := parsePrimitive(v, schemaRef.Value.Items)
+		if err != nil {
+			if v, ok := err.(*ParseError); ok {
+				return nil, &ParseError{path: []any{i}, Cause: v}
+			}
+			return nil, fmt.Errorf("item %d: %w", i, err)
+		}
+
+		// If the items are nil, then the array is nil. There shouldn't be case where some values are actual primitive
+		// values and some are nil values.
+		if item == nil {
+			return nil, nil
+		}
+		value = append(value, item)
+	}
+	return value, nil
+}
+
+// parsePrimitive returns a value that is created by parsing a source string to a primitive type
+// that is specified by a schema. The function returns nil when the source string is empty and the type is not "string".
+// The function panics when a schema has a non-primitive type.
+func parsePrimitive(raw string, schema *openapi3.SchemaRef) (v any, err error) {
+	for _, typ := range schema.Value.Type.Slice() {
+		if raw == "" && typ != "string" {
+			return nil, nil
+		}
+		if v, err = parsePrimitiveCase(raw, schema, typ); err == nil {
+			return
+		}
+	}
+	return
+}
+
+func parsePrimitiveCase(raw string, schema *openapi3.SchemaRef, typ string) (any, error) {
+	switch typ {
+	case "integer":
+		if schema.Value.Format == "int32" {
+			v, err := strconv.ParseInt(raw, 0, 32)
+			if err != nil {
+				return nil, &ParseError{Kind: KindInvalidFormat, Value: raw, Reason: "an invalid " + typ, Cause: err.(*strconv.NumError).Err}
+			}
+			return int32(v), nil
+		}
+		v, err := strconv.ParseInt(raw, 0, 64)
+		if err != nil {
+			return nil, &ParseError{Kind: KindInvalidFormat, Value: raw, Reason: "an invalid " + typ, Cause: err.(*strconv.NumError).Err}
+		}
+		return v, nil
+	case "number":
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return nil, &ParseError{Kind: KindInvalidFormat, Value: raw, Reason: "an invalid " + typ, Cause: err.(*strconv.NumError).Err}
+		}
+		return v, nil
+	case "boolean":
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, &ParseError{Kind: KindInvalidFormat, Value: raw, Reason: "an invalid " + typ, Cause: err.(*strconv.NumError).Err}
+		}
+		return v, nil
+	case "string":
+		return raw, nil
+	default:
+		return nil, &ParseError{Kind: KindOther, Value: raw, Reason: "schema has non primitive type " + typ}
+	}
+}
+
+// EncodingFn is a function that returns an encoding of a request body's part.
+type EncodingFn func(partName string) *openapi3.Encoding
+
+// BodyDecoder is an interface to decode a body of a request or response.
+// An implementation must return a value that is a primitive, []any, or map[string]any.
+type BodyDecoder func(io.Reader, http.Header, *openapi3.SchemaRef, EncodingFn) (any, error)
+
+
+===== openapi3filter/req_resp_decoder.go:1305-1375 =====
+// decodeBody returns a decoded body.
+// The function returns ParseError when a body is invalid.
+func decodeBody(body io.Reader, header http.Header, schema *openapi3.SchemaRef, encFn EncodingFn) (
+	string,
+	any,
+	error,
+) {
+	contentType := header.Get(headerCT)
+	if contentType == "" {
+		if _, ok := body.(*multipart.Part); ok {
+			contentType = "text/plain"
+		}
+	}
+
+	mediaType := parseMediaType(contentType)
+	encodingContentType := getEncodingContentType(encFn)
+	if isBinary(schema) && encodingContentType == "" {
+		value, err := FileBodyDecoder(body, header, schema, encFn)
+		return mediaType, value, err
+	}
+
+	if encodingContentType != "" &&
+		!contentTypeAllowedByEncoding(mediaType, encodingContentType) {
+		return "", nil, &ParseError{
+			Kind: KindOther,
+			Reason: fmt.Sprintf(
+				"%s: header %q, encoding %q",
+				prefixNotMatchingCT,
+				mediaType,
+				encodingContentType,
+			),
+		}
+	}
+
+	decoder, ok := bodyDecoders[mediaType]
+	if !ok {
+		// A binary part with no registered decoder (e.g. image/png) is read as
+		// raw bytes: encoding.contentType restricts the accepted media types but
+		// does not require a registered decoder.
+		if isBinary(schema) {
+			value, err := FileBodyDecoder(body, header, schema, encFn)
+			return mediaType, value, err
+		}
+		return "", nil, &ParseError{
+			Kind:   KindUnsupportedFormat,
+			Reason: fmt.Sprintf("%s %q", prefixUnsupportedCT, mediaType),
+		}
+	}
+	value, err := decoder(body, header, schema, encFn)
+	if err != nil {
+		return "", nil, err
+	}
+	return mediaType, value, nil
+}
+
+func init() {
+	RegisterBodyDecoder("application/json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/json-patch+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/merge-patch+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/ld+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/hal+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/vnd.api+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/octet-stream", FileBodyDecoder)
+	RegisterBodyDecoder("application/problem+json", JSONBodyDecoder)
+	RegisterBodyDecoder("application/x-www-form-urlencoded", UrlencodedBodyDecoder)
+	RegisterBodyDecoder("application/x-yaml", YamlBodyDecoder)
+	RegisterBodyDecoder("application/yaml", YamlBodyDecoder)
+	RegisterBodyDecoder("multipart/form-data", MultipartBodyDecoder)
+	RegisterBodyDecoder("text/csv", CsvBodyDecoder)
+	RegisterBodyDecoder("text/plain", PlainBodyDecoder)
+}
+
+===== openapi3filter/req_resp_decoder.go:1405-1456 =====
+func UrlencodedBodyDecoder(body io.Reader, header http.Header, schema *openapi3.SchemaRef, encFn EncodingFn) (any, error) {
+	// Validate schema of request body.
+	// By the OpenAPI 3 specification request body's schema must have type "object".
+	// Properties of the schema describes individual parts of request body.
+	if !schema.Value.Type.Is("object") {
+		return nil, errors.New("unsupported schema of request body")
+	}
+	propNames := make([]string, 0, len(schema.Value.Properties))
+	for name := range schema.Value.Properties {
+		propNames = append(propNames, name)
+	}
+	slices.Sort(propNames)
+	for _, propName := range propNames {
+		propSchema := schema.Value.Properties[propName]
+		propType := propSchema.Value.Type
+		switch {
+		case propType.Is("object"):
+			return nil, fmt.Errorf("unsupported schema of request body's property %q", propName)
+		case propType.Is("array"):
+			if propSchema.Value.Items == nil || propSchema.Value.Items.Value == nil {
+				return nil, fmt.Errorf("unsupported schema of request body's property %q: array items required", propName)
+			}
+			items := propSchema.Value.Items.Value
+			if !(items.Type.Is("string") || items.Type.Is("integer") || items.Type.Is("number") || items.Type.Is("boolean")) {
+				return nil, fmt.Errorf("unsupported schema of request body's property %q", propName)
+			}
+		}
+	}
+
+	// Parse form.
+	b, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	values, err := url.ParseQuery(string(b))
+	if err != nil {
+		return nil, err
+	}
+
+	// Make an object value from form values.
+	obj := make(map[string]any)
+	dec := &urlValuesDecoder{values: values}
+
+	if err := decodeSchemaConstructs(dec, []*openapi3.SchemaRef{schema}, obj, encFn); err != nil {
+		return nil, err
+	}
+
+	return obj, nil
+}
+
+// decodeSchemaConstructs tries to decode properties based on provided schemas.
+// This function is for decoding purposes only and not for validation.
+
+===== openapi3filter/req_resp_decoder.go:1505-1631 =====
+func MultipartBodyDecoder(body io.Reader, header http.Header, schema *openapi3.SchemaRef, encFn EncodingFn) (any, error) {
+	if !schema.Value.Type.Is("object") {
+		return nil, errors.New("unsupported schema of request body")
+	}
+
+	// Parse form.
+	values := make(map[string][]any)
+	contentType := header.Get(headerCT)
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, err
+	}
+	mr := multipart.NewReader(body, params["boundary"])
+	for {
+		var part *multipart.Part
+		if part, err = mr.NextPart(); err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		var (
+			name = part.FormName()
+			enc  *openapi3.Encoding
+		)
+		if encFn != nil {
+			enc = encFn(name)
+		}
+		subEncFn := func(string) *openapi3.Encoding { return enc }
+
+		var valueSchema *openapi3.SchemaRef
+		if len(schema.Value.AllOf) > 0 {
+			var exists bool
+			for _, sr := range schema.Value.AllOf {
+				if valueSchema, exists = sr.Value.Properties[name]; exists {
+					break
+				}
+			}
+			if !exists {
+				return nil, &ParseError{Kind: KindOther, Cause: fmt.Errorf("part %s: undefined", name)}
+			}
+		} else {
+			// If the property's schema has type "array" it is means that the form contains a few parts with the same name.
+			// Every such part has a type that is defined by an items schema in the property's schema.
+			var exists bool
+			if valueSchema, exists = schema.Value.Properties[name]; !exists {
+				if anyProperties := schema.Value.AdditionalProperties.Has; anyProperties != nil {
+					switch *anyProperties {
+					case true:
+						// additionalProperties: true
+						continue
+					default:
+						// additionalProperties: false
+						return nil, &ParseError{Kind: KindOther, Cause: fmt.Errorf("part %s: undefined", name)}
+					}
+				}
+				if schema.Value.AdditionalProperties.Schema == nil {
+					return nil, &ParseError{Kind: KindOther, Cause: fmt.Errorf("part %s: undefined", name)}
+				}
+				if valueSchema, exists = schema.Value.AdditionalProperties.Schema.Value.Properties[name]; !exists {
+					return nil, &ParseError{Kind: KindOther, Cause: fmt.Errorf("part %s: undefined", name)}
+				}
+			}
+			if valueSchema.Value.Type.Is("array") {
+				if valueSchema.Value.Items == nil {
+					return nil, fmt.Errorf("unsupported schema of multipart part %q: array items required", name)
+				}
+				valueSchema = valueSchema.Value.Items
+			}
+		}
+
+		partHeader := http.Header(part.Header)
+		var value any
+		if _, value, err = decodeBody(part, partHeader, valueSchema, subEncFn); err != nil {
+			if v, ok := err.(*ParseError); ok {
+				return nil, &ParseError{path: []any{name}, Cause: v}
+			}
+			return nil, fmt.Errorf("part %s: %w", name, err)
+		}
+
+		// Parse primitive types when no content type is explicitly provided, or the content type is set to text/plain
+		if contentType := partHeader.Get(headerCT); contentType == "" || contentType == "text/plain" {
+			if value, err = parsePrimitive(value.(string), valueSchema); err != nil {
+				if v, ok := err.(*ParseError); ok {
+					return nil, &ParseError{path: []any{name}, Cause: v}
+				}
+				return nil, fmt.Errorf("part %s: %w", name, err)
+			}
+		}
+
+		values[name] = append(values[name], value)
+	}
+
+	allTheProperties := make(map[string]*openapi3.SchemaRef)
+	if len(schema.Value.AllOf) > 0 {
+		for _, sr := range schema.Value.AllOf {
+			maps.Copy(allTheProperties, sr.Value.Properties)
+			if addProps := sr.Value.AdditionalProperties.Schema; addProps != nil {
+				maps.Copy(allTheProperties, addProps.Value.Properties)
+			}
+		}
+	} else {
+		maps.Copy(allTheProperties, schema.Value.Properties)
+		if addProps := schema.Value.AdditionalProperties.Schema; addProps != nil {
+			maps.Copy(allTheProperties, addProps.Value.Properties)
+		}
+	}
+
+	// Make an object value from form values.
+	obj := make(map[string]any)
+	for name, prop := range allTheProperties {
+		vv := values[name]
+		if len(vv) == 0 {
+			continue
+		}
+		if prop.Value.Type.Is("array") {
+			obj[name] = vv
+		} else {
+			obj[name] = vv[0]
+		}
+	}
+
+	return obj, nil
+}
+
+// FileBodyDecoder is a body decoder that decodes a file body to a string.

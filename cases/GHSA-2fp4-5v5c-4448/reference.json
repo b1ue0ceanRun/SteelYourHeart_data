@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-2fp4-5v5c-4448",
+  "summary": "The first patch added ownership checks to ServeGetPlaylist and ServeDeletePlaylist. Both checks rely on playlist.UserID, which Store.Read takes from the first segment of the raw, attacker-controlled path. Nothing cleaned that path or kept it inside the playlist directory. The second patch adds fileutil.SafeJoin to keep paths inside the playlist directory and reads the owner from the cleaned path.",
+  "bypass_reasons": [
+    {
+      "check": "playlist/playlist.go, Store.Read: playlist.UserID = userIDFromPath(relPath) (via firstPathEl) reads the raw relPath, not the cleaned one. The new ownership checks in ServeGetPlaylist and ServeDeletePlaylist (server/ctrlsubsonic/handlers_playlist.go) trust this value.",
+      "bypass": "An authenticated user with ID N sends a base64 playlist id that decodes to \"N/../M/victim.m3u\". playlistIDDecode does no cleaning, so firstPathEl returns \"N\" and UserID becomes N. The check `playlist.UserID != user.ID` then passes, while filepath.Join resolves the path to M's playlist. In getPlaylist this exposes another user's private playlist (name, comment, songs). In deletePlaylist it lets Store.Delete remove that playlist.",
+      "fixed_by": "playlist/playlist.go, Store.Read: the path is now built with fileutil.SafeJoin. The new code computes cleanRel = filepath.Rel(basePath, absPath) and takes UserID and Name from cleanRel. The traversal prefix is resolved away, so the victim's real user ID appears and the ownership checks reject the request."
+    },
+    {
+      "check": "playlist/playlist.go, Store.Read and Store.Delete: filepath.Join(s.basePath, relPath) with no check that the result stays inside basePath",
+      "bypass": "An id that decodes to \"N/../../sensitive/secret.m3u\" gives the attacker's own ID as the first segment, so the ownership check passes. The joined path then escapes the playlist directory. getPlaylist reads any M3U-parseable file on the host, returning its #GONIC-NAME and #GONIC-COMMENT values, and can be used to probe whether files exist. deletePlaylist runs os.Remove on any file outside the playlists directory that Read can parse.",
+      "fixed_by": "fileutil/fileutil.go adds SafeJoin, which joins the paths and returns ErrEscapesBase if the result fails HasPrefix(abs, base). playlist/playlist.go uses it in Store.Read and Store.Delete, so paths outside basePath are rejected."
+    },
+    {
+      "check": "server/ctrlsubsonic/handlers_playlist.go, ServeCreateOrUpdatePlaylist: the existing-playlist load uses the inverted condition `err != nil && pl != nil`. playlist/playlist.go, Store.Write has no path containment.",
+      "bypass": "Because of the inverted condition, the existing playlist is never loaded, so playlist.UserID stays 0. The ownership check `playlist.UserID != 0 && playlist.UserID != user.ID` is therefore always skipped. Any user can send createPlaylist or updatePlaylist with another user's playlist id and overwrite it. A traversal id also makes Store.Write create directories and write files outside the playlist directory.",
+      "fixed_by": "The condition in ServeCreateOrUpdatePlaylist is corrected to `err == nil && pl != nil`, so the existing owner is loaded (using the cleaned-path UserID) and the ownership check applies. Store.Write now uses fileutil.SafeJoin and rejects paths outside the playlist directory."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-gch2-phqh-fg9q",
+  "summary": "",
+  "bypass_reasons": [
+    {
+      "check": "packages/core/src/utils/string.ts, jsStringEscape. The first patch sends x-enumDescriptions, x-enumdescriptions and x-enum-descriptions values (and x-enumNames values) through this function in getEnumDescriptions and getEnumNames in packages/core/src/getters/enum.ts. Its character class only covers quotes, backslash and line terminators, so '*' and '/' pass through unchanged.",
+      "bypass": "An OpenAPI spec puts a description like \"pwned */ }; import('child_process').then(cp => cp.execSync('touch pwned')); const a = { /*\" in x-enumDescriptions. The input has no quotes or newlines, or the payload is rewritten in JSFuck as in the bypass report, so the escaping changes nothing. getEnumImplementation writes the description inside a /** ... */ comment in the generated enum file. The '*/' closes the comment early, the code after it runs as top-level code in the generated client, and the trailing '/*' hides the leftover comment closer. The result is arbitrary code execution wherever the generated client is used.",
+      "fixed_by": "packages/core/src/utils/string.ts, jsStringEscape: the second patch adds '/' and '*' to the regex character class and to the backslash-escape case, so '*/' comes out as '\\*\\/'. That can no longer close the surrounding comment, so the payload stays inside it."
+    }
+  ]
+}

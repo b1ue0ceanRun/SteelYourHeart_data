@@ -1,0 +1,1139 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== src/Formie.php:167-209 =====
+    public function getCpNavItem(): ?array
+    {
+        $nav = parent::getCpNavItem();
+
+        /* @var Settings $settings */
+        $settings = Formie::$plugin->getSettings();
+
+        $nav['label'] = $this->getPluginName();
+
+        if (Craft::$app->getUser()->checkPermission('formie-accessForms')) {
+            $nav['subnav']['forms'] = [
+                'label' => Craft::t('formie', 'Forms'),
+                'url' => 'formie/forms',
+            ];
+        }
+
+        if (Craft::$app->getUser()->checkPermission('formie-accessSubmissions')) {
+            $nav['subnav']['submissions'] = [
+                'label' => Craft::t('formie', 'Submissions'),
+                'url' => 'formie/submissions',
+            ];
+        }
+
+        if (Craft::$app->getUser()->checkPermission('formie-accessSentNotifications') && $settings->sentNotifications) {
+            $nav['subnav']['sentNotifications'] = [
+                'label' => Craft::t('formie', 'Sent Notifications'),
+                'url' => 'formie/sent-notifications',
+            ];
+        }
+
+        if (Craft::$app->getUser()->checkPermission('formie-accessSettings')) {
+            $nav['subnav']['settings'] = [
+                'label' => Craft::t('formie', 'Settings'),
+                'url' => 'formie/settings',
+            ];
+        }
+
+        return $nav;
+    }
+
+
+    // Protected Methods
+    // =========================================================================
+
+===== src/Formie.php:314-419 =====
+    private function _registerPermissions(): void
+    {
+        Event::on(UserPermissions::class, UserPermissions::EVENT_REGISTER_PERMISSIONS, function(RegisterUserPermissionsEvent $event) {
+            $formPermissions = [
+                'formie-createForms' => [
+                    'label' => Craft::t('formie', 'Create forms'),
+                    'nested' => [
+                        'formie-createFormAppearance' => ['label' => Craft::t('formie', 'Show form appearance tab')],
+                        'formie-createFormBehavior' => ['label' => Craft::t('formie', 'Show form behaviour tab')],
+                        'formie-createNotifications' => ['label' => Craft::t('formie', 'Show form email notifications tab')],
+                        'formie-createFormIntegrations' => ['label' => Craft::t('formie', 'Show form integrations tab')],
+                        'formie-createFormUsage' => ['label' => Craft::t('formie', 'Show form usage tab')],
+                        'formie-createFormSettings' => ['label' => Craft::t('formie', 'Show form settings tab')],
+                    ],
+                ],
+                'formie-deleteForms' => ['label' => Craft::t('formie', 'Delete forms')],
+                'formie-manageForms' => [
+                    'label' => Craft::t('formie', 'Manage all forms'),
+                    'nested' => [
+                        'formie-showFormAppearance' => ['label' => Craft::t('formie', 'Show form appearance tab')],
+                        'formie-showFormBehavior' => ['label' => Craft::t('formie', 'Show form behaviour tab')],
+                        'formie-showNotifications' => [
+                            'label' => Craft::t('formie', 'Show form email notifications tab'), 'nested' => [
+                                'formie-showNotificationsAdvanced' => ['label' => Craft::t('formie', 'Show email notification advanced tab')],
+                                'formie-showNotificationsTemplates' => ['label' => Craft::t('formie', 'Show email notification templates tab')],
+                            ],
+                        ],
+                        'formie-showFormIntegrations' => ['label' => Craft::t('formie', 'Show form integrations tab')],
+                        'formie-showFormUsage' => ['label' => Craft::t('formie', 'Show form usage tab')],
+                        'formie-showFormSettings' => ['label' => Craft::t('formie', 'Show form settings tab')],
+                    ],
+                ],
+            ];
+
+            $submissionPermissions = [
+                'formie-viewSubmissions' => [
+                    'label' => Craft::t('formie', 'View all submissions'),
+                    'nested' => [
+                        'formie-createSubmissions' => ['label' => Craft::t('formie', 'Create submissions')],
+                        'formie-saveSubmissions' => ['label' => Craft::t('formie', 'Save submissions')],
+                        'formie-deleteSubmissions' => ['label' => Craft::t('formie', 'Delete submissions')],
+                    ],
+                ],
+            ];
+
+            $sentNotificationsPermissions = [
+                'formie-viewSentNotifications' => [
+                    'label' => Craft::t('formie', 'View all sent notifications'),
+                    'nested' => [
+                        'formie-resendSentNotifications' => ['label' => Craft::t('formie', 'Resend sent notifications')],
+                        'formie-deleteSentNotifications' => ['label' => Craft::t('formie', 'Delete sent notifications')],
+                    ],
+                ],
+            ];
+
+            if (Craft::$app->edition === CmsEdition::Pro) {
+                foreach (Form::find()->all() as $form) {
+                    $suffix = ':' . $form->uid;
+
+                    $formPermissions["formie-manageForms{$suffix}"] = [
+                        'label' => Craft::t('formie', 'Manage “{name}” form', ['name' => $form->title]),
+                        'nested' => [
+                            "formie-showFormAppearance{$suffix}" => ['label' => Craft::t('formie', 'Show form appearance tab')],
+                            "formie-showFormBehavior{$suffix}" => ['label' => Craft::t('formie', 'Show form behaviour tab')],
+                            "formie-showNotifications{$suffix}" => [
+                                'label' => Craft::t('formie', 'Show form email notifications tab'), 'nested' => [
+                                    "formie-showNotificationsAdvanced{$suffix}" => ['label' => Craft::t('formie', 'Show email notification advanced tab')],
+                                    "formie-showNotificationsTemplates{$suffix}" => ['label' => Craft::t('formie', 'Show email notification templates tab')],
+                                ],
+                            ],
+                            "formie-showFormIntegrations{$suffix}" => ['label' => Craft::t('formie', 'Show form integrations tab')],
+                            "formie-showFormUsage{$suffix}" => ['label' => Craft::t('formie', 'Show form usage tab')],
+                            "formie-showFormSettings{$suffix}" => ['label' => Craft::t('formie', 'Show form settings tab')],
+                        ],
+                    ];
+
+                    $submissionPermissions["formie-viewSubmissions{$suffix}"] = [
+                        'label' => Craft::t('formie', 'View “{name}” submissions', ['name' => $form->title]),
+                        'nested' => [
+                            "formie-createSubmissions{$suffix}" => ['label' => Craft::t('formie', 'Create submissions')],
+                            "formie-saveSubmissions{$suffix}" => ['label' => Craft::t('formie', 'Save submissions')],
+                            "formie-deleteSubmissions{$suffix}" => ['label' => Craft::t('formie', 'Delete submissions')],
+                        ],
+                    ];
+
+                    $sentNotificationsPermissions["formie-viewSentNotifications{$suffix}"] = [
+                        'label' => Craft::t('formie', 'View “{name}” sent notifications', ['name' => $form->title]),
+                        'nested' => [
+                            "formie-resendSentNotifications{$suffix}" => ['label' => Craft::t('formie', 'Resend sent notifications')],
+                            "formie-deleteSentNotifications{$suffix}" => ['label' => Craft::t('formie', 'Delete sent notifications')],
+                        ],
+                    ];
+                }
+            }
+
+            $event->permissions[] = [
+                'heading' => Craft::t('formie', 'Formie'),
+                'permissions' => [
+                    'formie-accessForms' => ['label' => Craft::t('formie', 'Access forms'), 'nested' => $formPermissions],
+                    'formie-accessSubmissions' => ['label' => Craft::t('formie', 'Access submissions'), 'nested' => $submissionPermissions],
+                    'formie-accessSentNotifications' => ['label' => Craft::t('formie', 'Access sent notifications'), 'nested' => $sentNotificationsPermissions],
+                    'formie-accessSettings' => ['label' => Craft::t('formie', 'Access settings')],
+                ],
+            ];
+        });
+    }
+
+===== src/base/EmailMarketing.php:17-124 =====
+abstract class EmailMarketing extends Integration
+{
+    // Static Methods
+    // =========================================================================
+
+    public static function typeName(): string
+    {
+        return Craft::t('formie', 'Email Marketing');
+    }
+
+    // Properties
+    // =========================================================================
+
+    public ?array $fieldMapping = null;
+    public ?string $listId = null;
+
+
+    // Public Methods
+    // =========================================================================
+
+    public function getType(): string
+    {
+        return self::TYPE_EMAIL_MARKETING;
+    }
+
+    public function getCategory(): string
+    {
+        return self::CATEGORY_EMAIL_MARKETING;
+    }
+
+    public function getCpEditUrl(): ?string
+    {
+        return UrlHelper::cpUrl('formie/settings/email-marketing/edit/' . $this->id);
+    }
+
+    public function getIconUrl(): string
+    {
+        $handle = $this->getClassHandle();
+
+        return Craft::$app->getAssetManager()->getPublishedUrl('@verbb/formie/web/assets/cp/dist/', true, "img/emailmarketing/{$handle}.svg");
+    }
+
+    public function getSettingsHtml(): ?string
+    {
+        $handle = $this->getClassHandle();
+        $variables = $this->getSettingsHtmlVariables();
+
+        return Craft::$app->getView()->renderTemplate("formie/integrations/email-marketing/{$handle}/_plugin-settings", $variables);
+    }
+
+    public function getFormSettingsHtml(Form|Stencil $form): string
+    {
+        $handle = $this->getClassHandle();
+        $variables = $this->getFormSettingsHtmlVariables($form);
+
+        return Craft::$app->getView()->renderTemplate("formie/integrations/email-marketing/{$handle}/_form-settings", $variables);
+    }
+
+    public function getFieldMappingValues(Submission $submission, ?array $fieldMapping, mixed $fieldSettings = [])
+    {
+        // A quick shortcut as all email marketing integrations are the same field mapping-wise
+        $fields = $this->_getListSettings()->fields ?? [];
+
+        return parent::getFieldMappingValues($submission, $fieldMapping, $fields);
+    }
+
+    public function getFrontEndJsVariables(FieldInterface $field = null): ?array
+    {
+        return null;
+    }
+
+
+    // Protected Methods
+    // =========================================================================
+
+    protected function defineRules(): array
+    {
+        $rules = parent::defineRules();
+
+        // Validate the following when saving form settings
+        $rules[] = [['listId'], 'required', 'on' => [Integration::SCENARIO_FORM]];
+
+        $fields = $this->_getListSettings()->fields ?? [];
+
+        $rules[] = [
+            ['fieldMapping'], 'validateFieldMapping', 'params' => $fields, 'when' => function($model) {
+                return $model->enabled;
+            }, 'on' => [Integration::SCENARIO_FORM],
+        ];
+
+        return $rules;
+    }
+
+
+    // Private Methods
+    // =========================================================================
+
+    private function _getListSettings()
+    {
+        $lists = $this->getFormSettingValue('lists');
+
+        if ($list = ArrayHelper::firstWhere($lists, 'id', $this->listId)) {
+            return $list;
+        }
+
+        return [];
+    }
+}
+
+===== src/base/Integration.php:86-87 =====
+    public const CONNECT_SUCCESS = 'success';
+    public const CONNECT_FAIL = 'fail';
+
+===== src/base/Integration.php:113-121 =====
+    public static function supportsConnection(): bool
+    {
+        return true;
+    }
+
+    public static function supportsOAuthConnection(): bool
+    {
+        return false;
+    }
+
+===== src/base/Integration.php:147-154 =====
+    public static function error(IntegrationInterface $integration, string $message, bool $throwError = false): void
+    {
+        Formie::error($integration->name . ': ' . $message);
+
+        if ($throwError) {
+            throw new IntegrationException($message);
+        }
+    }
+
+===== src/base/Integration.php:228-233 =====
+    public ?string $name = null;
+    public ?string $handle = null;
+    public ?string $type = null;
+    public ?int $sortOrder = null;
+    public array $cache = [];
+    public ?string $uid = null;
+
+===== src/base/Integration.php:370-382 =====
+    public function setClient(mixed $value): void
+    {
+        $this->_client = $value;
+    }
+
+    public function getClient()
+    {
+        if ($this->_client) {
+            return $this->_client;
+        }
+
+        return $this->_client = $this->defineClient();
+    }
+
+===== src/base/Integration.php:389-422 =====
+    public function checkConnection(bool $useCache = true): bool
+    {
+        if ($useCache && $status = $this->getCache('connection')) {
+            if ($status === self::CONNECT_SUCCESS) {
+                return true;
+            }
+        }
+
+        // Fire a 'beforeCheckConnection' event
+        $event = new IntegrationConnectionEvent([
+            'integration' => $this,
+        ]);
+        $this->trigger(self::EVENT_BEFORE_CHECK_CONNECTION, $event);
+
+        if (!$event->isValid) {
+            Integration::info($this, 'Checking connection cancelled by event hook.');
+
+            return false;
+        }
+
+        $success = $this->fetchConnection() ? self::CONNECT_SUCCESS : self::CONNECT_FAIL;
+
+        // Fire a 'afterCheckConnection' event
+        $event = new IntegrationConnectionEvent([
+            'integration' => $this,
+            'success' => $success,
+        ]);
+        $this->trigger(self::EVENT_AFTER_CHECK_CONNECTION, $event);
+
+        // Update the cache
+        $this->setCache(['connection' => $event->success]);
+
+        return $event->success;
+    }
+
+===== src/base/Integration.php:424-435 =====
+    public function getIsConnected(): bool
+    {
+        if (static::supportsOAuthConnection()) {
+            return (bool)$this->getToken();
+        }
+
+        if (static::supportsConnection()) {
+            return $this->getCache('connection') === self::CONNECT_SUCCESS;
+        }
+
+        return false;
+    }
+
+===== src/base/Integration.php:437-485 =====
+    public function getFormSettings(bool $useCache = true): bool|IntegrationFormSettings
+    {
+        // If using the cache (the default), don't fetch it automatically. Just save API requests a tad.
+        if ($useCache) {
+            $settings = $this->getCache('settings') ?: [];
+
+            // Add support for emoji in cached content
+            $settings = Json::decode(StringHelper::shortcodesToEmoji((string)Json::encode($settings)));
+
+            // De-serialize it from the cache back into full, nested class objects
+            $formSettings = new IntegrationFormSettings();
+            $formSettings->unserialize($settings);
+
+            // Always deal with a `IntegrationFormSettings` model
+            return $formSettings;
+        }
+
+        // Fire a 'beforeFetchFormSettings' event
+        $event = new IntegrationFormSettingsEvent([
+            'integration' => $this,
+        ]);
+        $this->trigger(self::EVENT_BEFORE_FETCH_FORM_SETTINGS, $event);
+
+        if (!$event->isValid) {
+            Integration::info($this, 'Checking connection cancelled by event hook.');
+
+            return false;
+        }
+
+        // Only proceed if the provider is connected
+        if (static::supportsConnection() && !static::getIsConnected()) {
+            Integration::error($this, 'Connect to the integration provider first.', true);
+        }
+
+        $settings = $this->fetchFormSettings();
+
+        // Fire a 'afterFetchFormSettings' event
+        $event = new IntegrationFormSettingsEvent([
+            'integration' => $this,
+            'settings' => $settings,
+        ]);
+        $this->trigger(self::EVENT_AFTER_FETCH_FORM_SETTINGS, $event);
+
+        // Save a serialised version to the cache, that retains classes
+        $this->setCache(['settings' => $settings->serialize()]);
+
+        // Always deal with a `IntegrationFormSettings` model
+        return $settings;
+    }
+
+===== src/base/Integration.php:522-532 =====
+    public function request(string $method, string $uri, array $options = []): mixed
+    {
+        // If an OAuth-based integration, use the Auth module's client to do the request
+        if (static::supportsOAuthConnection()) {
+            return $this->OAuthRequest($method, $uri, $options);
+        }
+
+        $response = $this->getClient()->request($method, ltrim($uri, '/'), $options);
+
+        return Json::decode($response->getBody()->getContents());
+    }
+
+===== src/base/Integration.php:954-976 =====
+    private function setCache(array $values): void
+    {
+        if ($this->cache === null) {
+            $this->cache = [];
+        }
+
+        // Extract any settings now to prevent accidental merge issues
+        $oldSettings = ArrayHelper::remove($this->cache, 'settings') ?? [];
+        $newSettings = ArrayHelper::remove($values, 'settings') ?? [];
+
+        // Shallow-merge the top-level items (connection status, etc)
+        $this->cache = array_merge($this->cache, $values);
+
+        // Merge stored and new settings (so they work across forms)
+        $this->cache['settings'] = array_merge($oldSettings, $newSettings);
+
+        // Add support for emoji in cached content
+        $data = Json::encode($this->cache);
+        $data = StringHelper::emojiToShortcodes((string)$data);
+
+        // Direct DB update to keep it out of PC, plus speed
+        Db::update(Table::FORMIE_INTEGRATIONS, ['cache' => $data], ['id' => $this->id]);
+    }
+
+===== src/base/Integration.php:978-985 =====
+    private function getCache(string $key): mixed
+    {
+        if ($this->cache === null) {
+            $this->cache = [];
+        }
+
+        return $this->cache[$key] ?? null;
+    }
+
+===== src/controllers/BehaviourController.php:1-9 =====
+<?php
+namespace verbb\formie\controllers;
+
+use yii\web\Response;
+
+class BehaviourController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/EmailTemplatesController.php:1-25 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\helpers\FileHelper;
+use verbb\formie\models\EmailTemplate;
+
+use Craft;
+use craft\errors\MissingComponentException;
+use craft\helpers\Json;
+
+use yii\base\ErrorException;
+use yii\base\Exception;
+use yii\base\NotSupportedException;
+use yii\web\BadRequestHttpException;
+use yii\web\HttpException;
+use yii\web\Response;
+use yii\web\ServerErrorHttpException;
+
+use Throwable;
+
+class EmailTemplatesController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/FormTemplatesController.php:1-26 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\elements\Form;
+use verbb\formie\helpers\FileHelper;
+use verbb\formie\models\FormTemplate;
+
+use Craft;
+use craft\errors\MissingComponentException;
+use craft\helpers\Json;
+
+use yii\base\ErrorException;
+use yii\base\Exception;
+use yii\base\NotSupportedException;
+use yii\web\BadRequestHttpException;
+use yii\web\HttpException;
+use yii\web\Response;
+use yii\web\ServerErrorHttpException;
+
+use Throwable;
+
+class FormTemplatesController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/ImportExportController.php:1-28 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\helpers\Assets;
+use verbb\formie\helpers\HandleHelper;
+use verbb\formie\helpers\ImportExportHelper;
+use verbb\formie\helpers\StringHelper;
+use verbb\formie\helpers\Table;
+use verbb\formie\models\Settings;
+
+use Craft;
+use craft\db\Query;
+use craft\helpers\Console;
+use craft\helpers\Html;
+use craft\helpers\Json;
+use craft\web\UploadedFile;
+
+use yii\helpers\Markdown;
+use yii\web\HttpException;
+use yii\web\Response;
+
+use stdClass;
+
+class ImportExportController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/IntegrationSettingsController.php:1-21 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\base\Integration;
+use verbb\formie\base\IntegrationInterface;
+use verbb\formie\helpers\ArrayHelper;
+use verbb\formie\helpers\Plugin;
+use verbb\formie\helpers\StringHelper;
+use verbb\formie\models\MissingIntegration;
+
+use Craft;
+use craft\helpers\Json;
+
+use yii\web\NotFoundHttpException;
+use yii\web\Response;
+
+class IntegrationSettingsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/IntegrationsController.php:23-47 =====
+class IntegrationsController extends Controller
+{
+    // Properties
+    // =========================================================================
+
+    protected array|bool|int $allowAnonymous = ['callback'];
+
+
+    // Public Methods
+    // =========================================================================
+
+    public function beforeAction($action): bool
+    {
+        // Don't require CSRF validation for callback requests
+        if ($action->id === 'callback') {
+            $this->enableCsrfValidation = false;
+        }
+
+        if (in_array($action->id, ['save-integration', 'reorder-integrations', 'delete-integration', 'check-connection', 'connect', 'disconnect'], true)) {
+            $this->requirePermission('formie-accessSettings');
+        }
+
+        return parent::beforeAction($action);
+    }
+
+
+===== src/controllers/IntegrationsController.php:132-186 =====
+    public function actionFormSettings(): Response
+    {
+        $this->requirePostRequest();
+
+        $request = $this->request;
+        $handle = $request->getParam('integration');
+        $settings = $request->getParam('settings');
+
+        if (!$handle) {
+            return $this->asFailure(Craft::t('formie', 'Unknown integration: “{handle}”', ['handle' => $handle]));
+        }
+
+        $integration = Formie::$plugin->getIntegrations()->getIntegrationByHandle($handle);
+
+        // Apply any settings provided by the payload. Particularly if we're enabling/disabling objects to fetch for.
+        if ($settings) {
+            $integration->setAttributes($settings, false);
+        }
+
+        // Handball to the integration class to deal with the return
+        return $this->asJson($integration->getFormSettings(false)->getSettings());
+    }
+
+    public function actionCheckConnection(): Response
+    {
+        $this->requirePostRequest();
+
+        $request = $this->request;
+        $type = $request->getParam('type');
+        $integrationId = $request->getParam('id');
+
+        if (!$integrationId) {
+            return $this->asFailure(Craft::t('formie', 'Unknown integration: “{id}”', ['id' => $integrationId]));
+        }
+
+        $integration = Formie::$plugin->getIntegrations()->getIntegrationById($integrationId);
+
+        if (!$integration::supportsConnection()) {
+            return $this->asFailure(Craft::t('formie', '“{id}” does not support connection.', ['id' => $integrationId]));
+        }
+
+        try {
+            // Check to see if it's valid. Exceptions help to provide errors nicely
+            return $this->asJson([
+                'success' => $integration->checkConnection(false),
+            ]);
+        } catch (IntegrationException $e) {
+            return $this->asFailure($e->getMessage());
+        }
+    }
+
+
+    // OAuth Methods
+    // =========================================================================
+
+
+===== src/controllers/MigrationsController.php:1-23 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\migrations\MigrateFreeform4;
+use verbb\formie\migrations\MigrateFreeform5;
+use verbb\formie\migrations\MigrateSproutForms;
+
+use Craft;
+use craft\errors\MissingComponentException;
+use craft\errors\ShellCommandException;
+use craft\helpers\App;
+
+use yii\base\Exception;
+
+use Throwable;
+
+use Solspace\Freeform\Freeform;
+use barrelstrength\sproutforms\elements\Form as SproutFormsForm;
+
+class MigrationsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/NotificationsController.php:1-12 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\models\Settings;
+
+use yii\web\Response;
+
+class NotificationsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/PdfTemplatesController.php:1-24 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\models\PdfTemplate;
+
+use Craft;
+use craft\errors\MissingComponentException;
+use craft\helpers\Json;
+
+use yii\base\ErrorException;
+use yii\base\Exception;
+use yii\base\NotSupportedException;
+use yii\web\BadRequestHttpException;
+use yii\web\HttpException;
+use yii\web\Response;
+use yii\web\ServerErrorHttpException;
+
+use Throwable;
+
+class PdfTemplatesController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/PermissionsController.php:1-9 =====
+<?php
+namespace verbb\formie\controllers;
+
+use yii\web\Response;
+
+class PermissionsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/PrivacyController.php:1-9 =====
+<?php
+namespace verbb\formie\controllers;
+
+use yii\web\Response;
+
+class PrivacyController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/SecurityController.php:1-9 =====
+<?php
+namespace verbb\formie\controllers;
+
+use yii\web\Response;
+
+class SecurityController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/SentNotificationsController.php:32-41 =====
+
+    public function actionSettings(): Response
+    {
+        $this->requirePermission('formie-accessSettings');
+
+        /* @var Settings $settings */
+        $settings = Formie::$plugin->getSettings();
+
+        return $this->renderTemplate('formie/settings/sent-notifications', compact('settings'));
+    }
+
+===== src/controllers/SettingsAccessController.php:1-17 =====
+<?php
+namespace verbb\formie\controllers;
+
+use craft\web\Controller;
+
+class SettingsAccessController extends Controller
+{
+    // Public Methods
+    // =========================================================================
+
+    public function beforeAction($action): bool
+    {
+        $this->requirePermission('formie-accessSettings');
+
+        return parent::beforeAction($action);
+    }
+}
+
+===== src/controllers/SettingsController.php:1-17 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\fields\MissingField;
+use verbb\formie\models\Settings;
+
+use Craft;
+use craft\errors\MissingComponentException;
+
+use yii\web\BadRequestHttpException;
+use yii\web\Response;
+
+class SettingsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/StatusesController.php:1-18 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\models\Status;
+
+use Craft;
+use craft\helpers\Json;
+
+use Throwable;
+
+use yii\web\HttpException;
+use yii\web\Response;
+
+class StatusesController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/StencilsController.php:1-28 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\helpers\ArrayHelper;
+use verbb\formie\helpers\HandleHelper;
+use verbb\formie\helpers\Plugin;
+use verbb\formie\helpers\StringHelper;
+use verbb\formie\helpers\Table;
+use verbb\formie\helpers\Variables;
+use verbb\formie\models\Stencil;
+use verbb\formie\models\StencilData;
+
+use Craft;
+use craft\db\Query;
+use craft\helpers\DateTimeHelper;
+use craft\helpers\Json;
+
+use yii\base\InvalidConfigException;
+use yii\web\HttpException;
+use yii\web\Response;
+
+use Throwable;
+
+class StencilsController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/controllers/SupportController.php:1-30 =====
+<?php
+namespace verbb\formie\controllers;
+
+use verbb\formie\Formie;
+use verbb\formie\helpers\ImportExportHelper;
+use verbb\formie\helpers\StringHelper;
+use verbb\formie\models\Settings;
+use verbb\formie\models\Support;
+
+use Craft;
+use craft\helpers\App;
+use craft\helpers\FileHelper;
+use craft\helpers\Json;
+use craft\web\UploadedFile;
+use craft\web\View;
+
+use yii\base\ErrorException;
+use yii\base\Exception;
+use yii\web\Response;
+
+use ZipArchive;
+
+use GuzzleHttp\Exception\RequestException;
+
+use Throwable;
+
+class SupportController extends SettingsAccessController
+{
+    // Public Methods
+    // =========================================================================
+
+===== src/integrations/emailmarketing/Mailcoach.php:1-157 =====
+<?php
+namespace verbb\formie\integrations\emailmarketing;
+
+use verbb\formie\base\Integration;
+use verbb\formie\base\EmailMarketing;
+use verbb\formie\elements\Submission;
+use verbb\formie\models\IntegrationCollection;
+use verbb\formie\models\IntegrationField;
+use verbb\formie\models\IntegrationFormSettings;
+
+use Craft;
+use craft\helpers\App;
+use craft\helpers\ArrayHelper;
+use craft\helpers\Json;
+
+use GuzzleHttp\Client;
+
+use Throwable;
+
+class Mailcoach extends EmailMarketing
+{
+    // Static Methods
+    // =========================================================================
+
+    public static function displayName(): string
+    {
+        return Craft::t('formie', 'Mailcoach');
+    }
+    
+
+    // Properties
+    // =========================================================================
+
+    public ?string $apiKey = null;
+    public ?string $apiUrl = null;
+
+
+    // Public Methods
+    // =========================================================================
+
+    public function getDescription(): string
+    {
+        return Craft::t('formie', 'Sign up users to your {name} lists to grow your audience for campaigns.', ['name' => static::displayName()]);
+    }
+
+    public function fetchFormSettings(): IntegrationFormSettings
+    {
+        $settings = [];
+
+        try {
+            $response = $this->request('GET', 'email-lists');
+            $lists = $response['data'] ?? [];
+
+            foreach ($lists as $list) {
+                $listFields = [
+                    new IntegrationField([
+                        'handle' => 'email',
+                        'name' => Craft::t('formie', 'Email'),
+                        'required' => true,
+                    ]),
+                    new IntegrationField([
+                        'handle' => 'first_name',
+                        'name' => Craft::t('formie', 'First Name'),
+                    ]),
+                    new IntegrationField([
+                        'handle' => 'last_name',
+                        'name' => Craft::t('formie', 'Last Name'),
+                    ]),
+                ];
+
+                $settings['lists'][] = new IntegrationCollection([
+                    'id' => $list['uuid'],
+                    'name' => $list['name'],
+                    'fields' => $listFields,
+                ]);
+            }
+        } catch (Throwable $e) {
+            Integration::apiError($this, $e);
+        }
+
+        return new IntegrationFormSettings($settings);
+    }
+
+    public function sendPayload(Submission $submission): bool
+    {
+        try {
+            $fieldValues = $this->getFieldMappingValues($submission, $this->fieldMapping);
+
+            $payload = $fieldValues;
+
+            $response = $this->deliverPayload($submission, "email-lists/$this->listId/subscribers", $payload);
+
+            if ($response === false) {
+                return true;
+            }
+
+            $email = $response['data']['email'] ?? '';
+
+            if (!$email) {
+                Integration::error($this, Craft::t('formie', 'API error: “{response}”. Sent payload {payload}', [
+                    'response' => Json::encode($response),
+                    'payload' => Json::encode($payload),
+                ]), true);
+
+                return false;
+            }
+        } catch (Throwable $e) {
+            Integration::apiError($this, $e);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    public function fetchConnection(): bool
+    {
+        try {
+            $response = $this->request('GET', 'user');
+            $email = $response['data']['email'] ?? '';
+
+            if (!$email) {
+                Integration::error($this, 'Unable to find “{email}” in response.', true);
+                return false;
+            }
+        } catch (Throwable $e) {
+            Integration::apiError($this, $e);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    
+    // Protected Methods
+    // =========================================================================
+
+    protected function defineRules(): array
+    {
+        $rules = parent::defineRules();
+
+        $rules[] = [['apiKey', 'apiUrl'], 'required'];
+
+        return $rules;
+    }
+
+    protected function defineClient(): Client
+    {
+        $apiUrl = rtrim(App::parseEnv($this->apiUrl), '/') . '/';
+        $apiKey = App::parseEnv($this->apiKey);
+
+        return Craft::createGuzzleClient([
+            'base_uri' => $apiUrl,
+            'headers' => ['Authorization' => "Bearer $apiKey"],
+        ]);
+    }
+
+===== src/services/Integrations.php:311-314 =====
+    public function getAllIntegrations(): array
+    {
+        return $this->_integrations()->all();
+    }
+
+===== src/services/Integrations.php:345-348 =====
+    public function getIntegrationByHandle(string $handle): ?IntegrationInterface
+    {
+        return ArrayHelper::firstWhere($this->getAllIntegrations(), 'handle', $handle, true);
+    }
+
+===== src/services/Integrations.php:485-519 =====
+    public function createIntegration(mixed $config): IntegrationInterface
+    {
+        if (is_string($config)) {
+            $config = ['type' => $config];
+        }
+
+        if (isset($config['settings']) && is_string($config['settings'])) {
+            $config['settings'] = Json::decode($config['settings']);
+        }
+
+        // `cache` is stored as JSON in the DB (longText); decode like `settings` so in-memory merge/state stays correct.
+        if (array_key_exists('cache', $config)) {
+            if (is_string($config['cache']) && $config['cache'] !== '') {
+                $config['cache'] = Json::decode($config['cache']) ?: [];
+            }
+
+            if (!is_array($config['cache'])) {
+                unset($config['cache']);
+            }
+        }
+
+        try {
+            $integration = ComponentHelper::createComponent($config, IntegrationInterface::class);
+        } catch (UnknownPropertyException $e) {
+            throw $e;
+        } catch (MissingComponentException $e) {
+            $config['errorMessage'] = $e->getMessage();
+            $config['expectedType'] = $config['type'];
+            unset($config['type']);
+
+            $integration = new MissingIntegration($config);
+        }
+
+        return $integration;
+    }
+
+===== src/services/Integrations.php:805-839 =====
+    private function _integrations(): MemoizableArray
+    {
+        if (!isset($this->_integrations)) {
+            $integrations = [];
+
+            foreach ($this->_createIntegrationQuery()->all() as $result) {
+                $integrations[] = $this->createIntegration($result);
+            }
+
+            $this->_integrations = new MemoizableArray($integrations);
+        }
+
+        return $this->_integrations;
+    }
+
+    private function _createIntegrationQuery(): Query
+    {
+        return (new Query())
+            ->select([
+                'id',
+                'name',
+                'handle',
+                'type',
+                'enabled',
+                'sortOrder',
+                'settings',
+                'cache',
+                'dateCreated',
+                'dateUpdated',
+                'uid',
+            ])
+            ->from([Table::FORMIE_INTEGRATIONS])
+            ->where(['dateDeleted' => null])
+            ->orderBy(['sortOrder' => SORT_ASC]);
+    }

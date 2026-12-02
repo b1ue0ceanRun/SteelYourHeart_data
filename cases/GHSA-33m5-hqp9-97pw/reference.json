@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-33m5-hqp9-97pw",
+  "summary": "The first patch added volume-permission checks to several AssetsController actions that take an asset ID (previewThumb, imageEditor, editImage, previewFile) but missed actionShowInFolder. The second patch adds the same viewAssets/viewPeerAssets checks to that action.",
+  "bypass_reasons": [
+    {
+      "check": "src/controllers/AssetsController.php, actionShowInFolder(): after the first patch it still only calls requireCpRequest() (which enforces accessCp) and Asset::findOne($assetId) with no scope filter. It never calls requireVolumePermissionByAsset or requirePeerVolumePermissionByAsset, unlike the sibling actions the first patch fixed.",
+      "bypass": "A logged-in CP user with only accessCp and no permissions on the target volume sends an arbitrary assetId to assets/show-in-folder. The action loads any asset in any volume, calls $asset->getFolder()->getSourcePathInfo(), and returns the asset's filename and full folder hierarchy as JSON: volume handle and UID, folder names, folder UIDs and URIs. This leaks private asset information that the first patch meant to protect with volume view permissions, and asset IDs can be enumerated.",
+      "fixed_by": "The second patch changes src/controllers/AssetsController.php, actionShowInFolder(). Right after the asset lookup, and before getFolder()/getSourcePathInfo() runs, it adds $this->requireVolumePermissionByAsset('viewAssets', $asset) and $this->requirePeerVolumePermissionByAsset('viewPeerAssets', $asset). Users without view permission on the volume, or without peer-view permission for assets other users uploaded, now get a ForbiddenHttpException."
+    }
+  ]
+}

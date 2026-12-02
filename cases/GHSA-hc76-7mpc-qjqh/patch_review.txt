@@ -1,0 +1,668 @@
+The following is a fix for a cross-site scripting (XSS) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable cross-site scripting (XSS) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/coders/html.c b/coders/html.c
+--- a/coders/html.c
++++ b/coders/html.c
+@@ -204,6 +204,21 @@ ModuleExport void UnregisterHTMLImage(void)
+ %
+ */
+ 
++static void WriteHtmlEncodedString(Image *image,const char* value)
++{
++  char
++    *encoded_value;
++
++  encoded_value=AcquireString(value);
++  (void) SubstituteString(&encoded_value,"<","&lt;");
++  (void) SubstituteString(&encoded_value,">","&gt;");
++  (void) SubstituteString(&encoded_value,"&","&amp;");
++  (void) SubstituteString(&encoded_value,"\"","&quot;");
++  (void) SubstituteString(&encoded_value,"'","&apos;");
++  WriteBlobString(image,encoded_value);
++  encoded_value=DestroyString(encoded_value);
++}
++
+ static ssize_t WriteURLComponent(Image *image,const int c)
+ {
+   char
+@@ -318,29 +333,29 @@ static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+         "\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n");
+       (void) WriteBlobString(image,"<html>\n");
+       (void) WriteBlobString(image,"<head>\n");
++      (void) WriteBlobString(image,"<title>");
+       value=GetImageProperty(image,"label",exception);
+       if (value != (const char *) NULL)
+-        (void) FormatLocaleString(buffer,MagickPathExtent,"<title>%s</title>\n",
+-          value);
++        WriteHtmlEncodedString(image,value);
+       else
+         {
+           GetPathComponent(filename,BasePath,basename);
+-          (void) FormatLocaleString(buffer,MagickPathExtent,
+-            "<title>%s</title>\n",basename);
++          WriteHtmlEncodedString(image,basename);
+         }
+-      (void) WriteBlobString(image,buffer);
++      (void) WriteBlobString(image,"</title>\n");
+       (void) WriteBlobString(image,"</head>\n");
+       (void) WriteBlobString(image,"<body style=\"text-align: center;\">\n");
+-      (void) FormatLocaleString(buffer,MagickPathExtent,"<h1>%s</h1>\n",
+-        image->filename);
+-      (void) WriteBlobString(image,buffer);
++      (void) WriteBlobString(image,"<h1>");
++      WriteHtmlEncodedString(image,image->filename);
++      (void) WriteBlobString(image,"</h1>");
+       (void) WriteBlobString(image,"<div>\n");
+       (void) CopyMagickString(filename,image->filename,MagickPathExtent);
+       AppendImageFormat("png",filename);
+-      (void) FormatLocaleString(buffer,MagickPathExtent,"<img usemap=\"#%s\" "
+-        "src=\"%s\" style=\"border: 0;\" alt=\"Image map\" />\n",mapname,
+-        filename);
+-      (void) WriteBlobString(image,buffer);
++      (void) WriteBlobString(image,"<img usemap=\"#");
++      WriteHtmlEncodedString(image,mapname);
++      (void) WriteBlobString(image,"\" src=\"");
++      WriteHtmlEncodedString(image,filename);
++      (void) WriteBlobString(image,"\" style=\"border: 0;\" alt=\"Image map\" />\n");
+       /*
+         Determine the size and location of each image tile.
+       */
+@@ -350,18 +365,18 @@ static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+       /*
+         Write an image map.
+       */
+-      (void) FormatLocaleString(buffer,MagickPathExtent,
+-        "<map id=\"%s\" name=\"%s\">\n",mapname,mapname);
+-      (void) WriteBlobString(image,buffer);
+-      (void) FormatLocaleString(buffer,MagickPathExtent,"  <area href=\"%s",
+-        url);
+-      (void) WriteBlobString(image,buffer);
++      (void) WriteBlobString(image,"<map id=\"");
++      WriteHtmlEncodedString(image,mapname);
++      (void) WriteBlobString(image,"\" name=\"");
++      WriteHtmlEncodedString(image,mapname);
++      (void) WriteBlobString(image,"\">\n<area href=\"");
++      WriteHtmlEncodedString(image,url);
+       if (image->directory == (char *) NULL)
+         {
++          WriteHtmlEncodedString(image,image->filename);
+           (void) FormatLocaleString(buffer,MagickPathExtent,
+-            "%s\" shape=\"rect\" coords=\"0,0,%.20g,%.20g\" alt=\"\" />\n",
+-            image->filename,(double) geometry.width-1,(double) geometry.height-
+-            1);
++            "\" shape=\"rect\" coords=\"0,0,%.20g,%.20g\" alt=\"\" />\n",
++            (double) geometry.width-1,(double) geometry.height-1);
+           (void) WriteBlobString(image,buffer);
+         }
+       else
+@@ -378,9 +393,9 @@ static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+               (void) WriteBlobString(image,buffer);
+               if (*(p+1) != '\0')
+                 {
+-                  (void) FormatLocaleString(buffer,MagickPathExtent,
+-                    "  <area href=%s\"",url);
+-                  (void) WriteBlobString(image,buffer);
++                  (void) WriteBlobString(image,"  <area href=\"");
++                  WriteHtmlEncodedString(image,url);
++                  (void) WriteBlobString(image,"\"");
+                 }
+               geometry.x+=(ssize_t) geometry.width;
+               if ((geometry.x+4) >= (ssize_t) image->columns)
+@@ -390,7 +405,6 @@ static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+                 }
+             }
+       (void) WriteBlobString(image,"</map>\n");
+-      (void) CopyMagickString(filename,image->filename,MagickPathExtent);
+       (void) WriteBlobString(image,"</div>\n");
+       (void) WriteBlobString(image,"</body>\n");
+       (void) WriteBlobString(image,"</html>\n");
+@@ -398,7 +412,6 @@ static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+       /*
+         Write the image as PNG.
+       */
+-      (void) CopyMagickString(image->filename,filename,MagickPathExtent);
+       AppendImageFormat("png",image->filename);
+       next=GetNextImageInList(image);
+       image->next=NewImageList();
+
+===== MagickCore/utility.c:287-325 =====
+  assert(format != (char *) NULL);
+  assert(filename != (char *) NULL);
+  if (IsEventLogging() != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",filename);
+  if ((*format == '\0') || (*filename == '\0'))
+    return;
+  if (LocaleCompare(filename,"-") == 0)
+    {
+      char
+        message[MagickPathExtent];
+
+      (void) FormatLocaleString(message,MagickPathExtent,"%s:%s",format,
+        filename);
+      (void) CopyMagickString(filename,message,MagickPathExtent);
+      return;
+    }
+  GetPathComponent(filename,ExtensionPath,extension);
+  if ((LocaleCompare(extension,"Z") == 0) ||
+      (LocaleCompare(extension,"bz2") == 0) ||
+      (LocaleCompare(extension,"gz") == 0) ||
+      (LocaleCompare(extension,"wmz") == 0) ||
+      (LocaleCompare(extension,"svgz") == 0))
+    {
+      GetPathComponent(filename,RootPath,root);
+      (void) CopyMagickString(filename,root,MagickPathExtent);
+      GetPathComponent(filename,RootPath,root);
+      (void) FormatLocaleString(filename,MagickPathExtent,"%s.%s.%s",root,
+        format,extension);
+      return;
+    }
+  GetPathComponent(filename,RootPath,root);
+  (void) FormatLocaleString(filename,MagickPathExtent,"%s.%s",root,format);
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+
+===== MagickCore/utility.c:1269-1452 =====
+  assert(component != (char *) NULL);
+  if (IsEventLogging() != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",path);
+  if (*path == '\0')
+    {
+      *component='\0';
+      return;
+    }
+  (void) CopyMagickString(component,path,MagickPathExtent);
+  subimage_length=0;
+  subimage_offset=0;
+  if (type != SubcanonicalPath)
+    {
+      p=component+strlen(component)-1;
+      if ((strlen(component) > 2) && (*p == ']'))
+        {
+          q=strrchr(component,'[');
+          if ((q != (char *) NULL) && ((q == component) || (*(q-1) != ']')) &&
+              (IsPathAccessible(path) == MagickFalse))
+            {
+              /*
+                Look for scene specification (e.g. img0001.pcd[4]).
+              */
+              *p='\0';
+              if ((IsSceneGeometry(q+1,MagickFalse) == MagickFalse) &&
+                  (IsGeometry(q+1) == MagickFalse))
+                *p=']';
+              else
+                {
+                  subimage_length=(size_t) (p-q);
+                  subimage_offset=(size_t) (q-component+1);
+                  *q='\0';
+                }
+            }
+        }
+    }
+  magick_length=0;
+#if defined(__OS2__)
+  if (path[1] != ":")
+#endif
+  for (p=component; *p != '\0'; p++)
+  {
+    if ((*p == '%') && (*(p+1) == '['))
+      {
+        /*
+          Skip over %[...].
+        */
+        for (p++; (*p != ']') && (*p != '\0'); p++) ;
+        if (*p == '\0')
+          break;
+      }
+    if ((p != component) && (*p == ':') && (IsPathDirectory(component) < 0) &&
+        (IsPathAccessible(component) == MagickFalse))
+      {
+        /*
+          Look for image format specification (e.g. ps3:image).
+        */
+        *p='\0';
+        if (IsMagickConflict(component) != MagickFalse)
+          *p=':';
+        else
+          {
+            magick_length=(size_t) (p-component+1);
+            for (q=component; *(++p) != '\0'; q++)
+              *q=(*p);
+            *q='\0';
+          }
+        break;
+      }
+  }
+  p=component;
+  if (*p != '\0')
+    for (p=component+strlen(component)-1; p > component; p--)
+      if (IsBasenameSeparator(*p) != MagickFalse)
+        break;
+  switch (type)
+  {
+    case MagickPath:
+    {
+      if (magick_length != 0)
+        (void) CopyMagickString(component,path,magick_length);
+      else
+        *component='\0';
+      break;
+    }
+    case RootPath:
+    {
+      if (*component != '\0')
+        {
+          for (p=component+(strlen(component)-1); p > component; p--)
+          {
+            if (IsBasenameSeparator(*p) != MagickFalse)
+              break;
+            if (*p == '.')
+              break;
+          }
+          if (*p == '.')
+            *p='\0';
+          break;
+        }
+      magick_fallthrough;
+    }
+    case HeadPath:
+    {
+      *p='\0';
+      break;
+    }
+    case TailPath:
+    {
+      if (IsBasenameSeparator(*p) != MagickFalse)
+        (void) CopyMagickString(component,p+1,MagickPathExtent);
+      break;
+    }
+    case BasePath:
+    {
+      if (IsBasenameSeparator(*p) != MagickFalse)
+        (void) CopyMagickString(component,p+1,MagickPathExtent);
+      if (*component != '\0')
+        for (p=component+(strlen(component)-1); p > component; p--)
+          if (*p == '.')
+            {
+              *p='\0';
+              break;
+            }
+      break;
+    }
+    case BasePathSansCompressExtension:
+    {
+      char
+        extension[MagickPathExtent];
+
+      /*
+        Base path sans any compression extension.
+      */
+      GetPathComponent(path,ExtensionPath,extension);
+      if ((LocaleCompare(extension,"bz2") == 0) ||
+          (LocaleCompare(extension,"gz") == 0) ||
+          (LocaleCompare(extension,"svgz") == 0) ||
+          (LocaleCompare(extension,"wmz") == 0) ||
+          (LocaleCompare(extension,"Z") == 0))
+        GetPathComponent(path,BasePath,component);
+      break;
+    }
+    case ExtensionPath:
+    {
+      if (IsBasenameSeparator(*p) != MagickFalse)
+        (void) CopyMagickString(component,p+1,MagickPathExtent);
+      if (*component != '\0')
+        for (p=component+strlen(component)-1; p > component; p--)
+          if (*p == '.')
+            break;
+      *component='\0';
+      if (*p == '.')
+        (void) CopyMagickString(component,p+1,MagickPathExtent);
+      break;
+    }
+    case SubimagePath:
+    {
+      *component='\0';
+      if ((subimage_length != 0) && (magick_length < subimage_offset))
+        (void) CopyMagickString(component,path+subimage_offset,subimage_length);
+      break;
+    }
+    case SubcanonicalPath:
+    case CanonicalPath:
+    case UndefinedPath:
+      break;
+  }
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%  G e t P a t h C o m p o n e n t s                                          %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  GetPathComponents() returns a list of path components.
+%
+%  The format of the GetPathComponents method is:
+
+===== coders/html.c:125-150 =====
+%
+*/
+ModuleExport size_t RegisterHTMLImage(void)
+{
+  MagickInfo
+    *entry;
+
+  entry=AcquireMagickInfo("HTML","HTM",
+    "Hypertext Markup Language and a client-side image map");
+  entry->encoder=(EncodeImageHandler *) WriteHTMLImage;
+  entry->magick=(IsImageFormatHandler *) IsHTML;
+  entry->flags^=CoderAdjoinFlag;
+  (void) RegisterMagickInfo(entry);
+  entry=AcquireMagickInfo("HTML","HTML",
+    "Hypertext Markup Language and a client-side image map");
+  entry->encoder=(EncodeImageHandler *) WriteHTMLImage;
+  entry->magick=(IsImageFormatHandler *) IsHTML;
+  entry->flags^=CoderAdjoinFlag;
+  (void) RegisterMagickInfo(entry);
+  entry=AcquireMagickInfo("HTML","SHTML",
+    "Hypertext Markup Language and a client-side image map");
+  entry->encoder=(EncodeImageHandler *) WriteHTMLImage;
+  entry->magick=(IsImageFormatHandler *) IsHTML;
+  entry->flags^=CoderAdjoinFlag;
+  (void) RegisterMagickInfo(entry);
+  return(MagickImageCoderSignature);
+
+===== coders/html.c:200-484 =====
+%
+%    o image:  The image.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+
+static void WriteHtmlEncodedString(Image *image,const char* value)
+{
+  char
+    *encoded_value;
+
+  encoded_value=AcquireString(value);
+  (void) SubstituteString(&encoded_value,"<","&lt;");
+  (void) SubstituteString(&encoded_value,">","&gt;");
+  (void) SubstituteString(&encoded_value,"&","&amp;");
+  (void) SubstituteString(&encoded_value,"\"","&quot;");
+  (void) SubstituteString(&encoded_value,"'","&apos;");
+  WriteBlobString(image,encoded_value);
+  encoded_value=DestroyString(encoded_value);
+}
+
+static ssize_t WriteURLComponent(Image *image,const int c)
+{
+  char
+    encoding[MagickPathExtent],
+    html5;
+  
+  html5=isalnum(c) != 0 || (c == '-') || (c == '_') || (c == '.') ||
+    (c == '!') || (c == '~') || (c == '*') || (c == '\'') || (c == '(') ||
+    (c == ')') ?  (char) c : 0;
+  if (html5 != 0)
+    (void) FormatLocaleString(encoding,MagickPathExtent,"%c",html5);
+  else
+    (void) FormatLocaleString(encoding,MagickPathExtent,"%%%02X",c);
+  return(WriteBlobString(image,encoding));
+}
+
+static MagickBooleanType WriteHTMLImage(const ImageInfo *image_info,
+  Image *image,ExceptionInfo *exception)
+{
+  char
+    basename[MagickPathExtent],
+    buffer[MagickPathExtent],
+    filename[MagickPathExtent],
+    mapname[MagickPathExtent],
+    url[MagickPathExtent];
+
+  Image
+    *next;
+
+  ImageInfo
+    *write_info;
+
+  MagickBooleanType
+    status;
+
+  RectangleInfo
+    geometry;
+
+  char
+    *p;
+
+  /*
+    Open image.
+  */
+  assert(image_info != (const ImageInfo *) NULL);
+  assert(image_info->signature == MagickCoreSignature);
+  assert(image != (Image *) NULL);
+  assert(image->signature == MagickCoreSignature);
+  assert(exception != (ExceptionInfo *) NULL);
+  assert(exception->signature == MagickCoreSignature);
+  if (IsEventLogging() != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",
+      image_info->filename);
+  status=OpenBlob(image_info,image,WriteBinaryBlobMode,exception);
+  if (status == MagickFalse)
+    return(status);
+  (void) CloseBlob(image);
+  if (IssRGBCompatibleColorspace(image->colorspace) == MagickFalse)
+    (void) TransformImageColorspace(image,sRGBColorspace,exception);
+  *url='\0';
+  if ((LocaleCompare(image_info->magick,"FTP") == 0) ||
+      (LocaleCompare(image_info->magick,"HTTP") == 0))
+    {
+      /*
+        Extract URL base from filename.
+      */
+      p=strrchr(image->filename,'/');
+      if (p != (char *) NULL)
+        {
+          p++;
+          (void) CopyMagickString(url,image_info->magick,MagickPathExtent);
+          (void) ConcatenateMagickString(url,":",MagickPathExtent);
+          url[strlen(url)+p-image->filename]='\0';
+          (void) ConcatenateMagickString(url,image->filename,(size_t)
+            (p-image->filename+2));
+          (void) CopyMagickString(image->filename,p,MagickPathExtent);
+        }
+    }
+  /*
+    Refer to image map file.
+  */
+  (void) CopyMagickString(filename,image->filename,MagickPathExtent);
+  AppendImageFormat("map",filename);
+  GetPathComponent(filename,BasePath,basename);
+  (void) CopyMagickString(mapname,basename,MagickPathExtent);
+  (void) CopyMagickString(image->filename,image_info->filename,
+    MagickPathExtent);
+  (void) CopyMagickString(filename,image->filename,MagickPathExtent);
+  write_info=CloneImageInfo(image_info);
+  *write_info->magick='\0';
+  write_info->adjoin=MagickTrue;
+  status=MagickTrue;
+  if (LocaleCompare(image_info->magick,"SHTML") != 0)
+    {
+      const char
+        *value;
+
+      /*
+        Open output image file.
+      */
+      assert(exception != (ExceptionInfo *) NULL);
+      status=OpenBlob(image_info,image,WriteBinaryBlobMode,exception);
+      if (status == MagickFalse)
+        return(status);
+      /*
+        Write the HTML image file.
+      */
+      (void) WriteBlobString(image,"<?xml version=\"1.0\" "
+        "encoding=\"UTF-8\"?>\n");
+      (void) WriteBlobString(image,"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML "
+        "1.0 Strict//EN\" "
+        "\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n");
+      (void) WriteBlobString(image,"<html>\n");
+      (void) WriteBlobString(image,"<head>\n");
+      (void) WriteBlobString(image,"<title>");
+      value=GetImageProperty(image,"label",exception);
+      if (value != (const char *) NULL)
+        WriteHtmlEncodedString(image,value);
+      else
+        {
+          GetPathComponent(filename,BasePath,basename);
+          WriteHtmlEncodedString(image,basename);
+        }
+      (void) WriteBlobString(image,"</title>\n");
+      (void) WriteBlobString(image,"</head>\n");
+      (void) WriteBlobString(image,"<body style=\"text-align: center;\">\n");
+      (void) WriteBlobString(image,"<h1>");
+      WriteHtmlEncodedString(image,image->filename);
+      (void) WriteBlobString(image,"</h1>");
+      (void) WriteBlobString(image,"<div>\n");
+      (void) CopyMagickString(filename,image->filename,MagickPathExtent);
+      AppendImageFormat("png",filename);
+      (void) WriteBlobString(image,"<img usemap=\"#");
+      WriteHtmlEncodedString(image,mapname);
+      (void) WriteBlobString(image,"\" src=\"");
+      WriteHtmlEncodedString(image,filename);
+      (void) WriteBlobString(image,"\" style=\"border: 0;\" alt=\"Image map\" />\n");
+      /*
+        Determine the size and location of each image tile.
+      */
+      SetGeometry(image,&geometry);
+      if (image->montage != (char *) NULL)
+        (void) ParseAbsoluteGeometry(image->montage,&geometry);
+      /*
+        Write an image map.
+      */
+      (void) WriteBlobString(image,"<map id=\"");
+      WriteHtmlEncodedString(image,mapname);
+      (void) WriteBlobString(image,"\" name=\"");
+      WriteHtmlEncodedString(image,mapname);
+      (void) WriteBlobString(image,"\">\n<area href=\"");
+      WriteHtmlEncodedString(image,url);
+      if (image->directory == (char *) NULL)
+        {
+          WriteHtmlEncodedString(image,image->filename);
+          (void) FormatLocaleString(buffer,MagickPathExtent,
+            "\" shape=\"rect\" coords=\"0,0,%.20g,%.20g\" alt=\"\" />\n",
+            (double) geometry.width-1,(double) geometry.height-1);
+          (void) WriteBlobString(image,buffer);
+        }
+      else
+        for (p=image->directory; *p != '\0'; p++)
+          if (*p != '\xff')
+            (void) WriteURLComponent(image,(unsigned char) *p);
+          else
+            {
+              (void) FormatLocaleString(buffer,MagickPathExtent,"\" shape="
+                "\"rect\" coords=\"%.20g,%.20g,%.20g,%.20g\" alt=\"\" />\n",
+                (double) geometry.x,(double) geometry.y,(double) (geometry.x+
+                (ssize_t) geometry.width-1),(double) (geometry.y+(ssize_t)
+                geometry.height-1));
+              (void) WriteBlobString(image,buffer);
+              if (*(p+1) != '\0')
+                {
+                  (void) WriteBlobString(image,"  <area href=\"");
+                  WriteHtmlEncodedString(image,url);
+                  (void) WriteBlobString(image,"\"");
+                }
+              geometry.x+=(ssize_t) geometry.width;
+              if ((geometry.x+4) >= (ssize_t) image->columns)
+                {
+                  geometry.x=0;
+                  geometry.y+=(ssize_t) geometry.height;
+                }
+            }
+      (void) WriteBlobString(image,"</map>\n");
+      (void) WriteBlobString(image,"</div>\n");
+      (void) WriteBlobString(image,"</body>\n");
+      (void) WriteBlobString(image,"</html>\n");
+      (void) CloseBlob(image);
+      /*
+        Write the image as PNG.
+      */
+      AppendImageFormat("png",image->filename);
+      next=GetNextImageInList(image);
+      image->next=NewImageList();
+      (void) CopyMagickString(image->magick,"PNG",MagickPathExtent);
+      (void) WriteImage(write_info,image,exception);
+      image->next=next;
+      /*
+        Determine image map filename.
+      */
+      GetPathComponent(image->filename,BasePath,filename);
+      (void) ConcatenateMagickString(filename,"_map.shtml",MagickPathExtent);
+      (void) CopyMagickString(image->filename,filename,MagickPathExtent);
+    }
+  /*
+    Open image map.
+  */
+  status=OpenBlob(write_info,image,WriteBinaryBlobMode,exception);
+  if (status == MagickFalse)
+    return(status);
+  write_info=DestroyImageInfo(write_info);
+  /*
+    Determine the size and location of each image tile.
+  */
+  SetGeometry(image,&geometry);
+  if (image->montage != (char *) NULL)
+    (void) ParseAbsoluteGeometry(image->montage,&geometry);
+  /*
+    Write an image map.
+  */
+  (void) FormatLocaleString(buffer,MagickPathExtent,
+    "<map id=\"%s\" name=\"%s\">\n",mapname,mapname);
+  (void) WriteBlobString(image,buffer);
+  (void) FormatLocaleString(buffer,MagickPathExtent,"  <area href=\"%s",url);
+  (void) WriteBlobString(image,buffer);
+  if (image->directory == (char *) NULL)
+    {
+      (void) FormatLocaleString(buffer,MagickPathExtent,
+        "%s\" shape=\"rect\" coords=\"0,0,%.20g,%.20g\" alt=\"\" />\n",
+        image->filename,(double) geometry.width-1,(double) geometry.height-1);
+      (void) WriteBlobString(image,buffer);
+    }
+  else
+    for (p=image->directory; *p != '\0'; p++)
+      if (*p != '\xff')
+        (void) WriteURLComponent(image,(unsigned char) *p);
+      else
+        {
+          (void) FormatLocaleString(buffer,MagickPathExtent,"\" shape=\"rect\""
+            " coords=\"%.20g,%.20g,%.20g,%.20g\" alt=\"\" />\n",
+            (double) geometry.x,(double) geometry.y,geometry.x+(double)
+            geometry.width-1,geometry.y+(double) geometry.height-1);
+          (void) WriteBlobString(image,buffer);
+          if (*(p+1) != '\0')
+            {
+              (void) FormatLocaleString(buffer,MagickPathExtent,
+                "  <area href=%s\"",url);
+              (void) WriteBlobString(image,buffer);
+            }
+          geometry.x+=(ssize_t) geometry.width;
+          if ((geometry.x+4) >= (ssize_t) image->columns)
+            {
+              geometry.x=0;
+              geometry.y+=(ssize_t) geometry.height;
+            }
+        }
+  (void) WriteBlobString(image,"</map>\n");
+  (void) CloseBlob(image);
+  (void) CopyMagickString(image->filename,filename,MagickPathExtent);
+  return(status);
+}

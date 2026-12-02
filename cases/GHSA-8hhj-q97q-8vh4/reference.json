@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-8hhj-q97q-8vh4",
+  "summary": "The first patch added elementor.helpers.sanitizeUrl, which uses DOMPurify isValidAttribute to reject javascript: and similar URIs. It applied it to the editor templates of several widgets. In the testimonial widget it only covered the image link. The same settings.link.url is also printed into the name and job anchors, inside render_testimonial_description(), and those were left with plain {{ }} escaping. That escaping blocks HTML but still lets javascript: URLs through.",
+  "bypass_reasons": [
+    {
+      "check": "includes/widgets/testimonial.php, render_testimonial_description() editor template (testimonial_name anchor): settings.link.url goes into href with only {{ }} HTML escaping and no URL-scheme check; the first patch sanitized only the image anchor in content_template().",
+      "bypass": "A contributor sets the testimonial link URL to something like javascript:alert(document.domain), which has no HTML-special characters, so {{ }} escaping leaves it unchanged. They also set testimonial_name. The editor live preview then renders <a href=\"javascript:...\"> around the name, and clicking it runs script in the Elementor editor or preview (stored XSS). This works even with no image set, so the sanitized image-link path is never used.",
+      "fixed_by": "Second patch, includes/widgets/testimonial.php, render_testimonial_description(): the name anchor's href now uses {{ elementor.helpers.sanitizeUrl( settings.link.url ) }}, so URLs DOMPurify considers unsafe become empty."
+    },
+    {
+      "check": "includes/widgets/testimonial.php, render_testimonial_description() editor template (testimonial_job anchor): same unsanitized href from settings.link.url.",
+      "bypass": "The same javascript: link URL with testimonial_job set renders <a href=\"javascript:...\"> around the job title in the editor preview. This is a second injection point that runs script when clicked.",
+      "fixed_by": "Second patch, includes/widgets/testimonial.php, render_testimonial_description(): the job anchor's href is wrapped in elementor.helpers.sanitizeUrl( settings.link.url )."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-5jgf-p345-68v8",
+  "summary": "The first patch fixed the IDN-to-ASCII call only inside parseWithStatus. resolve() parses both of its inputs with { scheme: 'null' }, which turns off the domainHost scheme handler, so it skips host canonicalization entirely. The second patch moves the logic into canonicalizeHost(), runs it again on the resolved components once the effective scheme is known, and makes conversion failures fail closed.",
+  "bypass_reasons": [
+    {
+      "check": "index.js, resolve(): there is no IDN canonicalization of the resolved host. The first patch only fixed the conversion call inside parseWithStatus. resolve() calls parseWithStatus with schemelessOptions = { scheme: 'null' }, and options.scheme takes priority over parsed.scheme. So SCHEMES['null'] (undefined) is the handler: domainHost is never set and the IDN branch never runs. resolveComponents() then copies the reference's host verbatim and serialize() outputs it.",
+      "bypass": "Resolve a scheme-relative reference with a Unicode or full-width host, such as '//127。0。0。1/' (or another IDN form), against a base with a scheme like 'http://safe.example/'. resolve() returns 'http://127。0。0。1/' with the host unchanged and no error. A host policy that checks this output (denylist, loopback filter, redirect validation) sees a non-loopback string. When the same URI goes to Node's URL or fetch(), the host is canonicalized to 127.0.0.1, so the request reaches the destination the policy meant to block.",
+      "fixed_by": "index.js, resolve(): after resolveComponents, the second patch looks up the scheme handler from the caller's options.scheme or resolved.scheme. It computes whether the resolved host is an IP and calls the new canonicalizeHost(resolved, options, handler, isIP), which converts the host with new URL('http://' + host).hostname. If conversion fails and the host is not a percent-encoded ASCII reg-name, it throws instead of returning a value. It also adds the malformedHost flags from both parseWithStatus calls to the conditions that make resolve() throw."
+    },
+    {
+      "check": "index.js, normalizeStringWithStatus() / normalizeComparableURI() (used by normalize() and equal()): when IDN conversion fails in parseWithStatus, the code only writes parsed.error and leaves the raw Unicode host in place. normalize() still serializes that host, and equal() still compares it.",
+      "bypass": "Use a non-ASCII host that new URL() rejects. parse() records an error, but normalize() returns a 'normalized' URI that still contains the raw non-canonical host, and equal() compares URIs using that unconverted host. Callers that ignore parsed.error get a host comparison or normalization that was never canonicalized.",
+      "fixed_by": "index.js: canonicalizeHost() returns true when conversion fails, and parseWithStatus passes this out as malformedHost. normalizeStringWithStatus then returns the original input instead of a serialized form, and normalizeComparableURI returns undefined, so equal() fails closed."
+    }
+  ]
+}

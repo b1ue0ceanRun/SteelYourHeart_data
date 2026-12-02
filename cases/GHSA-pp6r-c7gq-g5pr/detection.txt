@@ -1,0 +1,298 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== extensions/server/kyuubi-server-plugin/src/main/java/org/apache/kyuubi/plugin/SessionConfAdvisor.java:24-30 =====
+public interface SessionConfAdvisor {
+  /** The returned conf will overwrite the session conf */
+  @SuppressWarnings("unchecked")
+  default Map<String, String> getConfOverlay(String user, Map<String, String> sessionConf) {
+    return Collections.EMPTY_MAP;
+  }
+}
+
+===== kyuubi-common/src/main/scala/org/apache/kyuubi/session/AbstractSession.scala:61-61 =====
+  val normalizedConf: Map[String, String] = sessionManager.validateAndNormalizeConf(conf)
+
+===== kyuubi-common/src/main/scala/org/apache/kyuubi/session/SessionManager.scala:196-233 =====
+  // strip prefix and validate whether if key is restricted, ignored or valid
+  def validateKey(key: String, value: String): Option[(String, String)] = {
+    val normalizedKey =
+      if (key.startsWith(SET_PREFIX)) {
+        val newKey = key.substring(SET_PREFIX.length)
+        if (newKey.startsWith(ENV_PREFIX)) {
+          throw KyuubiSQLException(s"$key is forbidden, env:* variables can not be set.")
+        } else if (newKey.startsWith(SYSTEM_PREFIX)) {
+          newKey.substring(SYSTEM_PREFIX.length)
+        } else if (newKey.startsWith(HIVECONF_PREFIX)) {
+          newKey.substring(HIVECONF_PREFIX.length)
+        } else if (newKey.startsWith(HIVEVAR_PREFIX)) {
+          newKey.substring(HIVEVAR_PREFIX.length)
+        } else if (newKey.startsWith(METACONF_PREFIX)) {
+          newKey.substring(METACONF_PREFIX.length)
+        } else {
+          newKey
+        }
+      } else {
+        key
+      }
+
+    if (_confRestrictMatchList.exists(normalizedKey.startsWith) ||
+      _confRestrictList.contains(normalizedKey)) {
+      throw KyuubiSQLException(s"$normalizedKey is a restrict key according to the server-side" +
+        s" configuration, please remove it and retry if you want to proceed")
+    } else if (_confIgnoreMatchList.exists(normalizedKey.startsWith) ||
+      _confIgnoreList.contains(normalizedKey)) {
+      warn(s"$normalizedKey is a ignored key according to the server-side configuration")
+      None
+    } else {
+      Some((normalizedKey, value))
+    }
+  }
+
+  def validateAndNormalizeConf(config: Map[String, String]): Map[String, String] = config.flatMap {
+    case (k, v) => validateKey(k, v)
+  }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/EngineRef.scala:56-63 =====
+private[kyuubi] class EngineRef(
+    conf: KyuubiConf,
+    sessionUser: String,
+    doAsEnabled: Boolean,
+    groupProvider: GroupProvider,
+    engineRefId: String,
+    engineManager: KyuubiApplicationManager,
+    startupProcessSemaphore: Option[Semaphore] = None)
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/EngineRef.scala:216-219 =====
+    builder = engineType match {
+      case SPARK_SQL =>
+        conf.setIfMissing(SparkProcessBuilder.APP_KEY, defaultEngineName)
+        new SparkProcessBuilder(appUser, doAsEnabled, conf, engineRefId, extraEngineLog)
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/KyuubiApplicationManager.scala:1-36 =====
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.kyuubi.engine
+
+import java.io.File
+import java.net.{URI, URISyntaxException}
+import java.nio.file.{Files, Path, Paths}
+import java.util.Locale
+
+import scala.util.control.NonFatal
+
+import org.apache.commons.lang3.StringUtils
+
+import org.apache.kyuubi.{KyuubiException, Utils}
+import org.apache.kyuubi.config.KyuubiConf
+import org.apache.kyuubi.engine.KubernetesApplicationOperation.LABEL_KYUUBI_UNIQUE_KEY
+import org.apache.kyuubi.engine.flink.FlinkProcessBuilder
+import org.apache.kyuubi.engine.spark.SparkProcessBuilder
+import org.apache.kyuubi.server.metadata.MetadataManager
+import org.apache.kyuubi.service.AbstractService
+import org.apache.kyuubi.util.reflect.ReflectUtils._
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/KyuubiApplicationManager.scala:149-184 =====
+  private[kyuubi] def checkApplicationAccessPath(path: String, conf: KyuubiConf): Unit = {
+    var localDirAllowList: Set[String] = conf.get(KyuubiConf.SESSION_LOCAL_DIR_ALLOW_LIST)
+    if (localDirAllowList.nonEmpty) {
+      localDirAllowList ++= Set(uploadWorkDir.toUri.getPath)
+      val uri =
+        try {
+          new URI(path)
+        } catch {
+          case e: URISyntaxException => throw new IllegalArgumentException(e)
+        }
+
+      if (uri.getScheme == null || uri.getScheme == "file") {
+        if (!uri.getPath.startsWith(File.separator)) {
+          throw new KyuubiException(
+            s"Relative path ${uri.getPath} is not allowed, please use absolute path.")
+        }
+
+        if (!localDirAllowList.exists(Paths.get(uri.getPath).normalize.startsWith(_))) {
+          throw new KyuubiException(
+            s"The file ${uri.getPath} to access is not in the local dir allow list" +
+              s" [${localDirAllowList.mkString(",")}].")
+        }
+      }
+    }
+  }
+
+  private def checkSparkAccessPaths(
+      appConf: Map[String, String],
+      kyuubiConf: KyuubiConf): Unit = {
+    if (kyuubiConf.get(KyuubiConf.SESSION_LOCAL_DIR_ALLOW_LIST).nonEmpty) {
+      SparkProcessBuilder.PATH_CONFIGS.flatMap { key =>
+        appConf.get(key).map(_.split(",")).getOrElse(Array.empty)
+      }.filter(_.nonEmpty).foreach { path =>
+        checkApplicationAccessPath(path, kyuubiConf)
+      }
+    }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/KyuubiApplicationManager.scala:218-227 =====
+  def checkApplicationAccessPaths(
+      applicationType: String,
+      appConf: Map[String, String],
+      kyuubiConf: KyuubiConf): Unit = {
+    applicationType.toUpperCase(Locale.ROOT) match {
+      case appType if appType.contains("SPARK") => checkSparkAccessPaths(appConf, kyuubiConf)
+      case appType if appType.startsWith("FLINK") => // TODO: check flink app access local paths
+      case _ =>
+    }
+  }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/spark/SparkProcessBuilder.scala:48-53 =====
+class SparkProcessBuilder(
+    override val proxyUser: String,
+    override val doAsEnabled: Boolean,
+    override val conf: KyuubiConf,
+    val engineRefId: String,
+    val extraEngineLog: Option[OperationLog] = None)
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/spark/SparkProcessBuilder.scala:100-111 =====
+   * - If the key is start with `hadoop.`, it will be prefixed with `spark.hadoop.`
+   * - Otherwise, the key will be added a `spark.` prefix
+   */
+  protected def convertConfigKey(key: String): String = {
+    if (key.startsWith("spark.")) {
+      key
+    } else if (key.startsWith("hadoop.")) {
+      "spark.hadoop." + key
+    } else {
+      "spark." + key
+    }
+  }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/spark/SparkProcessBuilder.scala:132-163 =====
+  override protected[kyuubi] lazy val commands: Iterable[String] = {
+    // complete `spark.master` if absent on kubernetes
+    completeMasterUrl(conf)
+
+    KyuubiApplicationManager.tagApplication(engineRefId, shortName, clusterManager(), conf)
+    val buffer = new mutable.ListBuffer[String]()
+    buffer += executable
+    buffer += CLASS
+    buffer += mainClass
+
+    var allConf = conf.getAll
+
+    // if enable sasl kerberos authentication for zookeeper, need to upload the server keytab file
+    if (AuthTypes.withName(conf.get(HA_ZK_ENGINE_AUTH_TYPE)) == AuthTypes.KERBEROS) {
+      allConf = allConf ++ zkAuthKeytabFileConf(allConf)
+    }
+    // pass spark engine log path to spark conf
+    (allConf ++
+      engineLogPathConf ++
+      extraYarnConf(allConf) ++
+      appendPodNameConf(allConf) ++
+      prepareK8sFileUploadPath() ++
+      engineWaitCompletionConf).foreach {
+      case (k, v) => buffer ++= confKeyValue(convertConfigKey(k), v)
+    }
+
+    setupKerberos(buffer)
+
+    mainResource.foreach { r => buffer += r }
+
+    buffer
+  }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/engine/spark/SparkProcessBuilder.scala:428-445 =====
+  final val PATH_CONFIGS = Seq(
+    SPARK_FILES,
+    "spark.jars",
+    "spark.archives",
+    "spark.yarn.jars",
+    "spark.yarn.dist.files",
+    "spark.yarn.dist.pyFiles",
+    "spark.submit.pyFiles",
+    "spark.yarn.dist.jars",
+    "spark.yarn.dist.archives",
+    "spark.kerberos.keytab",
+    "spark.yarn.keytab",
+    "spark.kubernetes.kerberos.krb5.path",
+    "spark.kubernetes.file.upload.path")
+
+  final private[spark] val CLASS = "--class"
+  final private[spark] val PROXY_USER = "--proxy-user"
+  final private[spark] val SPARK_FILES = "spark.files"
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/session/KyuubiSessionImpl.scala:58-104 =====
+  private[kyuubi] val optimizedConf: Map[String, String] = {
+    val confOverlay = sessionManager.sessionConfAdvisor.map(_.getConfOverlay(
+      user,
+      normalizedConf.asJava).asScala).reduce(_ ++ _)
+    if (confOverlay != null) {
+      normalizedConf ++ confOverlay
+    } else {
+      warn(s"the server plugin return null value for user: $user, ignore it")
+      normalizedConf
+    }
+  }
+
+  optimizedConf.foreach {
+    case (USE_CATALOG, _) =>
+    case (USE_DATABASE, _) =>
+    case (key, value) => sessionConf.set(key, value)
+  }
+
+  private lazy val engineCredentials = renewEngineCredentials()
+
+  lazy val engine: EngineRef = new EngineRef(
+    sessionConf,
+    user,
+    doAsEnabled,
+    sessionManager.groupProvider,
+    handle.identifier.toString,
+    sessionManager.applicationManager,
+    sessionManager.engineStartupProcessSemaphore)
+  private[kyuubi] val launchEngineOp = sessionManager.operationManager
+    .newLaunchEngineOperation(this, sessionConf.get(SESSION_ENGINE_LAUNCH_ASYNC))
+
+  private lazy val sessionUserSignBase64: String =
+    SignUtils.signWithPrivateKey(user, sessionManager.signingPrivateKey)
+
+  private val sessionEvent = KyuubiSessionEvent(this)
+  EventBus.post(sessionEvent)
+
+  override def getSessionEvent: Option[KyuubiSessionEvent] = {
+    Option(sessionEvent)
+  }
+
+  override def checkSessionAccessPathURIs(): Unit = {
+    KyuubiApplicationManager.checkApplicationAccessPaths(
+      sessionConf.get(ENGINE_TYPE),
+      sessionConf.getAll,
+      sessionManager.getConf)
+  }
+
+===== kyuubi-server/src/main/scala/org/apache/kyuubi/session/KyuubiSessionImpl.scala:113-117 =====
+  override def open(): Unit = handleSessionException {
+    traceMetricsOnOpen()
+
+    checkSessionAccessPathURIs()
+
+
+===== kyuubi-util-scala/src/main/scala/org/apache/kyuubi/util/command/CommandLineUtils.scala:40-46 =====
+  def genKeyValuePair(key: String, value: String): String = s"$key=$value".trim
+
+  /**
+   * Assemble key value pair with config option prefix
+   */
+  def confKeyValue(key: String, value: String, confOption: String = CONF): Iterable[String] =
+    Seq(confOption, genKeyValuePair(key, value))

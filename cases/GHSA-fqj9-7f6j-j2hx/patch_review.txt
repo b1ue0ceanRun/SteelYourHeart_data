@@ -1,0 +1,453 @@
+The following is a fix for a cross-site scripting (XSS) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable cross-site scripting (XSS) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/php/Shortcodes.php b/trunk/php/Shortcodes.php
+--- a/trunk/php/Shortcodes.php
++++ b/trunk/php/Shortcodes.php
+@@ -656,20 +656,20 @@ public static function shortcode_function( $atts, $content = '' ) {
+ 
+ 		$add_class = array();
+ 		// Remove unnecessary spaces.
+-		$id          = trim( $attributes['id'] );
+-		$type        = trim( $attributes['type'] );
+-		$slug        = trim( esc_html( $attributes['slug'] ) );
+-		$image       = trim( esc_url( $attributes['image'] ) );
+-		$containerid = trim( $attributes['containerid'] );
+-		$margin      = trim( $attributes['margin'] );
+-		$clear       = trim( $attributes['clear'] );
+-		$expiration  = trim( $attributes['expiration'] );
+-		$ajax        = trim( $attributes['ajax'] );
+-		$scheme      = trim( $attributes['scheme'] );
+-		$layout      = trim( $attributes['layout'] );
+-		$custom      = trim( $attributes['custom'] );
++		$id          = sanitize_text_field( trim( $attributes['id'] ) );
++		$type        = sanitize_text_field( trim( $attributes['type'] ) );
++		$slug        = sanitize_text_field( trim( esc_html( $attributes['slug'] ) ) );
++		$image       = sanitize_text_field( trim( esc_url( $attributes['image'] ) ) );
++		$containerid = sanitize_text_field( trim( $attributes['containerid'] ) );
++		$margin      = esc_attr( trim( $attributes['margin'] ) );
++		$clear       = sanitize_text_field( trim( $attributes['clear'] ) );
++		$expiration  = sanitize_text_field( trim( $attributes['expiration'] ) );
++		$ajax        = sanitize_text_field( trim( $attributes['ajax'] ) );
++		$scheme      = sanitize_text_field( trim( $attributes['scheme'] ) );
++		$layout      = sanitize_text_field( trim( $attributes['layout'] ) );
++		$custom      = sanitize_text_field( trim( $attributes['custom'] ) );
+ 		$multi       = filter_var( $attributes['multi'], FILTER_VALIDATE_BOOLEAN );
+-		$align       = trim( $attributes['align'] );
++		$align       = sanitize_text_field( trim( $attributes['align'] ) );
+ 		$cols        = absint( $attributes['cols'] );
+ 		$col_gap     = absint( $attributes['col_gap'] );
+ 		$row_gap     = absint( $attributes['row_gap'] );
+@@ -797,12 +797,12 @@ public static function shortcode_function( $atts, $content = '' ) {
+ 					// Custom style.
+ 					$style = '';
+ 					if ( ! empty( $margin ) || ! empty( $align_style ) ) {
+-						$style = 'style="' . $margin . $align_style . '"';
++						$style = 'style="' . esc_attr( $margin ) . ' ' . esc_attr( $align_style ) . '"';
+ 					}
+ 
+ 					// Extra container ID.
+ 					if ( ! empty( $containerid ) ) {
+-						$containerid = ' id="' . $containerid . '"';
++						$containerid = ' id="' . esc_attr( $containerid ) . '"';
+ 					} else {
+ 						$containerid = ' id="wp-pic-' . esc_html( $asset_slug ) . '"';
+ 					}
+diff --git a/trunk/wp-plugin-info-card.php b/trunk/wp-plugin-info-card.php
+--- a/trunk/wp-plugin-info-card.php
++++ b/trunk/wp-plugin-info-card.php
+@@ -11,7 +11,7 @@
+  * Description: WP Plugin Info Card displays plugins & themes identity cards in a beautiful box with a smooth rotation effect using WordPress.org Plugin API & WordPress.org Theme API. Dashboard widget included.
+  * Author: Brice CAPOBIANCO, Ronald Huereca
+  * Author URI: https://dlxplugins.com/plugins/plugin-info-card/
+- * Version: 5.3.0
++ * Version: 5.3.1
+  * Domain Path: /langs
+  * Text Domain: wp-plugin-info-card
+  * License: GPL v2 or later
+@@ -38,7 +38,7 @@
+  * Define Constants.
+  */
+ if ( ! defined( 'WPPIC_VERSION' ) ) {
+-	define( 'WPPIC_VERSION', '5.2.5' );
++	define( 'WPPIC_VERSION', '5.3.1' );
+ }
+ if ( ! defined( 'WPPIC_PATH' ) ) {
+ 	define( 'WPPIC_PATH', plugin_dir_path( __FILE__ ) . '/src/' );
+
+===== trunk/php/Shortcodes.php:15-30 =====
+	/**
+	 * Main class runner.
+	 *
+	 * @return Admin.
+	 */
+	public function run() {
+		$self = new self();
+
+		add_action( 'wp_enqueue_scripts', array( $self, 'print_scripts' ) );
+		add_action( 'wppic_enqueue_scripts', array( $self, 'enqueue_scripts' ) );
+		add_action( 'rest_api_init', array( $self, 'register_rest_routes' ) );
+		add_shortcode( 'wp-pic', array( static::class, 'shortcode_function' ) );
+		add_shortcode( 'wp-pic-query', array( static::class, 'shortcode_query_function' ) );
+		add_shortcode( 'wp-pic-site-plugins', array( static::class, 'shortcode_active_site_plugins_function' ) );
+		add_shortcode( 'wp-pic-plugin-screenshots', array( static::class, 'shortcode_plugin_screenshots_info_card' ) );
+		add_action( 'wp_ajax_async_wppic_shortcode_content', array( static::class, 'shortcode_content' ) );
+
+===== trunk/php/Shortcodes.php:623-962 =====
+	public static function shortcode_function( $atts, $content = '' ) {
+
+		$attributes = wp_parse_args(
+			$atts,
+			array(
+				'id'          => '',  // custom Div ID (could be use for anchor).
+				'type'        => '',  // plugin | theme.
+				'slug'        => '',  // plugin slug name.
+				'image'       => '',  // image url to replace WP logo (175px X 175px).
+				'align'       => '',  // center|left|right.
+				'containerid' => '',  // custom Div ID (could be use for anchor).
+				'margin'      => '',  // custom container margin - eg: "15px 0".
+				'clear'       => '',  // clear float before or after the card: before|after.
+				'expiration'  => '',  // transient duration in minutes - 0 for never expires.
+				'ajax'        => '',  // load plugin data async whith ajax: yes|no (default: no).
+				'scheme'      => '',  // color scheme : default|scheme1->scheme10 (default: empty).
+				'layout'      => '',  // card|large|flex|wordpress.
+				'custom'      => '',  // value to print : url|name|version|author|requires|rating|num_ratings|downloaded|last_updated|download_link.
+				'multi'       => false,
+				'cols'        => 2,
+				'col_gap'     => 20,
+				'row_gap'     => 20,
+				'itemSlugs'   => array(),
+
+			),
+		);
+		// Use "shortcode_atts_wppic_default" filter to edit shortcode parameters default values or add your owns.
+
+		// Get admin settingsr.
+		$options = Options::get_options();
+
+		// Global var to enqueue scripts + ajax param if is set to yes.
+		add_filter( 'wppic_allow_scripts', '__return_true' );
+
+		$add_class = array();
+		// Remove unnecessary spaces.
+		$id          = sanitize_text_field( trim( $attributes['id'] ) );
+		$type        = sanitize_text_field( trim( $attributes['type'] ) );
+		$slug        = sanitize_text_field( trim( esc_html( $attributes['slug'] ) ) );
+		$image       = sanitize_text_field( trim( esc_url( $attributes['image'] ) ) );
+		$containerid = sanitize_text_field( trim( $attributes['containerid'] ) );
+		$margin      = esc_attr( trim( $attributes['margin'] ) );
+		$clear       = sanitize_text_field( trim( $attributes['clear'] ) );
+		$expiration  = sanitize_text_field( trim( $attributes['expiration'] ) );
+		$ajax        = sanitize_text_field( trim( $attributes['ajax'] ) );
+		$scheme      = sanitize_text_field( trim( $attributes['scheme'] ) );
+		$layout      = sanitize_text_field( trim( $attributes['layout'] ) );
+		$custom      = sanitize_text_field( trim( $attributes['custom'] ) );
+		$multi       = filter_var( $attributes['multi'], FILTER_VALIDATE_BOOLEAN );
+		$align       = sanitize_text_field( trim( $attributes['align'] ) );
+		$cols        = absint( $attributes['cols'] );
+		$col_gap     = absint( $attributes['col_gap'] );
+		$row_gap     = absint( $attributes['row_gap'] );
+
+		if ( empty( $layout ) ) {
+			$layout      = 'wp-pic-card';
+			$add_class[] = $layout;
+		} elseif ( 'flex' === $layout ) {
+			$add_class[] = 'flex';
+			$add_class[] = 'wp-pic-card';
+		} elseif ( 'card' === $layout ) {
+			$layout      = 'wp-pic-card';
+			$add_class[] = 'wp-pic-card';
+		} elseif ( 'ratings' === $layout ) {
+			$add_class[] = 'wp-pic-card';
+		} else {
+			$add_class[] = $layout;
+		}
+
+		// Check to see if slug exists and if it is false, else we should skip this.
+		if ( isset( $attributes[ $slug ] ) ) {
+			// If false, that means don't show the plugin.
+			// Slug can be string false, boolean false, and and a string for a custom title.
+			if ( false === $attributes[ $slug ] || 'false' === $attributes[ $slug ] ) {
+				return '';
+			} else {
+				$attributes['itemSlugs'][ $slug ] = $attributes[ $slug ];
+			}
+		}
+
+		// Check to see if itemSlugs value is false too.
+		if ( isset( $attributes['itemSlugs'][ $slug ] ) ) {
+			// If false, that means don't show the plugin.
+			if ( false === $attributes['itemSlugs'][ $slug ] || 'false' === $attributes['itemSlugs'][ $slug ] ) {
+				return '';
+			}
+		}
+
+		// Random slug: comma-separated list.
+		if ( strpos( $slug, ',' ) !== false && ! $multi ) {
+			$slug = explode( ',', $slug );
+			$slug = $slug[ array_rand( $slug ) ];
+		} elseif ( strpos( $slug, ',' ) !== false && $multi ) {
+			$slug = explode( ',', $slug );
+			foreach ( $slug as &$item_slug ) {
+				$item_slug = trim( $item_slug );
+			}
+		}
+
+		$block_alignment = 'align-center';
+		switch ( $align ) {
+			case 'left':
+				$block_alignment = 'alignleft';
+				break;
+			case 'right':
+				$block_alignment = 'alignright';
+				break;
+			case 'center':
+				$block_alignment = 'aligncenter';
+				break;
+			case 'wide':
+				$block_alignment = 'alignwide';
+				break;
+			case 'full':
+				$block_alignment = 'alignfull';
+				break;
+		}
+
+		if ( is_array( $slug ) && $multi ) {
+			ob_start();
+			?>
+			<style>
+			.wppic-plugin-site-grid,
+			#<?php echo esc_attr( $attributes['id'] ); ?> {
+				grid-column-gap: <?php echo esc_attr( $col_gap ); ?>px;
+				grid-row-gap: <?php echo esc_attr( $row_gap ); ?>px;
+			}
+			</style>
+			<?php
+			$content .= ob_get_clean();
+			$content .= sprintf(
+				'<div id="%s" class="wp-block-plugin-info-card %s cols-%d has-grid">',
+				esc_attr( $id ),
+				esc_attr( $block_alignment ),
+				esc_attr( $cols ),
+			);
+			foreach ( $slug as $asset_slug ) {
+				// For old plugin versions.
+				if ( empty( $type ) ) {
+					$type = 'plugin';
+				}
+				$add_class[] = $type;
+				$add_class[] = 'multi';
+
+				// Add custom shortcode slugs to itemslugs if it exists.
+				if ( isset( $attributes[ $asset_slug ] ) ) {
+					// Add to itemSlugs.
+					$attributes['itemSlugs'][ $asset_slug ] = $attributes[ $asset_slug ];
+				}
+
+				if ( ! empty( $custom ) ) {
+
+					$wppic_data = wppic_api_parser( $type, $asset_slug, $expiration );
+
+					if ( ! $wppic_data ) {
+						return '<strong>' . esc_html__( 'Item not found:', 'wp-plugin-info-card' ) . ' "' . $asset_slug . '" ' . esc_html__( 'does not exist.', 'wp-plugin-info-card' ) . '</strong>';
+					}
+
+					if ( ! empty( $wppic_data->$custom ) ) {
+						$content .= $wppic_data->$custom;
+					}
+				} else {
+
+					// Ajax required data.
+					$ajax_data = '';
+					if ( 'yes' === $ajax ) {
+						$add_class[] = 'wp-pic-ajax';
+						$ajax_data   = 'data-type="' . $type . '" data-slug="' . $asset_slug . '" data-image="' . $image . '" data-expiration="' . $expiration . '"  data-layout="' . $layout . '" data-slugs="' . esc_attr( wp_json_encode( $attributes['itemSlugs'] ) ) . '"';
+					}
+
+					// Align card.
+					$align_center = false;
+					$align_style  = '';
+
+					// Custom style.
+					$style = '';
+					if ( ! empty( $margin ) || ! empty( $align_style ) ) {
+						$style = 'style="' . esc_attr( $margin ) . ' ' . esc_attr( $align_style ) . '"';
+					}
+
+					// Extra container ID.
+					if ( ! empty( $containerid ) ) {
+						$containerid = ' id="' . esc_attr( $containerid ) . '"';
+					} else {
+						$containerid = ' id="wp-pic-' . esc_html( $asset_slug ) . '"';
+					}
+
+					// Color scheme.
+					if ( empty( $scheme ) ) {
+						$scheme = $options['colorscheme'];
+						if ( 'default' === $scheme ) {
+							$scheme = '';
+						}
+					}
+					$add_class[] = $scheme;
+
+					// Output.
+					if ( 'before' === $clear ) {
+						$content .= '<div style="clear:both"></div>';
+					}
+
+					$content .= sprintf( '<div class="wp-pic-wrapper %s %s %s" %s>', esc_attr( $block_alignment ), esc_attr( $layout ), $multi ? 'multi' : '', $style );
+					if ( $align_center ) {
+						$content .= '<div class="wp-pic-center">';
+					}
+
+					// Data attribute for ajax call.
+					$content .= '<div class="wp-pic ' . esc_html( implode( ' ', $add_class ) ) . '" ' . esc_html( $containerid ) . $ajax_data . ' >';
+					if ( 'yes' !== $ajax ) {
+						$content .= self::shortcode_content( $type, $asset_slug, $image, $expiration, $layout, $attributes['itemSlugs'] );
+					} else {
+						$content .= '<div class="wp-pic-body-loading"><div class="signal"></div></div>';
+					}
+
+					$content .= '</div>';
+					// Align center.
+					if ( $align_center ) {
+						$content .= '</div>';
+					}
+
+					$content .= '</div><!-- .wp-pic-wrapper-->';
+					if ( 'after' === $clear ) {
+						$content .= '<div style="clear:both"></div>';
+					}
+				}
+			}
+			$content .= '</div>';
+			ob_start();
+			if ( 0 === did_action( 'wppic_enqueue_scripts' ) ) {
+				do_action( 'wppic_enqueue_scripts' );
+			}
+			$content .= ob_get_clean();
+			return $content;
+		} else {
+			// For old plugin versions.
+			if ( empty( $type ) ) {
+				$type = 'plugin';
+			}
+			$add_class[] = $type;
+
+			// Check to see if slug exists in attributes.
+			if ( isset( $attributes[ $slug ] ) ) {
+				// Add to itemSlugs.
+				$attributes['itemSlugs'][ $slug ] = $attributes[ $slug ];
+			}
+
+			if ( ! empty( $custom ) ) {
+				$wppic_data = wppic_api_parser( $type, $slug, $expiration );
+
+				if ( ! $wppic_data ) {
+					return '<strong>' . __( 'Item not found:', 'wp-plugin-info-card' ) . ' "' . $slug . '" ' . __( 'does not exist.', 'wp-plugin-info-card' ) . '</strong>';
+				}
+
+				if ( ! empty( $wppic_data->$custom ) ) {
+					$content .= $wppic_data->$custom;
+				}
+			} else {
+
+				// Ajax required data.
+				$ajax_data = '';
+				if ( 'yes' === $ajax ) {
+					$add_class[] = 'wp-pic-ajax';
+					$ajax_data   = 'data-type="' . $type . '" data-slug="' . $slug . '" data-image="' . $image . '" data-expiration="' . $expiration . '"  data-layout="' . $layout . '" data-slugs="' . esc_attr( wp_json_encode( $attributes['itemSlugs'] ) ) . '"';
+				}
+
+				// Align card.
+				$align_center = false;
+				$align_style  = '';
+
+				// Extra container ID.
+				if ( ! empty( $containerid ) ) {
+					$containerid = ' id="' . $containerid . '"';
+				} else {
+					$containerid = ' id="wp-pic-' . esc_html( $slug ) . '"';
+				}
+
+				// Custom container margin.
+				if ( ! empty( $margin ) ) {
+					$margin = 'margin:' . $margin . ';';
+				}
+
+				// Custom style.
+				$style = '';
+				if ( ! empty( $margin ) || ! empty( $align_style ) ) {
+					$style = 'style="' . $margin . $align_style . '"';
+				}
+
+				// Color scheme.
+				if ( empty( $scheme ) ) {
+					$scheme = $options['colorscheme'] ?? '';
+					if ( 'default' === $scheme ) {
+						$scheme = '';
+					}
+				}
+				$add_class[] = $scheme;
+				// Output.
+				if ( 'before' === $clear ) {
+					$content .= '<div style="clear:both"></div>';
+				}
+
+				$content .= sprintf( '<div class="wp-pic-wrapper %s %s" %s>', esc_attr( $block_alignment ), esc_attr( $layout ), $style );
+				if ( $align_center ) {
+					$content .= '<div class="wp-pic-center">';
+				}
+
+				// Data attribute for ajax call.
+				$content .= '<div class="wp-pic ' . esc_html( implode( ' ', $add_class ) ) . '" ' . $containerid . $ajax_data . ' >';
+				if ( 'yes' !== $ajax ) {
+					$content .= self::shortcode_content( $type, $slug, $image, $expiration, $layout, $attributes['itemSlugs'] );
+				} else {
+					$content .= '<div class="wp-pic-body-loading"><div class="signal"></div></div>';
+				}
+
+				$content .= '</div>';
+
+				// Align center.
+				if ( $align_center ) {
+					$content .= '</div>';
+				}
+
+				$content .= '</div><!-- .wp-pic-wrapper-->';
+				if ( 'after' === $clear ) {
+					$content .= '<div style="clear:both"></div>';
+				}
+			}
+		}
+
+		ob_start();
+		if ( 0 === did_action( 'wppic_enqueue_scripts' ) ) {
+			do_action( 'wppic_enqueue_scripts' );
+		}
+		$content .= ob_get_clean();
+		return $content;
+	}
+
+	/**
+	 * Process the query shortcode.
+	 *
+	 * @param array  $atts    Array of shortcode attributes.
+	 * @param string $content Shortcode content.
+
+===== trunk/wp-plugin-info-card.php:11-17 =====
+ * Description: WP Plugin Info Card displays plugins & themes identity cards in a beautiful box with a smooth rotation effect using WordPress.org Plugin API & WordPress.org Theme API. Dashboard widget included.
+ * Author: Brice CAPOBIANCO, Ronald Huereca
+ * Author URI: https://dlxplugins.com/plugins/plugin-info-card/
+ * Version: 5.3.1
+ * Domain Path: /langs
+ * Text Domain: wp-plugin-info-card
+ * License: GPL v2 or later
+
+===== trunk/wp-plugin-info-card.php:38-44 =====
+ * Define Constants.
+ */
+if ( ! defined( 'WPPIC_VERSION' ) ) {
+	define( 'WPPIC_VERSION', '5.3.1' );
+}
+if ( ! defined( 'WPPIC_PATH' ) ) {
+	define( 'WPPIC_PATH', plugin_dir_path( __FILE__ ) . '/src/' );

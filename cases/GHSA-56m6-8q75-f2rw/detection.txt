@@ -1,0 +1,1165 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== MagickCore/blob.c:1-122 =====
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%                         BBBB   L       OOO   BBBB                           %
+%                         B   B  L      O   O  B   B                          %
+%                         BBBB   L      O   O  BBBB                           %
+%                         B   B  L      O   O  B   B                          %
+%                         BBBB   LLLLL   OOO   BBBB                           %
+%                                                                             %
+%                                                                             %
+%                     MagickCore Binary Large OBjectS Methods                 %
+%                                                                             %
+%                              Software Design                                %
+%                                   Cristy                                    %
+%                                 July 1999                                   %
+%                                                                             %
+%                                                                             %
+%  Copyright @ 1999 ImageMagick Studio LLC, a non-profit organization         %
+%  dedicated to making software imaging solutions freely available.           %
+%                                                                             %
+%  You may not use this file except in compliance with the License.  You may  %
+%  obtain a copy of the License at                                            %
+%                                                                             %
+%    https://imagemagick.org/license/                                         %
+%                                                                             %
+%  Unless required by applicable law or agreed to in writing, software        %
+%  distributed under the License is distributed on an "AS IS" BASIS,          %
+%  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.   %
+%  See the License for the specific language governing permissions and        %
+%  limitations under the License.                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%
+%
+*/
+
+/*
+  Include declarations.
+*/
+#ifdef __VMS
+#include  <types.h>
+#include  <mman.h>
+#endif
+#include "MagickCore/studio.h"
+#include "MagickCore/blob.h"
+#include "MagickCore/blob-private.h"
+#include "MagickCore/cache.h"
+#include "MagickCore/client.h"
+#include "MagickCore/constitute.h"
+#include "MagickCore/delegate.h"
+#include "MagickCore/exception.h"
+#include "MagickCore/exception-private.h"
+#include "MagickCore/geometry.h"
+#include "MagickCore/image-private.h"
+#include "MagickCore/list.h"
+#include "MagickCore/locale_.h"
+#include "MagickCore/log.h"
+#include "MagickCore/magick.h"
+#include "MagickCore/memory_.h"
+#include "MagickCore/memory-private.h"
+#include "MagickCore/nt-base-private.h"
+#include "MagickCore/option.h"
+#include "MagickCore/policy.h"
+#include "MagickCore/resource_.h"
+#include "MagickCore/semaphore.h"
+#include "MagickCore/string_.h"
+#include "MagickCore/string-private.h"
+#include "MagickCore/timer-private.h"
+#include "MagickCore/token.h"
+#include "MagickCore/utility.h"
+#include "MagickCore/utility-private.h"
+#if defined(MAGICKCORE_ZLIB_DELEGATE)
+#include "zlib.h"
+#endif
+#if defined(MAGICKCORE_BZLIB_DELEGATE)
+#include "bzlib.h"
+#endif
+
+/*
+  Define declarations.
+*/
+#define IsPathAuthorized(rights,filename) \
+  ((IsRightsAuthorized(PathPolicyDomain,rights,filename) != MagickFalse) && \
+   ((IsRightsAuthorizedByName(SystemPolicyDomain,"symlink",rights,"follow") != MagickFalse) || \
+    (is_symlink_utf8(filename) == MagickFalse)))
+#define MagickMaxBlobExtent  (8*8192)
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+# define MAP_ANONYMOUS  MAP_ANON
+#endif
+#if !defined(MAP_FAILED)
+#define MAP_FAILED  ((void *) -1)
+#endif
+#if defined(__OS2__)
+#include <io.h>
+#define _O_BINARY  O_BINARY
+#endif
+#if defined(MAGICKCORE_WINDOWS_SUPPORT)
+#  if !defined(fsync)
+#    define fsync  _commit
+#  endif
+#  if !defined(mmap)
+#    define MAGICKCORE_HAVE_MMAP 1
+#    define mmap(address,length,protection,access,file,offset) \
+  NTMapMemory(address,length,protection,access,file,offset)
+#  endif
+#  if !defined(munmap)
+#    define munmap(address,length)  NTUnmapMemory(address,length)
+#  endif
+#  if !defined(pclose)
+#    define pclose  _pclose
+#  endif
+#  if !defined(popen)
+#    define popen  _popen
+#  endif
+#endif
+
+/*
+  Typedef declarations.
+*/
+
+===== MagickCore/image-private.h:164-186 =====
+static inline ssize_t CastDoubleToSsizeT(const double x)
+{
+  double
+    value;
+
+  if (IsNaN(x) != 0)
+    {
+      errno=ERANGE;
+      return(0);
+    }
+  value=(x < 0.0) ? ceil(x) : floor(x);
+  if (value < ((double) MAGICK_SSIZE_MIN))
+    {
+      errno=ERANGE;
+      return((ssize_t) MAGICK_SSIZE_MIN);
+    }
+  if (value >= ((double) MAGICK_SSIZE_MAX))
+    {
+      errno=ERANGE;
+      return((ssize_t) MAGICK_SSIZE_MAX);
+    }
+  return((ssize_t) value);
+}
+
+===== MagickCore/image.c:1660-1693 =====
+static inline MagickBooleanType IsValidFormatSpecifier(const char *start,
+  const char *end)
+{
+  char
+    specifier = end[-1];
+
+  size_t
+    length = (size_t) (end-start);
+
+  /*
+    Is this a valid format specifier?
+  */
+  if ((specifier != 'd') && (specifier != 'x') && (specifier != 'o'))
+    return(MagickFalse);
+  if ((length == 1) && (*start == specifier))
+    return(MagickTrue);
+  if (length >= 2)
+    {
+      size_t
+        i = 0;
+
+      if (*start == '0')
+        {
+          if ((length >= 3) && (start[1] == '0'))
+            return(MagickFalse);
+          i=1;
+        }
+      for ( ; i < (length-1); i++)
+        if (isdigit((int) ((unsigned char) start[i])) == 0)
+          return(MagickFalse);
+      return(MagickTrue);
+    }
+  return(MagickFalse);
+}
+
+===== MagickCore/image.c:1695-1851 =====
+MagickExport size_t InterpretImageFilename(const ImageInfo *image_info,
+  Image *image,const char *format,int value,char *filename,
+  ExceptionInfo *exception)
+{
+  char
+    *p = filename,
+    pattern[MagickPathExtent];
+
+  const char
+    *cursor = format;
+
+  assert(format != (const char *) NULL);
+  assert(filename != (char *) NULL);
+  if (IsStringTrue(GetImageOption(image_info,"filename:literal")) != MagickFalse)
+    {
+      (void) CopyMagickString(filename,format,MagickPathExtent);
+      return(strlen(filename));
+    }
+  while ((*cursor != '\0') && ((p-filename) < ((ssize_t) MagickPathExtent-1)))
+  {
+    const char
+      *specifier_start,
+      *start;
+
+    if (*cursor != '%')
+      {
+        *p++=(*cursor++);
+        continue;
+      }
+    start=cursor++;  /* Skip '%' */
+    if (*cursor == '%')
+      {
+        *p++='%';
+        cursor++;
+        continue;
+      }
+    specifier_start=cursor;
+    while (isdigit((int) ((unsigned char) *cursor)) != 0)
+      cursor++;
+    if ((*cursor == 'd') || (*cursor == 'o') || (*cursor == 'x'))
+      {
+        const char
+          *specifier_end = cursor+1;
+
+        if (IsValidFormatSpecifier(specifier_start,specifier_end) != MagickFalse)
+          {
+            char
+              format_specifier[MagickPathExtent];
+
+            size_t
+              length = (size_t) (cursor-specifier_start),
+              pattern_length;
+
+            ssize_t
+              count;
+
+            (void) snprintf(format_specifier,sizeof(format_specifier),
+              "%%%.*s%c",(int) length,specifier_start,*cursor);
+            count=FormatLocaleString(pattern,sizeof(pattern),format_specifier,
+              value);
+            pattern_length=strlen(pattern);
+            if ((count <= 0) || ((size_t) count != pattern_length))
+              return(0);
+            if ((p-filename+pattern_length) >= MagickPathExtent)
+              return(0);
+            (void) CopyMagickString(p,pattern,(size_t) (MagickPathExtent-
+              (p-filename)));
+            p+=pattern_length;
+            cursor++;
+            continue;
+          }
+        else
+          {
+            /*
+              Invalid specifier — treat as literal.
+            */
+            cursor=start;
+            *p++=(*cursor++);
+            continue;
+          }
+      }
+    if (*cursor == '[')
+      {
+        const char
+          *end = strchr(cursor,']'),
+          *option = (const char *) NULL;
+
+        size_t
+          extent,
+          option_length;
+
+        if (end == (const char *) NULL)
+          continue;
+        extent=(size_t) (end-cursor-1);
+        if (extent >= sizeof(pattern))
+          continue;
+        (void) CopyMagickString(pattern,cursor+1,extent+1);
+        pattern[extent]='\0';
+        if (image != NULL)
+          {
+            option=GetImageProperty(image,pattern,exception);
+            if (option == (const char *) NULL)
+              option=GetImageArtifact(image,pattern);
+          }
+        if ((option == (const char *) NULL) &&
+            (image_info != (ImageInfo *) NULL))
+          option=GetImageOption(image_info,pattern);
+        if (option == (const char *) NULL)
+          continue;
+        option_length=strlen(option);
+        if ((p-filename+option_length) >= MagickPathExtent)
+          return(0);
+        (void) CopyMagickString(p,option,(size_t) (MagickPathExtent-
+          (p-filename)));
+        p+=option_length;
+        cursor=end+1;
+        continue;
+      }
+    /*
+      Invalid or unsupported specifier — treat as literal.
+    */
+    cursor=start;
+    if ((p-filename+1) >= MagickPathExtent)
+      return(0);
+    *p++=(*cursor++);
+  }
+  *p='\0';
+  return(strlen(filename));
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%   I s H i g h D y n a m i c R a n g e I m a g e                             %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  IsHighDynamicRangeImage() returns MagickTrue if any pixel component is
+%  non-integer or exceeds the bounds of the quantum depth (e.g. for Q16
+%  0..65535.
+%
+%  The format of the IsHighDynamicRangeImage method is:
+%
+%      MagickBooleanType IsHighDynamicRangeImage(const Image *image,
+%        ExceptionInfo *exception)
+%
+%  A description of each parameter follows:
+%
+%    o image: the image.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+
+===== MagickCore/policy-private.h:34-41 =====
+#endif
+
+extern MagickPrivate MagickBooleanType
+  IsRightsAuthorizedByName(const PolicyDomain,const char *,const PolicyRights,
+    const char *),
+  PolicyComponentGenesis(void);
+
+extern MagickPrivate void
+
+===== MagickCore/policy.c:284-357 =====
+static PolicyInfo *GetPolicyInfo(const char *name,ExceptionInfo *exception)
+{
+  char
+    policyname[MagickPathExtent],
+    *q;
+
+  ElementInfo
+    *p;
+
+  PolicyDomain
+    domain;
+
+  PolicyInfo
+    *policy;
+
+  assert(exception != (ExceptionInfo *) NULL);
+  if (IsPolicyCacheInstantiated(exception) == MagickFalse)
+    return((PolicyInfo *) NULL);
+  /*
+    Strip names of whitespace.
+  */
+  *policyname='\0';
+  if (name != (const char *) NULL)
+    (void) CopyMagickString(policyname,name,MagickPathExtent);
+  for (q=policyname; *q != '\0'; q++)
+  {
+    if (isspace((int) ((unsigned char) *q)) == 0)
+      continue;
+    (void) CopyMagickString(q,q+1,MagickPathExtent);
+    q--;
+  }
+  /*
+    Strip domain from policy name (e.g. resource:map).
+  */
+  domain=UndefinedPolicyDomain;
+  for (q=policyname; *q != '\0'; q++)
+  {
+    if (*q != ':')
+      continue;
+    *q='\0';
+    domain=(PolicyDomain) ParseCommandOption(MagickPolicyDomainOptions,
+      MagickTrue,policyname);
+    (void) CopyMagickString(policyname,q+1,MagickPathExtent);
+    break;
+  }
+  /*
+    Search for policy tag.
+  */
+  policy=(PolicyInfo *) NULL;
+  LockSemaphoreInfo(policy_semaphore);
+  ResetLinkedListIterator(policy_cache);
+  p=GetHeadElementInLinkedList(policy_cache);
+  if ((name == (const char *) NULL) || (LocaleCompare(name,"*") == 0))
+    {
+      UnlockSemaphoreInfo(policy_semaphore);
+      if (p != (ElementInfo *) NULL)
+        policy=(PolicyInfo *) p->value;
+      return(policy);
+    }
+  while (p != (ElementInfo *) NULL)
+  {
+    policy=(PolicyInfo *) p->value;
+    if ((domain == UndefinedPolicyDomain) || (policy->domain == domain))
+      if (LocaleCompare(policyname,policy->name) == 0)
+        break;
+    p=p->next;
+  }
+  if (p == (ElementInfo *) NULL)
+    policy=(PolicyInfo *) NULL;
+  else
+    (void) SetHeadElementInLinkedList(policy_cache,p);
+  UnlockSemaphoreInfo(policy_semaphore);
+  return(policy);
+}
+
+===== MagickCore/policy.c:386-430 =====
+MagickExport const PolicyInfo **GetPolicyInfoList(const char *pattern,
+  size_t *number_policies,ExceptionInfo *exception)
+{
+  const PolicyInfo
+    **policies;
+
+  ElementInfo
+    *p;
+
+  ssize_t
+    i;
+
+  assert(pattern != (char *) NULL);
+  assert(number_policies != (size_t *) NULL);
+  if (IsEventLogging() != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",pattern);
+  *number_policies=0;
+  if (IsPolicyCacheInstantiated(exception) == MagickFalse)
+    return((const PolicyInfo **) NULL);
+  policies=(const PolicyInfo **) AcquireQuantumMemory((size_t)
+    GetNumberOfElementsInLinkedList(policy_cache)+1UL,sizeof(*policies));
+  if (policies == (const PolicyInfo **) NULL)
+    return((const PolicyInfo **) NULL);
+  LockSemaphoreInfo(policy_semaphore);
+  p=GetHeadElementInLinkedList(policy_cache);
+  for (i=0; p != (ElementInfo *) NULL; )
+  {
+    const PolicyInfo
+      *policy;
+
+    policy=(const PolicyInfo *) p->value;
+    if ((policy->stealth == MagickFalse) &&
+        (GlobExpression(policy->name,pattern,MagickFalse) != MagickFalse))
+      policies[i++]=policy;
+    p=p->next;
+  }
+  UnlockSemaphoreInfo(policy_semaphore);
+  if (i == 0)
+    policies=(const PolicyInfo **) RelinquishMagickMemory((void*) policies);
+  else
+    policies[i]=(PolicyInfo *) NULL;
+  *number_policies=(size_t) i;
+  return(policies);
+}
+
+
+===== MagickCore/policy.c:549-793 =====
+MagickExport char *GetPolicyValue(const char *name)
+{
+  const char
+    *value;
+
+  const PolicyInfo
+    *policy_info;
+
+  ExceptionInfo
+    *exception;
+
+  assert(name != (const char *) NULL);
+  if (IsEventLogging() != MagickFalse)
+    (void) LogMagickEvent(TraceEvent,GetMagickModule(),"%s",name);
+  exception=AcquireExceptionInfo();
+  policy_info=GetPolicyInfo(name,exception);
+  exception=DestroyExceptionInfo(exception);
+  if (policy_info == (PolicyInfo *) NULL)
+    return((char *) NULL);
+  value=policy_info->value;
+  if ((value == (const char *) NULL) || (*value == '\0'))
+    return((char *) NULL);
+  return(AcquirePolicyString(value,1));
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
++   I s P o l i c y C a c h e I n s t a n t i a t e d                         %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  IsPolicyCacheInstantiated() determines if the policy list is instantiated.
+%  If not, it instantiates the list and returns it.
+%
+%  The format of the IsPolicyInstantiated method is:
+%
+%      MagickBooleanType IsPolicyCacheInstantiated(ExceptionInfo *exception)
+%
+%  A description of each parameter follows.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+static MagickBooleanType IsPolicyCacheInstantiated(ExceptionInfo *exception)
+{
+  if (policy_cache == (LinkedListInfo *) NULL)
+    {
+      (void) GetMaxMemoryRequest();  /* avoid OMP deadlock */
+      if (policy_semaphore == (SemaphoreInfo *) NULL)
+        ActivateSemaphoreInfo(&policy_semaphore);
+      LockSemaphoreInfo(policy_semaphore);
+      if (policy_cache == (LinkedListInfo *) NULL)
+        policy_cache=AcquirePolicyCache(PolicyFilename,exception);
+      UnlockSemaphoreInfo(policy_semaphore);
+    }
+  return(policy_cache != (LinkedListInfo *) NULL ? MagickTrue : MagickFalse);
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%   I s R i g h t s A u t h o r i z e d                                       %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  IsRightsAuthorized() returns MagickTrue if the policy authorizes the
+%  requested rights for the specified domain.
+%
+%  The format of the IsRightsAuthorized method is:
+%
+%      MagickBooleanType IsRightsAuthorized(const PolicyDomain domain,
+%        const PolicyRights rights,const char *pattern)
+%
+%  A description of each parameter follows:
+%
+%    o domain: the policy domain.
+%
+%    o rights: the policy rights.
+%
+%    o pattern: the pattern.
+%
+*/
+
+MagickPrivate MagickBooleanType IsRightsAuthorizedByName(
+  const PolicyDomain domain,const char *name,const PolicyRights rights,
+  const char *pattern)
+{
+  char
+    *canonical_directory = (char *) NULL,
+    *canonical_path = (char *) NULL,
+    *canonical_candidate = (char *) NULL,
+    directory[MagickPathExtent],
+    filename[MagickPathExtent];
+
+  const PolicyInfo
+    **policies = (const PolicyInfo **) NULL;
+
+  ExceptionInfo
+    *exception;
+
+  MagickBooleanType
+    matched_any = MagickFalse,
+    paths_provisioned = MagickFalse;
+
+  PolicyRights
+    effective_rights = AllPolicyRights;  /* rights authorized unless denied */
+
+  size_t
+    count = 0;
+
+  ssize_t
+    i;
+
+  if ((GetLogEventMask() & PolicyEvent) != 0)
+    (void) LogMagickEvent(PolicyEvent,GetMagickModule(),
+      "Domain: %s; rights=%s; pattern=\"%s\" ...",
+      CommandOptionToMnemonic(MagickPolicyDomainOptions,domain),
+      CommandOptionToMnemonic(MagickPolicyRightsOptions,rights),pattern);
+  /*
+    Load policies.
+  */
+  exception=AcquireExceptionInfo();
+  policies=GetPolicyInfoList("*",&count,exception);
+  exception=DestroyExceptionInfo(exception);
+  if (policies == (const PolicyInfo **) NULL)
+    return(MagickTrue);
+  /*
+    Evaluate policies in order; last match wins.
+  */
+  for (i=0; i < (ssize_t) count; i++)
+  {
+    const PolicyInfo
+      *policy = policies[i];
+
+    MagickBooleanType
+      match = MagickFalse;
+
+    if (policy->domain != domain)
+      continue;
+    if ((name != (char *) NULL) && (LocaleCompare(name,policy->name) != 0))
+      continue;
+    match=GlobExpression(pattern,policy->pattern,MagickFalse);
+    if (policy->domain == PathPolicyDomain)
+      {
+        if (paths_provisioned == MagickFalse)
+          {
+            /*
+              Generate directory, basename, and canonical path.
+            */
+            paths_provisioned=MagickTrue;
+            GetPathComponent(pattern,HeadPath,directory);
+            GetPathComponent(pattern,TailPath,filename);
+            canonical_directory=realpath_utf8(directory);
+            if ((canonical_directory != (char *) NULL) && (*filename != '\0'))
+              {
+                size_t
+                  length;
+
+                length=strlen(canonical_directory)+strlen(filename)+2;
+                canonical_candidate=(char *) AcquireQuantumMemory(length,
+                  sizeof(*canonical_candidate));
+                if (canonical_candidate != (char *) NULL)
+                  (void) FormatLocaleString(canonical_candidate,length,"%s%s%s",
+                    canonical_directory,DirectorySeparator,filename);
+              }
+            canonical_path=realpath_utf8(pattern);
+          }
+        /*
+          Match against directory, basename, and canonical path.
+        */
+        if ((canonical_directory != (char *) NULL) && (match == MagickFalse))
+          match=GlobExpression(canonical_directory,policy->pattern,MagickFalse);
+        if ((canonical_candidate != (char *) NULL) && (match == MagickFalse))
+          match=GlobExpression(canonical_candidate,policy->pattern,MagickFalse);
+        if ((canonical_path != (char *) NULL) && (match == MagickFalse))
+          match=GlobExpression(canonical_path,policy->pattern,MagickFalse);
+      }
+    if (match == MagickFalse)
+      continue;
+    matched_any=MagickTrue;
+    effective_rights=policy->rights;
+  }
+  policies=(const PolicyInfo **) RelinquishMagickMemory((void *) policies);
+  if (canonical_directory != (char *) NULL)
+    canonical_directory=DestroyString(canonical_directory);
+  if (canonical_candidate != (char *) NULL)
+    canonical_candidate=DestroyString(canonical_candidate);
+  if (canonical_path != (char *) NULL)
+    canonical_path=DestroyString(canonical_path);
+  /*
+    Is rights authorized?
+  */
+  if (matched_any == MagickFalse)
+    return(MagickTrue);
+  if (((rights & ReadPolicyRights) != 0) &&
+      ((effective_rights & ReadPolicyRights) == 0))
+   return(MagickFalse);
+  if (((rights & WritePolicyRights) != 0) &&
+      ((effective_rights & WritePolicyRights) == 0))
+   return(MagickFalse);
+  if (((rights & ExecutePolicyRights) != 0) &&
+      ((effective_rights & ExecutePolicyRights) == 0))
+    return(MagickFalse);
+  return(MagickTrue);
+}
+
+MagickExport MagickBooleanType IsRightsAuthorized(const PolicyDomain domain,
+  const PolicyRights rights,const char *pattern)
+{
+  return(IsRightsAuthorizedByName(domain,(const char *) NULL,rights,pattern));
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%  L i s t P o l i c y I n f o                                                %
+%                                                                             %
+%                                                                             %
+%                                                                             %
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%
+%  ListPolicyInfo() lists policies to the specified file.
+%
+%  The format of the ListPolicyInfo method is:
+%
+%      MagickBooleanType ListPolicyInfo(FILE *file,ExceptionInfo *exception)
+%
+%  A description of each parameter follows.
+%
+%    o file:  List policy names to this file handle.
+%
+%    o exception: return any errors or warnings in this structure.
+%
+*/
+
+===== MagickCore/token-private.h:94-168 =====
+static inline unsigned char *ConvertMacRomanToUTF8(
+  const unsigned char *magick_restrict content)
+{
+  static const uint16_t macroman_unicode[128] = {
+    0x00C4,0x00C5,0x00C7,0x00C9,0x00D1,0x00D6,0x00DC,0x00E1,
+    0x00E0,0x00E2,0x00E4,0x00E3,0x00E5,0x00E7,0x00E9,0x00E8,
+    0x00EA,0x00EB,0x00ED,0x00EC,0x00EE,0x00EF,0x00F1,0x00F3,
+    0x00F2,0x00F4,0x00F6,0x00F5,0x00FA,0x00F9,0x00FB,0x00FC,
+    0x2020,0x00B0,0x00A2,0x00A3,0x00A7,0x2022,0x00B6,0x00DF,
+    0x00AE,0x00A9,0x2122,0x00B4,0x00A8,0x2260,0x00C6,0x00D8,
+    0x221E,0x00B1,0x2264,0x2265,0x00A5,0x00B5,0x2202,0x2211,
+    0x220F,0x03C0,0x222B,0x00AA,0x00BA,0x03A9,0x00E6,0x00F8,
+    0x00BF,0x00A1,0x00AC,0x221A,0x0192,0x2248,0x2206,0x00AB,
+    0x00BB,0x2026,0x00A0,0x00C0,0x00C3,0x00D5,0x0152,0x0153,
+    0x2013,0x2014,0x201C,0x201D,0x2018,0x2019,0x00F7,0x25CA,
+    0x00FF,0x0178,0x2044,0x20AC,0x2039,0x203A,0xFB01,0xFB02,
+    0x2021,0x00B7,0x201A,0x201E,0x2030,0x00C2,0x00CA,0x00C1,
+    0x00CB,0x00C8,0x00CD,0x00CE,0x00CF,0x00CC,0x00D3,0x00D4,
+    0xF8FF,0x00D2,0x00DA,0x00DB,0x00D9,0x0131,0x02C6,0x02DC,
+    0x00AF,0x02D8,0x02D9,0x02DA,0x00B8,0x02DD,0x02DB,0x02C7
+  };
+
+  int
+    c;
+
+  const unsigned char
+    *magick_restrict p;
+
+  size_t
+    length;
+
+  unsigned char
+    *magick_restrict q,
+    *utf8;
+
+  length=0;
+  for (p=content; *p != '\0'; p++)
+    length+=(*p & 0x80) != 0 ? 4 : 1;
+  utf8=(unsigned char *) NULL;
+  if (~length >= 1)
+    utf8=(unsigned char *) AcquireQuantumMemory(length+1UL,sizeof(*utf8));
+  if (utf8 == (unsigned char *) NULL)
+    return((unsigned char *) NULL);
+  q=utf8;
+  for (p=content; *p != '\0'; p++)
+  {
+    c=(*p);
+    if (c > 128)
+      c=(int) macroman_unicode[c-128];
+    if ((c & 0x80) == 0)
+      *q++=(unsigned char) c;
+    else
+      if (c <= 0x7ff)
+        {
+          *q++=(unsigned char) (0xc0 | ((c >> 6) & 0x3f));
+          *q++=(unsigned char) (0x80 | (c & 0x3f));
+        }
+      else
+        if (c <= 0xffff)
+          {
+            *q++=(unsigned char) (0xe0 | (c >> 12));
+            *q++=(unsigned char) (0x80 | ((c >> 6) & 0x3f));
+            *q++=(unsigned char) (0x80 | (c & 0x3f));
+          }
+        else
+          {
+            *q++=(unsigned char) (0xf0 | (c >> 18));
+            *q++=(unsigned char) (0x80 | ((c >> 12) & 0x3f));
+            *q++=(unsigned char) (0x80 | ((c >> 6) & 0x3f));
+            *q++=(unsigned char) (0x80 | (c & 0x3f));
+          }
+  }
+  *q='\0';
+  return(utf8);
+}
+
+===== MagickCore/token.c:361-656 =====
+      errno=EOVERFLOW;
+      return(MagickFalse);
+    }
+  /*
+    Empty pattern or single '*' always matches.
+  */
+  if (pattern == (const char *) NULL)
+    return(MagickTrue);
+  if (GetUTFCode(pattern) == 0)
+    return(MagickTrue);
+  if ((GetUTFCode(pattern) == '*') &&
+      (GetUTFCode(pattern+GetUTFOctets(pattern)) == 0))
+    return(MagickTrue);
+  if ((strchr(pattern,'{') == NULL) &&
+      (strchr(pattern,'*') == NULL) &&
+      (strchr(pattern,'?') == NULL))
+    {
+      char
+        path[MagickPathExtent]= { 0 };
+
+      /*
+        If no glob characters exist, ensure no subimage specifier.
+      */
+      GetPathComponent(pattern,SubimagePath,path);
+      if (*path != '\0')
+        return(MagickFalse);
+    }
+  while (GetUTFCode(pattern) != 0)
+  {
+    int
+      ecode = GetUTFCode(expression),
+      pcode = GetUTFCode(pattern);
+
+    if ((ecode == 0) && (pcode != '*') && (pcode != '{'))
+      break;
+    switch (pcode)
+    {
+      case '*':
+      {
+        do
+        {
+          /*
+            Skip consecutive '*'.
+          */
+          pattern+=GetUTFOctets(pattern);
+        }
+        while (GetUTFCode(pattern) == '*');
+        while (1)
+        {
+          /*
+            Try to match at each position.
+          */
+          if (GlobExpression_(expression,pattern,case_insensitive,depth+1) != MagickFalse)
+            {
+              /*
+                Consume rest of expression and pattern.
+              */
+              while (GetUTFCode(expression) != 0)
+                expression+=GetUTFOctets(expression);
+              while (GetUTFCode(pattern) != 0)
+                pattern+=GetUTFOctets(pattern);
+              return(MagickTrue);
+            }
+            if (GetUTFCode(expression) == 0)
+              break;
+            expression+=GetUTFOctets(expression);
+          }
+        return(MagickFalse);
+      }
+      case '?':
+      {
+        if (ecode == 0)
+          return(MagickFalse);
+        pattern+=GetUTFOctets(pattern);
+        expression+=GetUTFOctets(expression);
+        break;
+      }
+      case '[':
+      {
+        const char
+          *p = pattern+GetUTFOctets(pattern),
+          *q = pattern+GetUTFOctets(pattern);
+
+        MagickBooleanType
+          matched = MagickFalse;
+
+        if (ecode == 0)
+          return(MagickFalse);
+        while ((GetUTFCode(q) != 0) && (GetUTFCode(q) != ']'))
+          q+=GetUTFOctets(q);
+        if (GetUTFCode(q) == 0)
+          return(MagickFalse);  /* malformed */
+        while (p < q)
+        {
+          const char
+            *next;
+
+          int
+            code = GetUTFCode(p);
+
+          size_t
+            octets = GetUTFOctets(p);
+
+          if (code == '\\')
+            {
+              p+=octets;
+              code=GetUTFCode(p);
+              octets=GetUTFOctets(p);
+            }
+          next=p+octets;
+          if ((next < q) && (GetUTFCode(next) == '-'))
+            {
+              int
+                ncode;
+
+              next+=GetUTFOctets(next);
+              ncode=GetUTFCode(next);
+              if (ncode == '\\')
+                {
+                  next+=GetUTFOctets(next);
+                  ncode=GetUTFCode(next);
+                }
+              if ((ecode >= code) && (ecode <= ncode))
+                matched=MagickTrue;
+              p=next+GetUTFOctets(next);
+            }
+          else
+            {
+              if (ecode == code)
+                matched=MagickTrue;
+              p+=octets;
+            }
+        }
+        /*
+          Skip consecutive '*'.
+        */
+        if (matched == MagickFalse)
+          return(MagickFalse);
+        pattern=q+GetUTFOctets(q);  /* skip ']' */
+        expression+=GetUTFOctets(expression);
+        break;
+      }
+      case '{':
+      {
+        char
+          *a,
+          *alternative;
+
+        const char
+          *p,
+          *q;
+
+        size_t
+          remaining = MagickPathExtent;
+
+        pattern+=GetUTFOctets(pattern);  /* Skip '{' */
+        if (GetUTFCode(pattern) == 0)
+          return(MagickFalse);
+        /*
+          End of brace expression: append remaining pattern.
+        */
+        p=pattern;
+        while ((GetUTFCode(p) != 0) && (GetUTFCode(p) != '}'))
+        {
+#if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
+          if (GetUTFCode(p) == '\\')
+            {
+              p+=GetUTFOctets(p);
+              if (GetUTFCode(p) == 0)
+                break;
+            }
+#endif
+          p+=GetUTFOctets(p);
+        }
+        if (GetUTFCode(p) != '}')
+          return(MagickFalse);  /* malformed */
+        q=p+GetUTFOctets(p);
+        alternative=AcquireString(pattern);
+        a=alternative;
+        while (1)
+        {
+          int
+            code = GetUTFCode(pattern);
+
+          size_t
+            octets;
+
+          if ((code == 0) || (code == ',') || (code == '}'))
+            {
+              char
+                *subpattern;
+
+              MagickBooleanType
+                match;
+
+              /*
+                Try alternative as a full sub-pattern.
+              */
+              *a='\0';
+              subpattern=AcquireString(alternative);
+              if (ConcatenateString(&subpattern,q) == MagickFalse)
+                {
+                  subpattern=DestroyString(subpattern);
+                  alternative=DestroyString(alternative);
+                  return(MagickFalse);
+                }
+              match=GlobExpression_(expression,subpattern,case_insensitive,
+                depth+1);
+              subpattern=DestroyString(subpattern);
+              if (match != MagickFalse)
+                {
+                  /*
+                    Consume rest of expression and pattern.
+                  */
+                  while (GetUTFCode(expression) != 0)
+                    expression+=GetUTFOctets(expression);
+                  pattern=q;
+                  while (GetUTFCode(pattern) != 0)
+                    pattern+=GetUTFOctets(pattern);
+                  alternative=DestroyString(alternative);
+                  return(MagickTrue);
+                }
+              /*
+                Reset buffer for next alternative.
+              */
+              a=alternative;
+              remaining=MagickPathExtent;
+              if (code == ',')
+                {
+                  pattern+=GetUTFOctets(pattern);  /* skip ',' */
+                  continue;
+                }
+              break;  /* '}' or end */
+            }
+          /*
+            Copy UTF-8 sequence into alternative.
+          */
+          octets=GetUTFOctets(pattern);
+          if ((octets == 0) || (octets >= remaining))
+            break;
+          (void) memcpy(a,pattern,octets);
+          a+=octets;
+          remaining-=octets;
+          pattern+=octets;
+        }
+        alternative=DestroyString(alternative);
+        return(MagickFalse);
+      }
+#if !defined(MAGICKCORE_WINDOWS_SUPPORT) || defined(__CYGWIN__)
+      case '\\':
+      {
+        pattern+=GetUTFOctets(pattern);
+        if (GetUTFCode(pattern) == 0)
+          return(MagickFalse);
+        magick_fallthrough;
+      }
+#endif
+      default:
+      {
+        int
+          ec = ecode,
+          pc = pcode;
+
+        if (ecode == 0)
+          return(MagickFalse);
+        if (case_insensitive != MagickFalse)
+          {
+            pc=LocaleToLowercase(pc);
+            ec=LocaleToLowercase(ec);
+          }
+        if (pc != ec)
+          return(MagickFalse);
+        pattern+=GetUTFOctets(pattern);
+        expression+=GetUTFOctets(expression);
+        break;
+      }
+    }
+  }
+  while (GetUTFCode(pattern) == '*')
+    pattern+=GetUTFOctets(pattern);
+  return(((GetUTFCode(expression) == 0) &&
+          (GetUTFCode(pattern) == 0)) ? MagickTrue : MagickFalse);
+}
+
+MagickExport MagickBooleanType GlobExpression(
+  const char *magick_restrict expression,const char *magick_restrict pattern,
+  const MagickBooleanType case_insensitive)
+{
+  return(GlobExpression_(expression,pattern,case_insensitive,0));
+}
+
+/*
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%                                                                             %
+%                                                                             %
+%                                                                             %
+
+===== MagickCore/utility.c:153-215 =====
+MagickExport MagickBooleanType AcquireUniqueSymbolicLink(const char *source,
+  char *destination)
+{
+  int
+    destination_file,
+    source_file;
+
+  MagickBooleanType
+    status;
+
+  size_t
+    length,
+    quantum;
+
+  ssize_t
+    count;
+
+  struct stat
+    attributes;
+
+  unsigned char
+    *buffer;
+
+  assert(source != (const char *) NULL);
+  assert(destination != (char *) NULL);
+#if defined(MAGICKCORE_HAVE_SYMLINK)
+  {
+    char
+      *passes;
+
+    /*
+      Does policy permit symbolic links?
+    */
+    status=IsRightsAuthorized(SystemPolicyDomain,(PolicyRights) 
+      (ReadPolicyRights | WritePolicyRights),"symlink::follow");
+    passes=GetPolicyValue("system:shred");
+    if ((passes != (char *) NULL) || (status == MagickFalse))
+      passes=DestroyString(passes);
+    else
+      {
+        (void) AcquireUniqueFilename(destination);
+        (void) RelinquishUniqueFileResource(destination);
+        if (*source == *DirectorySeparator)
+          {
+            if (symlink(source,destination) == 0)
+              return(MagickTrue);
+          }
+        else
+          {
+            char
+              path[MagickPathExtent];
+
+            *path='\0';
+            if (getcwd(path,MagickPathExtent) == (char *) NULL)
+              return(MagickFalse);
+            (void) ConcatenateMagickString(path,DirectorySeparator,
+              MagickPathExtent);
+            (void) ConcatenateMagickString(path,source,MagickPathExtent);
+            if (symlink(path,destination) == 0)
+              return(MagickTrue);
+          }
+      }
+  }

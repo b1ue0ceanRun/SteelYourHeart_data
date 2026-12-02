@@ -1,0 +1,525 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java b/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java
+--- a/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java
++++ b/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java
+@@ -20,6 +20,9 @@
+ import java.io.FileInputStream;
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
+ import java.security.GeneralSecurityException;
+ import java.security.Key;
+ import java.security.KeyPair;
+@@ -71,7 +74,7 @@ public class JavaKeystoreKeyProvider implements KeyProvider {
+ 
+     private final String algorithm;
+ 
+-    public JavaKeystoreKeyProvider(RealmModel realm, ComponentModel model, VaultTranscriber vault) {
++    public JavaKeystoreKeyProvider(Path keystoresPath, RealmModel realm, ComponentModel model, VaultTranscriber vault) {
+         this.model = model;
+         this.vault = vault;
+         this.status = KeyStatus.from(model.get(Attributes.ACTIVE_KEY, true), model.get(Attributes.ENABLED_KEY, true));
+@@ -81,16 +84,23 @@ public JavaKeystoreKeyProvider(RealmModel realm, ComponentModel model, VaultTran
+ 
+         KeyWrapper tmpKey = KeyNoteUtils.retrieveKeyFromNotes(model, KeyWrapper.class.getName());
+         if (tmpKey == null) {
+-            tmpKey = loadKey(realm, model);
++            tmpKey = loadKey(keystoresPath, realm, model);
+             KeyNoteUtils.attachKeyNotes(model, KeyWrapper.class.getName(), tmpKey);
+         }
+         this.key = tmpKey;
+     }
+ 
+-    protected KeyWrapper loadKey(RealmModel realm, ComponentModel model) {
+-        String keystorePath = model.get(JavaKeystoreKeyProviderFactory.KEYSTORE_KEY);
+-        try (FileInputStream is = new FileInputStream(keystorePath)) {
+-            KeyStore keyStore = loadKeyStore(is, keystorePath);
++    protected KeyWrapper loadKey(Path keystoresPath, RealmModel realm, ComponentModel model) {
++        Path keystorePath = Paths.get(model.get(JavaKeystoreKeyProviderFactory.KEYSTORE_KEY));
++        if (!keystorePath.isAbsolute()) {
++            // resolve the path from the keystores directory if file exists, if not use previous file for backwards compatibility
++            Path path = keystoresPath.resolve(realm.getName()).resolve(keystorePath);
++            if (Files.exists(path)) {
++                keystorePath = path;
++            }
++        }
++        try (FileInputStream is = new FileInputStream(keystorePath.toFile())) {
++            KeyStore keyStore = loadKeyStore(is, keystorePath.toString());
+             String keyAlias = model.get(JavaKeystoreKeyProviderFactory.KEY_ALIAS_KEY);
+ 
+             return switch (algorithm) {
+diff --git a/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java b/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java
+--- a/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java
++++ b/services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java
+@@ -17,6 +17,8 @@
+ 
+ package org.keycloak.keys;
+ 
++import java.nio.file.Path;
++import java.nio.file.Paths;
+ import java.security.GeneralSecurityException;
+ import java.security.cert.CertPath;
+ import java.security.cert.CertPathValidator;
+@@ -58,30 +60,40 @@ public class JavaKeystoreKeyProviderFactory implements KeyProviderFactory {
+ 
+     public static final String ID = "java-keystore";
+ 
+-    public static String KEYSTORE_KEY = "keystore";
+-    public static ProviderConfigProperty KEYSTORE_PROPERTY = new ProviderConfigProperty(KEYSTORE_KEY, "Keystore", "Path to keys file", STRING_TYPE, null);
++    public static final String KEYSTORES_PATH_INIT_KEY = "keystores-path";
+ 
+-    public static String KEYSTORE_PASSWORD_KEY = "keystorePassword";
+-    public static ProviderConfigProperty KEYSTORE_PASSWORD_PROPERTY = new ProviderConfigProperty(KEYSTORE_PASSWORD_KEY, "Keystore Password", "Password for the keys", STRING_TYPE, null, true);
++    public static final String KEYSTORE_KEY = "keystore";
++    public static final ProviderConfigProperty KEYSTORE_PROPERTY = new ProviderConfigProperty(KEYSTORE_KEY, "Keystore",
++            """
++            Path to the keystore file. The keystore should be located inside a folder named like the realm name inside
++            the main keystores directory (by default `data` directory under {project_name}'s installation folder). For a
++            realm called `test` the keystore file should located inside `${kc.home.dir}/data/test`. This way the keystore
++            file is isolated between different realms. If the path is relative, the file will be located from that folder.
++            """,
++            STRING_TYPE, null);
+ 
+-    public static String KEYSTORE_TYPE_KEY = "keystoreType";
++    public static final String KEYSTORE_PASSWORD_KEY = "keystorePassword";
++    public static final ProviderConfigProperty KEYSTORE_PASSWORD_PROPERTY = new ProviderConfigProperty(KEYSTORE_PASSWORD_KEY, "Keystore Password", "Password for the keys", STRING_TYPE, null, true);
++
++    public static final String KEYSTORE_TYPE_KEY = "keystoreType";
+ 
+     // Initialization of this property is postponed to "init()" due the CryptoProvider must be set
+     private ProviderConfigProperty keystoreTypeProperty;
+ 
+-    public static String KEY_ALIAS_KEY = "keyAlias";
+-    public static ProviderConfigProperty KEY_ALIAS_PROPERTY = new ProviderConfigProperty(KEY_ALIAS_KEY, "Key Alias", "Alias for the private key", STRING_TYPE, null);
++    public static final String KEY_ALIAS_KEY = "keyAlias";
++    public static final ProviderConfigProperty KEY_ALIAS_PROPERTY = new ProviderConfigProperty(KEY_ALIAS_KEY, "Key Alias", "Alias for the private key", STRING_TYPE, null);
+ 
+-    public static String KEY_PASSWORD_KEY = "keyPassword";
+-    public static ProviderConfigProperty KEY_PASSWORD_PROPERTY = new ProviderConfigProperty(KEY_PASSWORD_KEY, "Key Password", "Password for the private key", STRING_TYPE, null, true);
++    public static final String KEY_PASSWORD_KEY = "keyPassword";
++    public static final ProviderConfigProperty KEY_PASSWORD_PROPERTY = new ProviderConfigProperty(KEY_PASSWORD_KEY, "Key Password", "Password for the private key", STRING_TYPE, null, true);
+ 
+     private static final String HELP_TEXT = "Loads keys from a Java keys file";
+ 
+     private List<ProviderConfigProperty> configProperties;
+-
++    private Path keystoresPath;
+ 
+     @Override
+     public void init(Config.Scope config) {
++        this.keystoresPath = Paths.get(config.get(KEYSTORES_PATH_INIT_KEY, System.getProperty("kc.home.dir") + "/data")).normalize();
+         String[] supportedKeystoreTypes = CryptoIntegration.getProvider().getSupportedKeyStoreTypes()
+                 .map(KeystoreUtil.KeystoreFormat::toString)
+                 .toArray(String[]::new);
+@@ -105,7 +117,7 @@ public void init(Config.Scope config) {
+ 
+     @Override
+     public KeyProvider create(KeycloakSession session, ComponentModel model) {
+-        return new JavaKeystoreKeyProvider(session.getContext().getRealm(), model, session.vault());
++        return new JavaKeystoreKeyProvider(keystoresPath, session.getContext().getRealm(), model, session.vault());
+     }
+ 
+     @Override
+@@ -127,8 +139,17 @@ public void validateConfiguration(KeycloakSession session, RealmModel realm, Com
+                 .checkSingle(KEY_ALIAS_PROPERTY, true)
+                 .checkSingle(KEY_PASSWORD_PROPERTY, true);
+ 
++        Path keystorePath = Paths.get(model.get(KEYSTORE_KEY)).normalize();
++        if (!keystorePath.isAbsolute()) {
++            keystorePath = this.keystoresPath.resolve(realm.getName()).resolve(keystorePath);
++        }
++        if (!keystorePath.startsWith(keystoresPath.resolve(realm.getName()))) {
++            throw new ComponentValidationException(String.format(
++                    "Keystore file '%s' is not under the realm directory '%s'", keystorePath, keystoresPath.resolve(realm.getName())));
++        }
++
+         try {
+-            KeyWrapper key = new JavaKeystoreKeyProvider(realm, model, session.vault()).loadKey(realm, model);
++            KeyWrapper key = new JavaKeystoreKeyProvider(keystoresPath, realm, model, session.vault()).loadKey(keystoresPath, realm, model);
+             validateCertificateChain(key.getCertificateChain());
+         } catch(GeneralSecurityException e) {
+             logger.error("Failed to load keys.", e);
+@@ -197,4 +218,21 @@ public String getId() {
+         return ID;
+     }
+ 
++    @Override
++    public List<ProviderConfigProperty> getConfigMetadata() {
++        return ProviderConfigurationBuilder.create()
++                .property()
++                .name(KEYSTORES_PATH_INIT_KEY)
++                .type("string")
++                .helpText(
++                        """
++                        The parent directory where the keystore files should be placed. The default value is the keycloak
++                        data folder "${kc.home.dir}/data". In order to isolate keystores between realms, the final keystore
++                        files should be placed in a folder with the realm name inside this directory. For example:
++                        "${kc.home.dir}/data/{realm-name}/keystore.jks".
++                        """
++                )
++                .add()
++                .build();
++    }
+ }
+diff --git a/test-framework/core/src/main/java/org/keycloak/testframework/crypto/CryptoKeyStore.java b/test-framework/core/src/main/java/org/keycloak/testframework/crypto/CryptoKeyStore.java
+--- a/test-framework/core/src/main/java/org/keycloak/testframework/crypto/CryptoKeyStore.java
++++ b/test-framework/core/src/main/java/org/keycloak/testframework/crypto/CryptoKeyStore.java
+@@ -106,9 +106,9 @@ private File saveKeystore(File folder, KeystoreUtil.KeystoreFormat keystoreType,
+         if (file.exists()) {
+             throw new RuntimeException("Keystore file already exists: " + file.getAbsolutePath());
+         }
+-        FileOutputStream fos = new FileOutputStream(file);
+-        keyStore.store(fos, keystorePassword.trim().toCharArray());
+-        fos.close();
++        try (FileOutputStream fos = new FileOutputStream(file)) {
++            keyStore.store(fos, keystorePassword.trim().toCharArray());
++        }
+         return file;
+     }
+ 
+
+===== services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java:1-64 =====
+/*
+ * Copyright 2016 Red Hat, Inc. and/or its affiliates
+ * and other contributors as indicated by the @author tags.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.keycloak.keys;
+
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.GeneralSecurityException;
+import java.security.Key;
+import java.security.KeyPair;
+import java.security.KeyStore;
+import java.security.KeyStoreException;
+import java.security.NoSuchAlgorithmException;
+import java.security.PublicKey;
+import java.security.UnrecoverableKeyException;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.ECPrivateKey;
+import java.security.interfaces.EdECPrivateKey;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import javax.crypto.SecretKey;
+
+import org.keycloak.common.util.KeyUtils;
+import org.keycloak.common.util.KeystoreUtil;
+import org.keycloak.component.ComponentModel;
+import org.keycloak.component.ComponentValidationException;
+import org.keycloak.crypto.Algorithm;
+import org.keycloak.crypto.JavaAlgorithm;
+import org.keycloak.crypto.KeyStatus;
+import org.keycloak.crypto.KeyType;
+import org.keycloak.crypto.KeyUse;
+import org.keycloak.crypto.KeyWrapper;
+import org.keycloak.jose.jwe.JWEConstants;
+import org.keycloak.models.RealmModel;
+import org.keycloak.vault.VaultTranscriber;
+
+/**
+ * @author <a href="mailto:sthorger@redhat.com">Stian Thorgersen</a>
+ */
+
+===== services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProvider.java:74-138 =====
+
+    private final String algorithm;
+
+    public JavaKeystoreKeyProvider(Path keystoresPath, RealmModel realm, ComponentModel model, VaultTranscriber vault) {
+        this.model = model;
+        this.vault = vault;
+        this.status = KeyStatus.from(model.get(Attributes.ACTIVE_KEY, true), model.get(Attributes.ENABLED_KEY, true));
+
+        String defaultAlgorithmKey = KeyUse.ENC.name().equalsIgnoreCase(model.get(Attributes.KEY_USE)) ? JWEConstants.RSA_OAEP : Algorithm.RS256;
+        this.algorithm = model.get(Attributes.ALGORITHM_KEY, defaultAlgorithmKey);
+
+        KeyWrapper tmpKey = KeyNoteUtils.retrieveKeyFromNotes(model, KeyWrapper.class.getName());
+        if (tmpKey == null) {
+            tmpKey = loadKey(keystoresPath, realm, model);
+            KeyNoteUtils.attachKeyNotes(model, KeyWrapper.class.getName(), tmpKey);
+        }
+        this.key = tmpKey;
+    }
+
+    protected KeyWrapper loadKey(Path keystoresPath, RealmModel realm, ComponentModel model) {
+        Path keystorePath = Paths.get(model.get(JavaKeystoreKeyProviderFactory.KEYSTORE_KEY));
+        if (!keystorePath.isAbsolute()) {
+            // resolve the path from the keystores directory if file exists, if not use previous file for backwards compatibility
+            Path path = keystoresPath.resolve(realm.getName()).resolve(keystorePath);
+            if (Files.exists(path)) {
+                keystorePath = path;
+            }
+        }
+        try (FileInputStream is = new FileInputStream(keystorePath.toFile())) {
+            KeyStore keyStore = loadKeyStore(is, keystorePath.toString());
+            String keyAlias = model.get(JavaKeystoreKeyProviderFactory.KEY_ALIAS_KEY);
+
+            return switch (algorithm) {
+                case Algorithm.PS256, Algorithm.PS384, Algorithm.PS512, Algorithm.RS256, Algorithm.RS384, Algorithm.RS512 ->
+                    loadRSAKey(keyStore, keyAlias, KeyUse.SIG);
+                case Algorithm.RSA_OAEP, Algorithm.RSA1_5, Algorithm.RSA_OAEP_256 ->
+                    loadRSAKey(keyStore, keyAlias, KeyUse.ENC);
+                case Algorithm.ES256, Algorithm.ES384, Algorithm.ES512 ->
+                    loadECKey(keyStore, keyAlias, KeyUse.SIG);
+                case Algorithm.ECDH_ES, Algorithm.ECDH_ES_A128KW, Algorithm.ECDH_ES_A192KW, Algorithm.ECDH_ES_A256KW ->
+                    loadECKey(keyStore, keyAlias, KeyUse.ENC);
+                case Algorithm.EdDSA ->
+                    loadEdDSAKey(keyStore, keyAlias, KeyUse.SIG);
+                case Algorithm.AES ->
+                    loadOctKey(keyStore, keyAlias, JavaAlgorithm.getJavaAlgorithm(algorithm), KeyUse.ENC);
+                case Algorithm.HS256, Algorithm.HS384, Algorithm.HS512 ->
+                    loadOctKey(keyStore, keyAlias, JavaAlgorithm.getJavaAlgorithm(algorithm), KeyUse.SIG);
+                default -> throw new RuntimeException(String.format("Keys for algorithm %s are not supported.", algorithm));
+            };
+        } catch (KeyStoreException kse) {
+            throw new RuntimeException("KeyStore error on server. " + kse.getMessage(), kse);
+        } catch (FileNotFoundException fnfe) {
+            throw new RuntimeException("File not found on server. " + fnfe.getMessage(), fnfe);
+        } catch (IOException ioe) {
+            throw new RuntimeException("IO error on server. " + ioe.getMessage(), ioe);
+        } catch (NoSuchAlgorithmException nsae) {
+            throw new RuntimeException("Algorithm not available on server. " + nsae.getMessage(), nsae);
+        } catch (CertificateException ce) {
+            throw new RuntimeException("Certificate error on server. " + ce.getMessage(), ce);
+        } catch (UnrecoverableKeyException uke) {
+            throw new RuntimeException("Key in the keystore cannot be recovered. " + uke.getMessage(), uke);
+        } catch (GeneralSecurityException gse) {
+            throw new RuntimeException("Invalid certificate chain. Check the order of certificates.", gse);
+        }
+    }
+
+===== services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java:1-168 =====
+/*
+ * Copyright 2016 Red Hat, Inc. and/or its affiliates
+ * and other contributors as indicated by the @author tags.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.keycloak.keys;
+
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.GeneralSecurityException;
+import java.security.cert.CertPath;
+import java.security.cert.CertPathValidator;
+import java.security.cert.CertificateFactory;
+import java.security.cert.PKIXParameters;
+import java.security.cert.TrustAnchor;
+import java.security.cert.X509Certificate;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
+
+import org.keycloak.Config;
+import org.keycloak.common.crypto.CryptoIntegration;
+import org.keycloak.common.util.KeystoreUtil;
+import org.keycloak.component.ComponentModel;
+import org.keycloak.component.ComponentValidationException;
+import org.keycloak.crypto.Algorithm;
+import org.keycloak.crypto.KeyWrapper;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.RealmModel;
+import org.keycloak.models.utils.KeycloakModelUtils;
+import org.keycloak.provider.ConfigurationValidationHelper;
+import org.keycloak.provider.ProviderConfigProperty;
+import org.keycloak.provider.ProviderConfigurationBuilder;
+
+import org.jboss.logging.Logger;
+
+import static org.keycloak.keys.Attributes.KID_KEY;
+import static org.keycloak.provider.ProviderConfigProperty.LIST_TYPE;
+import static org.keycloak.provider.ProviderConfigProperty.STRING_TYPE;
+
+/**
+ * @author <a href="mailto:sthorger@redhat.com">Stian Thorgersen</a>
+ */
+public class JavaKeystoreKeyProviderFactory implements KeyProviderFactory {
+    private static final Logger logger = Logger.getLogger(JavaKeystoreKeyProviderFactory.class);
+
+    public static final String ID = "java-keystore";
+
+    public static final String KEYSTORES_PATH_INIT_KEY = "keystores-path";
+
+    public static final String KEYSTORE_KEY = "keystore";
+    public static final ProviderConfigProperty KEYSTORE_PROPERTY = new ProviderConfigProperty(KEYSTORE_KEY, "Keystore",
+            """
+            Path to the keystore file. The keystore should be located inside a folder named like the realm name inside
+            the main keystores directory (by default `data` directory under {project_name}'s installation folder). For a
+            realm called `test` the keystore file should located inside `${kc.home.dir}/data/test`. This way the keystore
+            file is isolated between different realms. If the path is relative, the file will be located from that folder.
+            """,
+            STRING_TYPE, null);
+
+    public static final String KEYSTORE_PASSWORD_KEY = "keystorePassword";
+    public static final ProviderConfigProperty KEYSTORE_PASSWORD_PROPERTY = new ProviderConfigProperty(KEYSTORE_PASSWORD_KEY, "Keystore Password", "Password for the keys", STRING_TYPE, null, true);
+
+    public static final String KEYSTORE_TYPE_KEY = "keystoreType";
+
+    // Initialization of this property is postponed to "init()" due the CryptoProvider must be set
+    private ProviderConfigProperty keystoreTypeProperty;
+
+    public static final String KEY_ALIAS_KEY = "keyAlias";
+    public static final ProviderConfigProperty KEY_ALIAS_PROPERTY = new ProviderConfigProperty(KEY_ALIAS_KEY, "Key Alias", "Alias for the private key", STRING_TYPE, null);
+
+    public static final String KEY_PASSWORD_KEY = "keyPassword";
+    public static final ProviderConfigProperty KEY_PASSWORD_PROPERTY = new ProviderConfigProperty(KEY_PASSWORD_KEY, "Key Password", "Password for the private key", STRING_TYPE, null, true);
+
+    private static final String HELP_TEXT = "Loads keys from a Java keys file";
+
+    private List<ProviderConfigProperty> configProperties;
+    private Path keystoresPath;
+
+    @Override
+    public void init(Config.Scope config) {
+        this.keystoresPath = Paths.get(config.get(KEYSTORES_PATH_INIT_KEY, System.getProperty("kc.home.dir") + "/data")).normalize();
+        String[] supportedKeystoreTypes = CryptoIntegration.getProvider().getSupportedKeyStoreTypes()
+                .map(KeystoreUtil.KeystoreFormat::toString)
+                .toArray(String[]::new);
+        this.keystoreTypeProperty = new ProviderConfigProperty(KEYSTORE_TYPE_KEY, "Keystore Type",
+                "Keystore type. This parameter is not mandatory. If omitted, the type will be detected from keystore file or default keystore type will be used", LIST_TYPE,
+                supportedKeystoreTypes.length > 0 ? supportedKeystoreTypes[0] : null, supportedKeystoreTypes);
+
+        configProperties = ProviderConfigurationBuilder.create()
+                .property(Attributes.PRIORITY_PROPERTY)
+                .property(Attributes.ENABLED_PROPERTY)
+                .property(Attributes.ACTIVE_PROPERTY)
+                .property(mergedAlgorithmProperties())
+                .property(KEYSTORE_PROPERTY)
+                .property(KEYSTORE_PASSWORD_PROPERTY)
+                .property(keystoreTypeProperty)
+                .property(KEY_ALIAS_PROPERTY)
+                .property(KEY_PASSWORD_PROPERTY)
+                .property(Attributes.KEY_USE_PROPERTY)
+                .build();
+    }
+
+    @Override
+    public KeyProvider create(KeycloakSession session, ComponentModel model) {
+        return new JavaKeystoreKeyProvider(keystoresPath, session.getContext().getRealm(), model, session.vault());
+    }
+
+    @Override
+    public void validateConfiguration(KeycloakSession session, RealmModel realm, ComponentModel model) throws ComponentValidationException {
+        String kid = model.get(KID_KEY);
+
+        if (kid == null) {
+            kid = KeycloakModelUtils.generateId();
+            model.put(KID_KEY, kid);
+        }
+
+        ConfigurationValidationHelper.check(model)
+                .checkLong(Attributes.PRIORITY_PROPERTY, false)
+                .checkBoolean(Attributes.ENABLED_PROPERTY, false)
+                .checkBoolean(Attributes.ACTIVE_PROPERTY, false)
+                .checkSingle(KEYSTORE_PROPERTY, true)
+                .checkSingle(KEYSTORE_PASSWORD_PROPERTY, true)
+                .checkSingle(keystoreTypeProperty, false)
+                .checkSingle(KEY_ALIAS_PROPERTY, true)
+                .checkSingle(KEY_PASSWORD_PROPERTY, true);
+
+        Path keystorePath = Paths.get(model.get(KEYSTORE_KEY)).normalize();
+        if (!keystorePath.isAbsolute()) {
+            keystorePath = this.keystoresPath.resolve(realm.getName()).resolve(keystorePath);
+        }
+        if (!keystorePath.startsWith(keystoresPath.resolve(realm.getName()))) {
+            throw new ComponentValidationException(String.format(
+                    "Keystore file '%s' is not under the realm directory '%s'", keystorePath, keystoresPath.resolve(realm.getName())));
+        }
+
+        try {
+            KeyWrapper key = new JavaKeystoreKeyProvider(keystoresPath, realm, model, session.vault()).loadKey(keystoresPath, realm, model);
+            validateCertificateChain(key.getCertificateChain());
+        } catch(GeneralSecurityException e) {
+            logger.error("Failed to load keys.", e);
+            throw new ComponentValidationException("Certificate error on server. " + e.getMessage(), e);
+        } catch (Throwable t) {
+            logger.error("Failed to load keys.", t);
+            throw new ComponentValidationException("Failed to load keys. " + t.getMessage(), t);
+        }
+    }
+
+    /**
+     * <p>Validates the certificate chain in the store entry if it exists.</p>
+     *
+     * @param certificates
+     * @throws GeneralSecurityException
+     */
+
+===== services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java:216-238 =====
+    @Override
+    public String getId() {
+        return ID;
+    }
+
+    @Override
+    public List<ProviderConfigProperty> getConfigMetadata() {
+        return ProviderConfigurationBuilder.create()
+                .property()
+                .name(KEYSTORES_PATH_INIT_KEY)
+                .type("string")
+                .helpText(
+                        """
+                        The parent directory where the keystore files should be placed. The default value is the keycloak
+                        data folder "${kc.home.dir}/data". In order to isolate keystores between realms, the final keystore
+                        files should be placed in a folder with the realm name inside this directory. For example:
+                        "${kc.home.dir}/data/{realm-name}/keystore.jks".
+                        """
+                )
+                .add()
+                .build();
+    }
+}
+
+===== test-framework/core/src/main/java/org/keycloak/testframework/crypto/CryptoKeyStore.java:103-115 =====
+    private File saveKeystore(File folder, KeystoreUtil.KeystoreFormat keystoreType, KeyStore keyStore, String keystorePassword) throws Exception {
+        String fileName = "keystore-" + Time.currentTimeMillis() + "." + keystoreType.getPrimaryExtension();
+        File file = new File(folder, fileName);
+        if (file.exists()) {
+            throw new RuntimeException("Keystore file already exists: " + file.getAbsolutePath());
+        }
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            keyStore.store(fos, keystorePassword.trim().toCharArray());
+        }
+        return file;
+    }
+
+}

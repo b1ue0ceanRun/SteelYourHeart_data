@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-4jhw-j7jr-j479",
+  "summary": "The first patch added a containment check only to regular file members in _extract_tar_file, and that check is lexical (abspath). Directory members, including symlink-typed directories, were created later in _extract_tar_dir without any check on the member's own path. The second patch adds that check and makes _is_child_path accept relative member names.",
+  "bypass_reasons": [
+    {
+      "check": "lib/ansible/galaxy/collection/__init__.py, _extract_tar_dir: nothing checks that the directory member's own name (tar_member.name / dirname) stays inside b_dest. For symlink directories, only the link target is checked, and only lexically, through _is_child_path(..., link_name=...) with abspath. The first patch's abspath check in _extract_tar_file covers only regular file members.",
+      "bypass": "A crafted collection tarball lists a directory or symlink-typed directory entry in FILES.json whose name uses '..' segments, or follows an earlier symlink directory (for example a symlink 'a' -> '.' followed by an entry such as 'a/../../x'). _extract_tar_dir joins the name onto b_dest and calls os.makedirs / os.symlink, so the directory or symlink is created outside the collection directory. Its link target passes the lexical abspath check because that check does not resolve the symlinks already on disk. A later file member is then written through the planted symlink directory. _extract_tar_file's abspath/startswith check passes, because the path looks like it is inside b_dest, but the actual write lands outside it. This allows arbitrary file overwrite with the privileges of the user running ansible-galaxy.",
+      "fixed_by": "The second patch adds a check at the start of _extract_tar_dir: `if not _is_child_path(to_bytes(tar_member.name), b_dest): raise AnsibleError(...)`, so directory and symlink-directory members whose names normalise outside the collection directory are rejected. To support that check, it changes _is_child_path to join relative non-link paths onto parent_path and apply os.path.normpath before the prefix comparison. Without that change, relative member names could not be validated."
+    }
+  ]
+}

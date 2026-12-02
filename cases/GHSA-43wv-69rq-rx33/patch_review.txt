@@ -1,0 +1,650 @@
+The following is a fix for a cross-site scripting (XSS) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable cross-site scripting (XSS) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/includes/i18n.php b/trunk/includes/i18n.php
+--- a/trunk/includes/i18n.php
++++ b/trunk/includes/i18n.php
+@@ -473,6 +473,7 @@
+         'type'=>__('Type','themify'),
+         'charact'=>__('Character','themify'),
+         'num'=>__('Numeric', 'themify'),
++        'dec' => __('Decimal', 'themify'),
+         'afullwimg'=>__('Auto fullwidth image', 'themify'),
+         'ptitle'=>__('Post Title', 'themify'),
+         'uptitle'=> __('Unlink Post Title', 'themify'),
+diff --git a/trunk/includes/plugin-compat/wpml-translation.php b/trunk/includes/plugin-compat/wpml-translation.php
+--- a/trunk/includes/plugin-compat/wpml-translation.php
++++ b/trunk/includes/plugin-compat/wpml-translation.php
+@@ -59,7 +59,8 @@ static function wpml_page_builder_string_translated(
+ 					$builder_data[ $index ] = self::recursive_translate_fields( $row );
+ 				}
+ 			}
+-			if (!empty(self::$translations)) {
++			// Only save when NOT using WordPress native editor
++			if ( ! $use_wp_editor || $use_wp_editor === '0' || $use_wp_editor === 'false' ) {
+ 				ThemifyBuilder_Data_Manager::save_data( $builder_data, $translated_post_id );
+ 			}
+ 		}
+diff --git a/trunk/js/editor/components/constructor.mjs b/trunk/js/editor/components/constructor.mjs
+--- a/trunk/js/editor/components/constructor.mjs
++++ b/trunk/js/editor/components/constructor.mjs
+@@ -242,6 +242,7 @@     getOptions(data) {
+                     meta_order : {
+                         CHAR: 'charact',
+                         NUMERIC: 'num',
++                        DECIMAL: 'dec',
+                         DATETIME: 'dtime',
+                         DATE: 'date',
+                         TIME: 'time'
+diff --git a/trunk/templates/template-alert.php b/trunk/templates/template-alert.php
+--- a/trunk/templates/template-alert.php
++++ b/trunk/templates/template-alert.php
+@@ -138,16 +138,16 @@
+         ?>
+         <div class="alert-inner">
+             <div class="alert-content">
+-                <<?php echo $fields_args['title_tag'];?> class="alert-heading"><?php echo $fields_args['heading_alert'] ?></<?php echo $fields_args['title_tag'];?>>
++                <<?php echo esc_attr($fields_args['title_tag']);?> class="alert-heading"><?php echo wp_kses_post($fields_args['heading_alert']); ?></<?php echo esc_attr($fields_args['title_tag']);?>>
+                 <div class="tb_text_wrap">
+-                    <?php echo apply_filters('themify_builder_module_content', $fields_args['text_alert']);?>
++                    <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['text_alert']));?>
+                 </div>
+             </div>
+             <!-- /alert-content -->
+             <?php if ($fields_args['action_btn_text_alert']) : ?>
+                 <div class="alert-button">
+-                    <a href="<?php echo $url; ?>" class="<?php echo implode(' ', $ui_class); ?>"<?php echo $button_attr; ?>>
+-                        <span class="tb_alert_text"><?php echo $fields_args['action_btn_text_alert'] ?></span>
++                    <a href="<?php echo $url; ?>" class="<?php echo esc_attr(implode(' ', $ui_class)); ?>"<?php echo esc_attr($button_attr); ?>>
++                        <span class="tb_alert_text"><?php echo wp_kses_post($fields_args['action_btn_text_alert']); ?></span>
+                     </a>
+                 </div>
+             <?php endif; ?>
+diff --git a/trunk/templates/template-box.php b/trunk/templates/template-box.php
+--- a/trunk/templates/template-box.php
++++ b/trunk/templates/template-box.php
+@@ -65,13 +65,13 @@
+ $container_props = $container_class = $args = null;
+ echo Themify_Builder_Component_Module::get_module_title($fields_args, 'mod_title_box');
+ ?>
+-    <div class="<?php echo $inner_container_classes; ?>">
++    <div class="<?php echo esc_attr($inner_container_classes); ?>">
+         <?php if ($fields_args['icon'] !== '') : ?>
+-            <span class="tb_box_icon tb_size_<?php echo $fields_args['icon_size']; ?>"<?php echo $icon_color; ?>>
++            <span class="tb_box_icon tb_size_<?php echo esc_attr($fields_args['icon_size']); ?>"<?php echo $icon_color; ?>>
+                 <em><?php echo themify_get_icon($fields_args['icon']); ?></em>
+             </span>
+         <?php endif; ?>
+-        <div class="tb_text_wrap"><?php echo apply_filters('themify_builder_module_content', $fields_args['content_box']); ?></div>
++        <div class="tb_text_wrap"><?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['content_box'])); ?></div>
+     </div>
+ </div>
+ <!-- /module box -->
+diff --git a/trunk/templates/template-callout.php b/trunk/templates/template-callout.php
+--- a/trunk/templates/template-callout.php
++++ b/trunk/templates/template-callout.php
+@@ -68,9 +68,9 @@
+ 
+     <div class="callout-inner">
+     <div class="callout-content tf_left">
+-        <<?php echo $fields_args['title_tag'];?> class="callout-heading"><?php echo $fields_args['heading_callout'] ?></<?php echo $fields_args['title_tag'];?>>
++        <<?php echo esc_attr($fields_args['title_tag']);?> class="callout-heading"><?php echo wp_kses_post($fields_args['heading_callout']); ?></<?php echo esc_attr($fields_args['title_tag']);?>>
+         <div class="tb_text_wrap">
+-            <?php echo apply_filters('themify_builder_module_content', $fields_args['text_callout']);?>
++            <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['text_callout']));?>
+         </div>
+     </div>
+     <!-- /callout-content -->
+@@ -80,8 +80,8 @@
+             Themify_Builder_Model::load_color_css($fields_args['action_btn_color_callout']);
+         ?>
+         <div class="callout-button tf_right tf_textr">
+-            <a href="<?php echo esc_url($fields_args['action_btn_link_callout']); ?>" class="ui builder_button <?php echo implode(' ', $ui_class); ?>"<?php echo 'yes' === $fields_args['open_link_new_tab_callout'] ? ' rel="noopener" target="_blank"' : ''; ?>>
+-                <span class="tb_callout_text"><?php echo $fields_args['action_btn_text_callout'] ?></span>
++            <a href="<?php echo esc_url($fields_args['action_btn_link_callout']); ?>" class="ui builder_button <?php echo esc_attr(implode(' ', $ui_class)); ?>"<?php echo 'yes' === $fields_args['open_link_new_tab_callout'] ? ' rel="noopener" target="_blank"' : ''; ?>>
++                <span class="tb_callout_text"><?php echo wp_kses_post($fields_args['action_btn_text_callout']); ?></span>
+             </a>
+         </div>
+         <?php endif; ?>
+diff --git a/trunk/templates/template-code.php b/trunk/templates/template-code.php
+--- a/trunk/templates/template-code.php
++++ b/trunk/templates/template-code.php
+@@ -54,7 +54,7 @@
+     echo Themify_Builder_Component_Module::get_module_title($fields_args,'m_t');
+     ?>
+     <pre class="tf_rel tf_scrollbar tf_textl"<?php if($fields_args['highlight']!==''):?> data-line="<?php esc_attr_e($fields_args['highlight'])?>"<?php endif;?>>
+-    <code class="language-<?php echo $fields_args['lng']?><?php if($fields_args['numbers']==='yes'):?> line-numbers<?php endif;?>"><?php echo htmlspecialchars($fields_args['code'])?></code>   
++    <code class="language-<?php echo esc_attr($fields_args['lng']);?><?php if($fields_args['numbers']==='yes'):?> line-numbers<?php endif;?>"><?php echo esc_html($fields_args['code'])?></code>   
+     <?php if($fields_args['copy']==='yes'):?>
+         <em class="tb_code_copy tf_opacity">
+             <?php echo themify_get_icon('clipboard','ti',true);?>
+diff --git a/trunk/templates/template-fancy-heading.php b/trunk/templates/template-fancy-heading.php
+--- a/trunk/templates/template-fancy-heading.php
++++ b/trunk/templates/template-fancy-heading.php
+@@ -68,12 +68,12 @@
+ <!-- module fancy heading -->
+ <div <?php echo themify_get_element_attributes($container_props); ?>>
+     <?php $container_props = $container_class = $args = null; ?>
+-    <<?php echo $fields_args['heading_tag']; ?> class="fancy-heading<?php echo $alignment; ?>">
++    <<?php echo esc_attr($fields_args['heading_tag']); ?> class="fancy-heading<?php echo esc_attr($alignment); ?>">
+     <span class="main-head <?php echo $is_inline === true ? 'tf_inline_b' : 'tf_block'; ?>">
+         <?php if ('' !== $fields_args['heading_link']): ?>
+-            <a href="<?php echo $fields_args['heading_link'] ?>"><?php echo $fields_args['heading']; ?></a>
++            <a href="<?php echo esc_url($fields_args['heading_link']); ?>"><?php echo wp_kses_post($fields_args['heading']); ?></a>
+         <?php else: ?>
+-            <?php echo $fields_args['heading']; ?>
++            <?php echo wp_kses_post($fields_args['heading']); ?>
+         <?php endif; ?>
+     </span>
+ 
+@@ -82,7 +82,7 @@
+             <?php if ($hide_divider===false) : ?><span class="tb_fancy_heading_border tf_rel"></span><?php endif; ?>
+             <span class="tb_fancy_heading_icon">
+                 <?php if ($fields_args['icon_type'] !== 'image_icon') : ?>
+-                    <em<?php if ('' !== $fields_args['icon_c'] && $fields_args['icon_type']==='icon'){ echo ' style="color:' . Themify_Builder_Stylesheet::get_rgba_color($fields_args['icon_c']) . '"';}?>><?php echo $icon; ?></em>
++                    <em <?php if ('' !== $fields_args['icon_c'] && $fields_args['icon_type']==='icon'){ echo ' style="color:' . Themify_Builder_Stylesheet::get_rgba_color($fields_args['icon_c']) . '"';}?>><?php echo $icon; ?></em>
+                 <?php else: ?>
+                     <img src="<?php echo esc_url($icon) ?>" alt="<?php echo esc_attr($fields_args['heading']); ?>">
+                 <?php endif; ?>
+@@ -93,11 +93,11 @@
+ 
+     <span class="sub-head <?php echo $is_inline === true ? 'tf_inline_b' : 'tf_block'; ?> tf_rel">
+         <?php if ('' !== $fields_args['sub_heading_link']): ?>
+-            <a href="<?php echo $fields_args['sub_heading_link'] ?>"><?php echo $fields_args['sub_heading']; ?></a>
++            <a href="<?php echo esc_url($fields_args['sub_heading_link']) ?>"><?php echo wp_kses_post($fields_args['sub_heading']); ?></a>
+         <?php else: ?>
+-            <?php echo $fields_args['sub_heading']; ?>
++            <?php echo wp_kses_post($fields_args['sub_heading']); ?>
+         <?php endif; ?>
+     </span>
+-    </<?php echo $fields_args['heading_tag']; ?>>
++    </<?php echo esc_attr($fields_args['heading_tag']); ?>>
+ </div>
+ <!-- /module fancy heading -->
+diff --git a/trunk/templates/template-feature.php b/trunk/templates/template-feature.php
+--- a/trunk/templates/template-feature.php
++++ b/trunk/templates/template-feature.php
+@@ -128,7 +128,7 @@
+ }
+ $st = '';
+ if ($fields_args['circle_size_feature'] === 'custom' && !empty($fields_args['custom_circle_size_feature'])) {
+-    $st = 'width:' . $fields_args['custom_circle_size_feature'] . 'px;height:' . $fields_args['custom_circle_size_feature'] . 'px;';
++    $st = 'width:' . esc_attr($fields_args['custom_circle_size_feature']) . 'px;height:' . esc_attr($fields_args['custom_circle_size_feature']) . 'px;';
+ }
+ if ($isEmpty === true && $insetColor !== '') {
+     $st .= 'background-color:' . $insetColor;
+@@ -182,8 +182,8 @@
+                 </span>
+ 
+                 <?php if ( $iconType==='both') : ?>
+-                    <span class="module-feature-icon-wrap tf_abs"<?php if ($fields_args['icon_position'] !== '') : ?> style="transform:rotate(<?php echo $fields_args['icon_position'] ?>deg)"<?php endif; ?>>
+-                        <span class="module-feature-icon tf_inline_b" style="<?php if ($fields_args['icon_position'] !== '') : ?>transform:translateY(-50%) rotate(-<?php echo $fields_args['icon_position'] ?>deg); <?php endif; ?>
++                    <span class="module-feature-icon-wrap tf_abs"<?php if ($fields_args['icon_position'] !== '') : ?> style="transform:rotate(<?php echo esc_attr($fields_args['icon_position']) ?>deg)"<?php endif; ?>>
++                        <span class="module-feature-icon tf_inline_b" style="<?php if ($fields_args['icon_position'] !== '') : ?>transform:translateY(-50%) rotate(-<?php echo esc_attr($fields_args['icon_position']) ?>deg); <?php endif; ?>
+                               <?php if ($fields_args['icon_color_feature'] !== '' && $fields_args['stype']!=='l') : ?>color:<?php echo Themify_Builder_Stylesheet::get_rgba_color($fields_args['icon_color_feature']); ?>;<?php endif; ?>
+                               <?php if ($insetColor !== '') : ?>background-color:<?php echo $insetColor; ?><?php endif; ?>
+                               "><?php echo $icon; ?></span>
+@@ -200,18 +200,18 @@
+         if ('' !== $fields_args['title_feature']) {
+             $fields_args['title_tag'] = themify_whitelist_tag( $fields_args['title_tag'], 'h3' );
+             ?>
+-            <<?php echo $fields_args['title_tag']; ?> class="module-feature-title">
++            <<?php echo esc_attr($fields_args['title_tag']); ?> class="module-feature-title">
+             <?php if ('' !== $fields_args['link_feature']): ?>
+-                <a href="<?php echo esc_url($fields_args['link_feature']) ?>"<?php echo $link_attr ?>><?php echo $fields_args['title_feature'] ?></a>
++                <a href="<?php echo esc_url($fields_args['link_feature']) ?>"<?php echo $link_attr ?>><?php echo wp_kses_post($fields_args['title_feature']) ?></a>
+             <?php else: ?>
+-                <?php echo $fields_args['title_feature'] ?>
++                <?php echo wp_kses_post($fields_args['title_feature']) ?>
+             <?php endif; ?>
+-            </<?php echo $fields_args['title_tag']; ?>>
++            </<?php echo esc_attr($fields_args['title_tag']); ?>>
+             <?php
+         }
+         ?>
+         <div class="tb_text_wrap">
+-            <?php echo $fields_args['content_feature'] !== '' ? apply_filters('themify_builder_module_content', $fields_args['content_feature']) : ''; ?>
++            <?php echo $fields_args['content_feature'] !== '' ? wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['content_feature'])) : ''; ?>
+         </div>
+     </div>
+ </div>
+diff --git a/trunk/templates/template-video.php b/trunk/templates/template-video.php
+--- a/trunk/templates/template-video.php
++++ b/trunk/templates/template-video.php
+@@ -110,7 +110,7 @@
+         <?php
+         echo Themify_Builder_Component_Module::get_module_title($fields_args, 'mod_title_video');
+         ?>
+-        <div class="video-wrap-outer"<?php echo '' !== $video_maxwidth ? ' style="max-width:' . $video_maxwidth . '"' : ''; ?>>
++        <div class="video-wrap-outer"<?php echo '' !== $video_maxwidth ? ' style="max-width:' . esc_attr($video_maxwidth) . '"' : ''; ?>>
+             <div class="video-wrap tf_rel tf_overflow<?php echo $isLocal === true ? ' tf_local_video' : ''; ?>">
+                 <?php
+                 if ($isLocal === true) {
+@@ -184,18 +184,18 @@
+                 <?php if ('' !== $fields_args['title_video']):
+                     $fields_args['title_tag'] = themify_whitelist_tag( $fields_args['title_tag'], 'h3' );
+                     ?>
+-                    <<?php echo $fields_args['title_tag']; ?> class="video-title">
++                    <<?php echo esc_attr($fields_args['title_tag']); ?> class="video-title">
+                     <?php if ($fields_args['title_link_video']) : ?>
+-                        <a href="<?php echo esc_url($fields_args['title_link_video']); ?>"><?php echo $fields_args['title_video']; ?></a>
++                        <a href="<?php echo esc_url($fields_args['title_link_video']); ?>"><?php echo wp_kses_post($fields_args['title_video']); ?></a>
+                     <?php else: ?>
+-                        <?php echo $fields_args['title_video']; ?>
++                        <?php echo wp_kses_post($fields_args['title_video']); ?>
+                     <?php endif; ?>
+-                    </<?php echo $fields_args['title_tag']; ?>>
++                    </<?php echo esc_attr($fields_args['title_tag']); ?>>
+                 <?php endif; ?>
+ 
+                 <?php if ('' !== $fields_args['caption_video']): ?>
+                     <div class="video-caption tb_text_wrap">
+-                        <?php echo apply_filters('themify_builder_module_content', $fields_args['caption_video']); ?>
++                        <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['caption_video'])); ?>
+                     </div>
+                     <!-- /video-caption -->
+                 <?php endif; ?>
+diff --git a/trunk/themify-builder.php b/trunk/themify-builder.php
+--- a/trunk/themify-builder.php
++++ b/trunk/themify-builder.php
+@@ -3,11 +3,11 @@
+ Plugin Name: Themify Builder
+ Plugin URI: https://themify.me/builder
+ Description: Build responsive layouts that work for any device using intuitive "what you see is what you get" drag & drop framework, with live edits and previews.
+-Version: 7.6.8 
++Version: 7.6.9 
+ Author: Themify
+ Author URI: https://themify.me
+ Text Domain:  themify
+-Requires PHP: 7.2
++Requires PHP: 7.4
+ Domain Path:  /languages
+ */
+ 
+@@ -131,7 +131,7 @@ function themify_builder_themify_dependencies(){
+ 			// 
+ 			define( 'THEMIFY_BUILDER_REGENERATE_CSS', true );
+ 			$path = plugin_dir_path( __FILE__ ) ;
+-			define( 'THEMIFY_VERSION', '7.6.8' );
++			define( 'THEMIFY_VERSION', '7.6.9' );
+ 			define( 'THEMIFY_DIR', $path. 'themify' );
+ 			define( 'THEMIFY_URI', plugin_dir_url( __FILE__ ) . 'themify' );
+ 			require_once THEMIFY_DIR . '/themify-database.php';
+diff --git a/trunk/themify/themify-template-tags.php b/trunk/themify/themify-template-tags.php
+--- a/trunk/themify/themify-template-tags.php
++++ b/trunk/themify/themify-template-tags.php
+@@ -1829,7 +1829,8 @@ function themify_parse_category_args($category, $taxonomy):array {
+ 
+         function themify_get_sidebar() {
+             global $themify;
+-            if ($themify->layout !== 'sidebar-none' && !isset($_GET['post_in_lightbox']) && !post_password_required()) {
++            $page_id = themify_is_shop() ? wc_get_page_id( 'shop' ) : get_the_ID();
++            if ($themify->layout !== 'sidebar-none' && !isset($_GET['post_in_lightbox']) && !post_password_required($page_id)) {
+                 if (is_file(Themify_Enqueue_Assets::$THEME_CSS_MODULES_DIR . 'sidebar.css')) {
+                     Themify_Enqueue_Assets::loadThemeStyleModule('sidebar');
+                 }
+
+===== trunk/includes/i18n.php:473-479 =====
+        'type'=>__('Type','themify'),
+        'charact'=>__('Character','themify'),
+        'num'=>__('Numeric', 'themify'),
+        'dec' => __('Decimal', 'themify'),
+        'afullwimg'=>__('Auto fullwidth image', 'themify'),
+        'ptitle'=>__('Post Title', 'themify'),
+        'uptitle'=> __('Unlink Post Title', 'themify'),
+
+===== trunk/includes/plugin-compat/wpml-translation.php:59-66 =====
+					$builder_data[ $index ] = self::recursive_translate_fields( $row );
+				}
+			}
+			// Only save when NOT using WordPress native editor
+			if ( ! $use_wp_editor || $use_wp_editor === '0' || $use_wp_editor === 'false' ) {
+				ThemifyBuilder_Data_Manager::save_data( $builder_data, $translated_post_id );
+			}
+		}
+
+===== trunk/js/editor/components/constructor.mjs:242-248 =====
+                    meta_order : {
+                        CHAR: 'charact',
+                        NUMERIC: 'num',
+                        DECIMAL: 'dec',
+                        DATETIME: 'dtime',
+                        DATE: 'date',
+                        TIME: 'time'
+
+===== trunk/templates/template-alert.php:138-153 =====
+        ?>
+        <div class="alert-inner">
+            <div class="alert-content">
+                <<?php echo esc_attr($fields_args['title_tag']);?> class="alert-heading"><?php echo wp_kses_post($fields_args['heading_alert']); ?></<?php echo esc_attr($fields_args['title_tag']);?>>
+                <div class="tb_text_wrap">
+                    <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['text_alert']));?>
+                </div>
+            </div>
+            <!-- /alert-content -->
+            <?php if ($fields_args['action_btn_text_alert']) : ?>
+                <div class="alert-button">
+                    <a href="<?php echo $url; ?>" class="<?php echo esc_attr(implode(' ', $ui_class)); ?>"<?php echo esc_attr($button_attr); ?>>
+                        <span class="tb_alert_text"><?php echo wp_kses_post($fields_args['action_btn_text_alert']); ?></span>
+                    </a>
+                </div>
+            <?php endif; ?>
+
+===== trunk/templates/template-box.php:65-77 =====
+$container_props = $container_class = $args = null;
+echo Themify_Builder_Component_Module::get_module_title($fields_args, 'mod_title_box');
+?>
+    <div class="<?php echo esc_attr($inner_container_classes); ?>">
+        <?php if ($fields_args['icon'] !== '') : ?>
+            <span class="tb_box_icon tb_size_<?php echo esc_attr($fields_args['icon_size']); ?>"<?php echo $icon_color; ?>>
+                <em><?php echo themify_get_icon($fields_args['icon']); ?></em>
+            </span>
+        <?php endif; ?>
+        <div class="tb_text_wrap"><?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['content_box'])); ?></div>
+    </div>
+</div>
+<!-- /module box -->
+
+===== trunk/templates/template-callout.php:68-76 =====
+
+    <div class="callout-inner">
+    <div class="callout-content tf_left">
+        <<?php echo esc_attr($fields_args['title_tag']);?> class="callout-heading"><?php echo wp_kses_post($fields_args['heading_callout']); ?></<?php echo esc_attr($fields_args['title_tag']);?>>
+        <div class="tb_text_wrap">
+            <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['text_callout']));?>
+        </div>
+    </div>
+    <!-- /callout-content -->
+
+===== trunk/templates/template-callout.php:80-87 =====
+            Themify_Builder_Model::load_color_css($fields_args['action_btn_color_callout']);
+        ?>
+        <div class="callout-button tf_right tf_textr">
+            <a href="<?php echo esc_url($fields_args['action_btn_link_callout']); ?>" class="ui builder_button <?php echo esc_attr(implode(' ', $ui_class)); ?>"<?php echo 'yes' === $fields_args['open_link_new_tab_callout'] ? ' rel="noopener" target="_blank"' : ''; ?>>
+                <span class="tb_callout_text"><?php echo wp_kses_post($fields_args['action_btn_text_callout']); ?></span>
+            </a>
+        </div>
+        <?php endif; ?>
+
+===== trunk/templates/template-code.php:54-60 =====
+    echo Themify_Builder_Component_Module::get_module_title($fields_args,'m_t');
+    ?>
+    <pre class="tf_rel tf_scrollbar tf_textl"<?php if($fields_args['highlight']!==''):?> data-line="<?php esc_attr_e($fields_args['highlight'])?>"<?php endif;?>>
+    <code class="language-<?php echo esc_attr($fields_args['lng']);?><?php if($fields_args['numbers']==='yes'):?> line-numbers<?php endif;?>"><?php echo esc_html($fields_args['code'])?></code>   
+    <?php if($fields_args['copy']==='yes'):?>
+        <em class="tb_code_copy tf_opacity">
+            <?php echo themify_get_icon('clipboard','ti',true);?>
+
+===== trunk/templates/template-fancy-heading.php:68-79 =====
+<!-- module fancy heading -->
+<div <?php echo themify_get_element_attributes($container_props); ?>>
+    <?php $container_props = $container_class = $args = null; ?>
+    <<?php echo esc_attr($fields_args['heading_tag']); ?> class="fancy-heading<?php echo esc_attr($alignment); ?>">
+    <span class="main-head <?php echo $is_inline === true ? 'tf_inline_b' : 'tf_block'; ?>">
+        <?php if ('' !== $fields_args['heading_link']): ?>
+            <a href="<?php echo esc_url($fields_args['heading_link']); ?>"><?php echo wp_kses_post($fields_args['heading']); ?></a>
+        <?php else: ?>
+            <?php echo wp_kses_post($fields_args['heading']); ?>
+        <?php endif; ?>
+    </span>
+
+
+===== trunk/templates/template-fancy-heading.php:82-88 =====
+            <?php if ($hide_divider===false) : ?><span class="tb_fancy_heading_border tf_rel"></span><?php endif; ?>
+            <span class="tb_fancy_heading_icon">
+                <?php if ($fields_args['icon_type'] !== 'image_icon') : ?>
+                    <em <?php if ('' !== $fields_args['icon_c'] && $fields_args['icon_type']==='icon'){ echo ' style="color:' . Themify_Builder_Stylesheet::get_rgba_color($fields_args['icon_c']) . '"';}?>><?php echo $icon; ?></em>
+                <?php else: ?>
+                    <img src="<?php echo esc_url($icon) ?>" alt="<?php echo esc_attr($fields_args['heading']); ?>">
+                <?php endif; ?>
+
+===== trunk/templates/template-fancy-heading.php:93-103 =====
+
+    <span class="sub-head <?php echo $is_inline === true ? 'tf_inline_b' : 'tf_block'; ?> tf_rel">
+        <?php if ('' !== $fields_args['sub_heading_link']): ?>
+            <a href="<?php echo esc_url($fields_args['sub_heading_link']) ?>"><?php echo wp_kses_post($fields_args['sub_heading']); ?></a>
+        <?php else: ?>
+            <?php echo wp_kses_post($fields_args['sub_heading']); ?>
+        <?php endif; ?>
+    </span>
+    </<?php echo esc_attr($fields_args['heading_tag']); ?>>
+</div>
+<!-- /module fancy heading -->
+
+===== trunk/templates/template-feature.php:128-134 =====
+}
+$st = '';
+if ($fields_args['circle_size_feature'] === 'custom' && !empty($fields_args['custom_circle_size_feature'])) {
+    $st = 'width:' . esc_attr($fields_args['custom_circle_size_feature']) . 'px;height:' . esc_attr($fields_args['custom_circle_size_feature']) . 'px;';
+}
+if ($isEmpty === true && $insetColor !== '') {
+    $st .= 'background-color:' . $insetColor;
+
+===== trunk/templates/template-feature.php:182-189 =====
+                </span>
+
+                <?php if ( $iconType==='both') : ?>
+                    <span class="module-feature-icon-wrap tf_abs"<?php if ($fields_args['icon_position'] !== '') : ?> style="transform:rotate(<?php echo esc_attr($fields_args['icon_position']) ?>deg)"<?php endif; ?>>
+                        <span class="module-feature-icon tf_inline_b" style="<?php if ($fields_args['icon_position'] !== '') : ?>transform:translateY(-50%) rotate(-<?php echo esc_attr($fields_args['icon_position']) ?>deg); <?php endif; ?>
+                              <?php if ($fields_args['icon_color_feature'] !== '' && $fields_args['stype']!=='l') : ?>color:<?php echo Themify_Builder_Stylesheet::get_rgba_color($fields_args['icon_color_feature']); ?>;<?php endif; ?>
+                              <?php if ($insetColor !== '') : ?>background-color:<?php echo $insetColor; ?><?php endif; ?>
+                              "><?php echo $icon; ?></span>
+
+===== trunk/templates/template-feature.php:200-217 =====
+        if ('' !== $fields_args['title_feature']) {
+            $fields_args['title_tag'] = themify_whitelist_tag( $fields_args['title_tag'], 'h3' );
+            ?>
+            <<?php echo esc_attr($fields_args['title_tag']); ?> class="module-feature-title">
+            <?php if ('' !== $fields_args['link_feature']): ?>
+                <a href="<?php echo esc_url($fields_args['link_feature']) ?>"<?php echo $link_attr ?>><?php echo wp_kses_post($fields_args['title_feature']) ?></a>
+            <?php else: ?>
+                <?php echo wp_kses_post($fields_args['title_feature']) ?>
+            <?php endif; ?>
+            </<?php echo esc_attr($fields_args['title_tag']); ?>>
+            <?php
+        }
+        ?>
+        <div class="tb_text_wrap">
+            <?php echo $fields_args['content_feature'] !== '' ? wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['content_feature'])) : ''; ?>
+        </div>
+    </div>
+</div>
+
+===== trunk/templates/template-icon.php:1-137 =====
+<?php
+/**
+ * Template Icon
+ * 
+ * This template can be overridden by copying it to your child_theme_folder/themify-builder/template-icon.php.
+ *
+ * Access original fields: $args['mod_settings']
+ * @author Themify
+ */
+
+defined('ABSPATH') || exit;
+
+$mod_name = $args['mod_name'];
+$element_id = $args['module_ID'];
+$fields_args = $args['mod_settings']+ array(
+    'mod_title_icon' => '',
+    'icon_size' => '',
+    'icon_style' => '',
+    'icon_arrangement' => 'icon_horizontal',
+    'icon_position' => '',
+    'content_icon' => array(),
+    'animation_effect' => '',
+    'css_icon' => ''
+);
+if ($fields_args['icon_position'] !== '') {
+    $fields_args['icon_position'] = str_replace('icon_position_', '', $fields_args['icon_position']);
+    $fields_args['icon_position'] = 'tf_text' . $fields_args['icon_position'][0];
+}
+$container_class = apply_filters('themify_builder_module_classes', array(
+    'module',
+    'module-' . $mod_name,
+    $element_id,
+    $fields_args['css_icon'],
+    $fields_args['icon_size'],
+    $fields_args['icon_style'],
+    $fields_args['icon_arrangement'],
+    $fields_args['icon_position']
+    ), $mod_name, $element_id, $fields_args);
+
+if (!empty($fields_args['global_styles']) && Themify_Builder::$frontedit_active === false) {
+    $container_class[] = $fields_args['global_styles'];
+}
+$container_props = apply_filters('themify_builder_module_container_props', self::parse_animation_effect($fields_args, array(
+        'class' => implode(' ', $container_class),
+    )), $fields_args, $mod_name, $element_id);
+if (Themify_Builder::$frontedit_active === false) {
+    $container_props['data-lazy'] = 1;
+}
+self::sticky_element_props($container_props, $fields_args);
+?>
+<!-- module icon -->
+<div <?php echo themify_get_element_attributes($container_props); ?>>
+    <?php
+    $container_props = $container_class = $args = $mod_name = null;
+    echo Themify_Builder_Component_Module::get_module_title($fields_args, 'mod_title_icon');
+
+    foreach ($fields_args['content_icon'] as $content):
+        if(empty($content)){
+            continue;
+        }
+        $content+=array(
+            'label' => '',
+            'hide_label' => '',
+            'link' => '',
+            'icon_type' => 'icon',
+            'image' => '',
+            'icon' => '',
+            'new_window' => false,
+            'icon_color_bg' => '', /* deprecated Nov 2021 */
+            'bg' => '',
+            'c' => '',
+            'w_i' => '',
+            'h_i' => '',
+            'link_options' => '',
+            'lightbox_width' => '',
+            'lightbox_height' => '',
+            'lightbox_width_unit' => 'px',
+            'lightbox_height_unit' => 'px'
+        );
+        $styles = [];
+        if ($content['bg'] !== '') {
+            $styles[] = 'background-color:' . Themify_Builder_Stylesheet::get_rgba_color($content['bg']);
+        }
+        if ($content['c'] !== '') {
+            $styles[] = 'color:' . Themify_Builder_Stylesheet::get_rgba_color($content['c']);
+        }
+        $link_target = $content['link_options'] === 'newtab' ? ' rel="noopener" target="_blank"' : '';
+        $link_lightbox_class = $content['link_options'] === 'lightbox' ? ' class="lightbox-builder themify_lightbox"' : '';
+        $lightbox_data = !empty($content['lightbox_width']) || !empty($content['lightbox_height']) ? sprintf(' data-zoom-config="%s|%s"'
+                , $content['lightbox_width'] . $content['lightbox_width_unit']
+                , $content['lightbox_height'] . $content['lightbox_height_unit']) : false;
+        ?>
+        <div class="module-icon-item">
+            <?php if ($content['link'] !== ''): ?>
+                <a href="<?php echo esc_attr($content['link']) ?>"<?php echo $link_target, $lightbox_data, $link_lightbox_class ?>>
+                <?php endif; ?>
+                <?php
+                if ($content['icon_color_bg'] !== '') {
+                    if ($content['icon_color_bg'] === 'default') {
+                        $content['icon_color_bg'] = $content['icon_color_bg'] === 'default'?'':' ' . $content['icon_color_bg'];
+                    }
+                    if ($content['icon'] !== '' || $content['image'] !== '') {
+                        /* backward compatibility with old options */
+                        Themify_Builder_Model::load_color_css($content['icon']);
+                    }
+                }
+                $icon=$content['icon_type']!=='image'?($content['icon_type']!=='l'?($content['icon']!=='' ? themify_get_icon($content['icon']):'') : themify_get_lottie($content, 'parent')):$content['image'];
+                ?>
+                <?php if ($icon !== '' && 'image' !== $content['icon_type']): ?>
+                    <em class="tf_box<?php echo $content['icon_color_bg'] ?>"<?php if (!empty($styles)){ echo ' style="' . implode(';', $styles) . '"';} ?>><?php echo $icon; ?></em>
+                <?php elseif ($icon !== '' && 'image' === $content['icon_type']): ?>
+                    <?php
+                    echo themify_get_image(array(
+                        'src' => $content['image'],
+                        'w' => $content['w_i'],
+                        'h' => $content['h_i'],
+                        'class' => 'tf_box',
+                        'alt' => $content['label'],
+                        'title' => $content['label'],
+                        'attr' => Themify_Builder::$frontedit_active === true ? array('data-w' => 'w_i', 'data-h' => 'h_i', 'data-repeat' => 'content_icon', 'data-name' => 'image', 'data-no-update' => 1) : null
+                    ));
+                    ?>
+                <?php endif;?>
+                <?php if ($content['label'] !== '') : ?>
+                    <?php if ('hide' !== $content['hide_label']) : ?>
+                        <span><?php echo $content['label'] ?></span>
+                    <?php else: ?>
+                        <span class="screen-reader-text"><?php echo $content['label'] ?></span>
+                    <?php endif; ?>
+                <?php endif; ?>
+                <?php if ($content['link'] !== ''): ?>
+                </a>
+            <?php endif; ?>
+        </div>
+    <?php endforeach; ?>
+</div>
+<!-- /module icon -->
+
+===== trunk/templates/template-video.php:110-116 =====
+        <?php
+        echo Themify_Builder_Component_Module::get_module_title($fields_args, 'mod_title_video');
+        ?>
+        <div class="video-wrap-outer"<?php echo '' !== $video_maxwidth ? ' style="max-width:' . esc_attr($video_maxwidth) . '"' : ''; ?>>
+            <div class="video-wrap tf_rel tf_overflow<?php echo $isLocal === true ? ' tf_local_video' : ''; ?>">
+                <?php
+                if ($isLocal === true) {
+
+===== trunk/templates/template-video.php:184-201 =====
+                <?php if ('' !== $fields_args['title_video']):
+                    $fields_args['title_tag'] = themify_whitelist_tag( $fields_args['title_tag'], 'h3' );
+                    ?>
+                    <<?php echo esc_attr($fields_args['title_tag']); ?> class="video-title">
+                    <?php if ($fields_args['title_link_video']) : ?>
+                        <a href="<?php echo esc_url($fields_args['title_link_video']); ?>"><?php echo wp_kses_post($fields_args['title_video']); ?></a>
+                    <?php else: ?>
+                        <?php echo wp_kses_post($fields_args['title_video']); ?>
+                    <?php endif; ?>
+                    </<?php echo esc_attr($fields_args['title_tag']); ?>>
+                <?php endif; ?>
+
+                <?php if ('' !== $fields_args['caption_video']): ?>
+                    <div class="video-caption tb_text_wrap">
+                        <?php echo wp_kses_post(apply_filters('themify_builder_module_content', $fields_args['caption_video'])); ?>
+                    </div>
+                    <!-- /video-caption -->
+                <?php endif; ?>
+
+===== trunk/themify-builder.php:3-13 =====
+Plugin Name: Themify Builder
+Plugin URI: https://themify.me/builder
+Description: Build responsive layouts that work for any device using intuitive "what you see is what you get" drag & drop framework, with live edits and previews.
+Version: 7.6.9 
+Author: Themify
+Author URI: https://themify.me
+Text Domain:  themify
+Requires PHP: 7.4
+Domain Path:  /languages
+*/
+
+
+===== trunk/themify-builder.php:131-137 =====
+			// 
+			define( 'THEMIFY_BUILDER_REGENERATE_CSS', true );
+			$path = plugin_dir_path( __FILE__ ) ;
+			define( 'THEMIFY_VERSION', '7.6.9' );
+			define( 'THEMIFY_DIR', $path. 'themify' );
+			define( 'THEMIFY_URI', plugin_dir_url( __FILE__ ) . 'themify' );
+			require_once THEMIFY_DIR . '/themify-database.php';
+
+===== trunk/themify/themify-template-tags.php:1829-1836 =====
+
+        function themify_get_sidebar() {
+            global $themify;
+            $page_id = themify_is_shop() ? wc_get_page_id( 'shop' ) : get_the_ID();
+            if ($themify->layout !== 'sidebar-none' && !isset($_GET['post_in_lightbox']) && !post_password_required($page_id)) {
+                if (is_file(Themify_Enqueue_Assets::$THEME_CSS_MODULES_DIR . 'sidebar.css')) {
+                    Themify_Enqueue_Assets::loadThemeStyleModule('sidebar');
+                }

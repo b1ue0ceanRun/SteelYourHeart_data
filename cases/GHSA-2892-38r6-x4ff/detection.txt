@@ -1,0 +1,367 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== trunk/assets/js/database-backup.js:135-147 =====
+                document.getElementById("database-backup-form-run").submit();
+            }, 5000);
+            */
+            /*
+            var database_backup_host = jQuery("#database-backup-host").val();
+            var database_backup_name = jQuery("#database-backup-name").val();
+            var database_backup_user = jQuery("#database-backup-user").val();
+            var database_backup_password = jQuery("#database-backup-password").val();
+            var database_backup_path = jQuery("#database-backup-path").val();
+            */
+            // alert(database_backup_path);
+
+
+
+===== trunk/assets/js/database-backup.js:155-160 =====
+                type: "POST",
+                data: {
+                  action : 'database_backup_ajax_create',
+                  _wpnonce: nonce, // Add the nonce with the key "_wpnonce"
+                },
+                success: function (data) {
+
+===== trunk/dashboard/backup.php:1-5 =====
+<?php
+
+/**
+ * @ Author: Bill Minozzi
+ * @ Copyright: 2022 www.BillMinozzi.com
+
+===== trunk/dashboard/backup.php:10-95 =====
+    die('We\'re sorry, but you can not directly access this file.');
+}
+
+if (!current_user_can('manage_options'))
+    die("Sorry, you do not have permission to manage this.");
+
+echo '<h2 class="title">Database Backup</h2>' . "\n";
+
+if (!database_backup_is_shell_exec_available()) {
+
+    echo '<div class="notice notice-error is-dismissible">';
+    echo '<br /><b>';
+    echo esc_attr_e('Please, ask to your hosting to enable PHP shell_exec.', 'database-backup');
+    echo '<br /><br /></div>';
+    echo '<br /><br />';
+    return;
+}
+
+// die(DATABASE_BACKUP_PLACE);
+
+if (!is_dir(DATABASE_BACKUP_PLACE))
+    mkdir(esc_attr(DATABASE_BACKUP_PLACE));
+
+if (!is_dir(DATABASE_BACKUP_PLACE)) {
+
+    echo '<div class="notice notice-error is-dismissible">';
+    echo '<br /><b>';
+    echo esc_attr_e('Unable to create directory to save backups', 'database-backup');
+    echo '<br /><br /></div>';
+    echo '<br /><br />';
+    return;
+}
+
+if (!is_file(DATABASE_BACKUP_PLACE . '/' . "index.php")) {
+
+    fopen(esc_attr(DATABASE_BACKUP_PLACE) . '/' . "index.php", 'w');
+}
+
+
+echo '<big>';
+echo '<div id="database-backup-help-run">';
+esc_attr_e('Just click the button to create a new database backup now.', 'database-backup');
+echo '</div>';
+echo '</big>';
+echo "<br><big>";
+esc_attr_e("After click, please, wait a few seconds... and don't reload page neither click back or stop in your browser.", 'database-backup');
+
+echo '</big><br>';
+echo '<br>';
+?>
+<form style="display:none;">
+
+
+    <?php
+
+    $nonce = wp_create_nonce('backupdatabase_manage');
+    ?>
+
+    <input type="hidden" id="_wpnonce" name="_wpnonce" value="<?php echo esc_attr($nonce); ?>">
+
+</form>
+
+<div id="database-backup-spinner">
+    <img id="database_backup_snake" src="<?php echo esc_attr(DATABASE_BACKUP_IMAGES); ?>/snake.gif" width="32">
+</div>
+<?php
+
+echo '<input id="database-backup-run-backup" class="database-backup -submit button-primary"  type="submit" value="Create Now"> ';
+// echo '<a id="database-backup-run-backup" href="#"> Download<a/>';
+
+function database_backup_is_shell_exec_available()
+{
+    try {
+        if (function_exists("shell_exec")) {
+            $loadresult = @shell_exec('uptime');
+            if (trim($loadresult) == NULL)
+                return false;
+            else
+                return true;
+        }
+    } catch (Exception $e) {
+        error_log('shell exec: ' . $e->getMessage());
+        //echo 'Error Message: ' .$e->getMessage();
+    }
+    return false;
+}
+
+===== trunk/database-backup.php:2-8 =====
+/*
+Plugin Name: Database Backup
+Description: Smart Database Backup and check tables Made Simple. 
+Version: 2.36
+Text Domain: database-backup
+Author: Bill Minozzi
+Author URI: http://billminozzi.com
+
+===== trunk/database-backup.php:51-64 =====
+$database_backup_place = wp_upload_dir();
+
+if (gettype($database_backup_place) == "array") {
+    //$database_backup_place['basedir'];
+    define(
+        "DATABASE_BACKUP_PLACE",
+        trailingslashit($database_backup_place["basedir"]) .
+            "database-backups-place"
+    );
+} else {
+    $pos = strpos(DATABASE_BACKUP_PATH, "/plugins/database-backup/");
+    $tmp = substr(DATABASE_BACKUP_PATH, 0, $pos);
+    define("DATABASE_BACKUP_PLACE", $tmp . "/uploads/database-backups-place");
+}
+
+===== trunk/database-backup.php:146-157 =====
+    add_action(
+        "wp_ajax_database_backup_ajax_zipfile",
+        "database_backup_ajax_zipfile"
+    );
+    add_action(
+        "wp_ajax_database_backup_ajax_download",
+        "database_backup_ajax_download"
+    );
+    add_action(
+        "wp_ajax_database_backup_ajax_delete",
+        "database_backup_ajax_delete"
+    );
+
+===== trunk/database-backup.php:245-293 =====
+function database_backup_ajax_delete()
+{
+    // Check for valid AJAX request and nonce verification
+    // const nonce = $('#backupdatabase_manage_nonce').val();
+    //$nonce =  wp_create_nonce('backupdatabase_manage');  
+    //_wpnonce
+
+
+    if (!isset($_POST["_wpnonce"]) || !wp_verify_nonce(sanitize_text_field($_POST["_wpnonce"]), 'backupdatabase_manage')) {
+        error_log($_POST["_wpnonce"]);
+        wp_die('failed nonce! (2)');
+    }
+
+    if (!current_user_can('manage_options')) {
+        wp_die('You do not have permission to access this page.');
+    }
+
+
+
+    $file = sanitize_text_field($_POST["database_backup_file"]);
+    $filepath = DATABASE_BACKUP_PLACE . "/" . $file;
+
+
+
+    if (strpos($filepath, '/database-backups-place/') === false) {
+
+        wp_die('Wrong Place!');
+    }
+
+
+    $extensao = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+    $extensoes_permitidas = ['sql', 'gz'];
+
+    if (!in_array($extensao, $extensoes_permitidas)) {
+        wp_die('Wrong File!');
+    }
+
+
+
+    if (unlink($filepath)) {
+        // Handle successful deletion (e.g., echo success message)
+        wp_die('ok');
+    } else {
+        // Handle deletion failure (e.g., echo error message)
+        wp_die('Fail to delete');
+    }
+
+    wp_die(); // Ensure script execution ends here
+}
+
+===== trunk/functions/dobackup.php:1-5 =====
+<?php
+
+/**
+ * @ Author: Bill Minozzi
+ * @ Copyright: 2022 www.BillMinozzi.com
+
+===== trunk/functions/dobackup.php:13-47 =====
+//($_POST["_wpnonce"]
+
+
+//error_log($_POST["_wpnonce"]);
+if (!isset($_POST["_wpnonce"]) || !wp_verify_nonce(sanitize_text_field($_POST["_wpnonce"]), 'backupdatabase_manage')) {
+    wp_die('failed nonce! (1)');
+}
+
+
+if (!current_user_can('manage_options'))
+    die("notok");
+
+
+//error_log('linha 25');
+
+
+if (function_exists('set_time_limit')) {
+    @set_time_limit(15 * 60);
+}
+if (function_exists('ini_set')) {
+    @ini_set('memory_limit', '128M');
+}
+/*
+global $database_backup_host;
+global $database_backup_name;
+global $database_backup_user;
+global $database_backup_password;
+*/
+//global $database_backup_path;
+
+
+/*
+if (isset($_POST['database_backup_host'])) {
+    $database_backup_host =  sanitize_text_field($_POST['database_backup_host']);
+}
+
+===== trunk/functions/dobackup.php:55-155 =====
+    $database_backup_password =  sanitize_text_field($_POST['database_backup_password']);
+}
+
+
+if (isset($_POST['database_backup_path'])) {
+    $database_backup_path =  sanitize_text_field($_POST['database_backup_path']);
+}
+*/
+
+//die(var_export($database_backup_path));
+
+$start_time = microtime(true);
+// $sql_filename = 'db_bup'.'-'.strval(time()). strval(rand(11111,99999)).'.sql';
+$sql_filename = 'db_bup-' . strval(time()) . strval(rand(11111, 99999)) . '.sql';
+// $filepath = $database_backup_path.'backups/' . $sql_filename;
+$filepath = DATABASE_BACKUP_PLACE . '/' . $sql_filename;
+// $filepath = DATABASE_BACKUP_PLACE . '/' . $sql_filename;
+
+
+//die(var_export($filepath));
+
+if (! database_backup_mysqldump($filepath))
+    die("notok");
+else
+    die("ok");
+
+function database_backup_mysqldump($sql_filename)
+{
+
+    /*
+                global $database_backup_host;
+                global $database_backup_name;
+                global $database_backup_user;
+                global $database_backup_password;
+                */
+    //global $database_backup_path;
+
+    $mysqldump_method = 'mysqldump';
+    $host = explode(':', DB_HOST);
+    $host = reset($host);
+    // $port = strpos($database_backup_host, ':') ? end(explode(':', DB_HOST)) : '';
+    // Path to the mysqldump executable.
+    $cmd =  database_backup_get_mysqldump_command_path();
+    if (!$cmd) {
+        echo '<h3>Fail to get mysqldump command path on your server!</h3>';
+        return;
+    } else
+        $cmd = escapeshellarg($cmd);
+
+    // Simple insert - Bill 2023 
+    $cmd .= ' --skip-extended-insert';
+
+    // don't want to create a new DB.
+    $cmd .= ' --no-create-db';
+
+    // Allow lock-tables to be overridden.
+    if (! defined('WPDB_MYSQLDUMP_SINGLE_TRANSACTION') || WPDB_MYSQLDUMP_SINGLE_TRANSACTION !== false) {
+        $cmd .= ' --single-transaction';
+    }
+    // binary data is exported properly.
+    $cmd .= ' --hex-blob';
+    // Username.
+    $cmd .= ' -u ' . escapeshellarg(DB_USER);
+    // Don't pass the password if it's blank.
+    //if ($database_backup_password) {
+    $cmd .= ' -p' . escapeshellarg(DB_PASSWORD);
+    //}
+    // Set up the host.
+    $cmd .= ' -h ' . escapeshellarg($host);
+    // The file we're saving.
+    $cmd .= ' -r ' . escapeshellarg($sql_filename);
+    // The database.
+    $cmd .= ' ' . escapeshellarg(DB_NAME);
+    // Pipe STDERR to STDOUT.
+    $cmd .= ' 2>&1';
+    // Store any returned data if error.
+    try {
+        $stderr = shell_exec($cmd); // phpcs:ignore
+    } catch (Exception $e) {
+        error_log($e->getMessage());
+        // wp_die($e->getMessage());
+    }
+    // Skip the new password warning that is output in mysql > 5.6.
+    if (trim($stderr) === 'Warning: Using a password on the command line interface can be insecure.') {
+        $stderr = '';
+    }
+    if ($stderr) {
+        error_log($stderr);
+        //die($stderr);
+        //echo '<h3>'.esc_attr($stderr).'<h3>';
+        //echo 'For details, look your error log file.';
+        //echo '<br>';
+        return false;
+    }
+    return true;
+}
+function database_backup_get_mysqldump_command_path()
+{
+    // Array with possible mysqldump locations.
+    $mysqldump_locations = array(
+        '/usr/local/bin/mysqldump',
+
+===== trunk/functions/dobackup.php:170-178 =====
+    );
+    $mysqldump_command_path = false;
+    // Find the one which works.
+    foreach ($mysqldump_locations as $location) {
+        if (is_executable($location)) {
+            $mysqldump_command_path =  $location;
+        }
+    }
+    return $mysqldump_command_path;

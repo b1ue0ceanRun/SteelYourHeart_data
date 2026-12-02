@@ -1,0 +1,284 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/objects/users.json.php b/objects/users.json.php
+--- a/objects/users.json.php
++++ b/objects/users.json.php
+@@ -6,20 +6,34 @@
+ }
+ require_once $global['systemRootPath'] . 'videos/configuration.php';
+ require_once $global['systemRootPath'] . 'objects/user.php';
+-$global['showChannelPhotoOnVideoItem'] = 1; 
++$global['showChannelPhotoOnVideoItem'] = 1;
+ $global['showChannelNameOnVideoItem'] = 1;
+ header('Content-Type: application/json');
+ session_write_close();
+-$canAdminUsers = canAdminUsers(); 
++$canAdminUsers = canAdminUsers();
+ if (empty($_POST['current'])) {
+     $_POST['current'] = 1;
+ }
+ if (empty($_REQUEST['rowCount'])) {
+     $_REQUEST['rowCount'] = 10;
+ }
++// Cap rowCount for callers without user-search permissions to prevent
++// bulk harvesting of the full account list in a single request.
++if (!canSearchUsers()) {
++    $_REQUEST['rowCount'] = min($_REQUEST['rowCount'], 100);
++}
+ if (!empty($_REQUEST['users_id'])) {
+     //echo __LINE__, PHP_EOL;
+-    $user = User::getUserFromID($_REQUEST['users_id']);
++    $requestedId = $_REQUEST['users_id'];
++    // Only admins/search-capable users, or a logged-in user fetching their own
++    // record, may use this path. Without this gate the endpoint is a sequential-ID
++    // existence oracle: unauthenticated callers can enumerate every account by ID.
++    if (!canSearchUsers() && (!User::isLogged() || $requestedId !== User::getId())) {
++        header('HTTP/1.1 403 Forbidden');
++        echo json_encode(['error' => 'forbidden', 'current' => 1, 'rowCount' => 0, 'total' => 0, 'rows' => []]);
++        exit;
++    }
++    $user = User::getUserFromID($requestedId);
+     if (!empty($user)) {
+         $users = [$user];
+         $total = 1;
+@@ -44,12 +58,15 @@
+             } else {
+                 $isCompany = 1;
+             }
+-            $ignoreAdmin = true;
++            // Do NOT set $ignoreAdmin = true here. Doing so allows any unauthenticated
++            // caller to bypass the admin-only guard inside User::getAllUsers() by
++            // simply submitting isCompany=0/1. The $ignoreAdmin flag is already
++            // correctly set by canSearchUsers() above; honour that value.
+         }
+     }
+     if (isset($_REQUEST['canUpload'])) {
+         $canUpload = intval($_REQUEST['canUpload']);
+-    }    
++    }
+     $users = User::getAllUsers($ignoreAdmin, ['name', 'email', 'user', 'channelName', 'about'], @$_GET['status'], $isAdmin, $isCompany);
+     $total = User::getTotalUsers($ignoreAdmin, @$_GET['status'], $isAdmin, $isCompany);
+ } else {
+@@ -76,7 +93,7 @@
+             $u = $value;
+         }
+         if(!empty($u['usageInBytes'])){
+-            $u['usageTxt'] = humanFileSize($u['usageInBytes']);            
++            $u['usageTxt'] = humanFileSize($u['usageInBytes']);
+         }else{
+             $u['usageInBytes'] = 0;
+             $u['usageTxt'] = '0 bytes';
+
+===== objects/mention.json.php:1-28 =====
+<?php
+global $global, $config;
+if (!isset($global['systemRootPath'])) {
+    require_once '../videos/configuration.php';
+}
+require_once $global['systemRootPath'] . 'videos/configuration.php';
+require_once $global['systemRootPath'] . 'objects/user.php';
+header('Content-Type: application/json');
+
+$_POST['current'] = 1;
+$_REQUEST['rowCount'] = 10;
+
+$response = [];
+
+if(preg_match('/^@/', $_REQUEST['term'])){
+    $_GET['searchPhrase'] = xss_esc(substr($_REQUEST['term'], 1));
+    $ignoreAdmin = true;
+    $users = User::getAllUsers($ignoreAdmin, ['name', 'email', 'user', 'channelName'], 'a');
+    foreach ($users as $key => $value) {
+        $response[] = [
+            'id'=>$value['id'],
+            'value'=>$value['identification'],
+            'label'=>Video::getCreatorHTML($value['id'], '', true, true)
+            ];
+    }
+}
+
+echo json_encode($response);
+
+===== objects/user.php:2315-2380 =====
+    public static function getAllUsers($ignoreAdmin = false, $searchFields = ['name', 'email', 'user', 'channelName', 'about'], $status = "", $isAdmin = null, $isCompany = null, $canUpload = null)
+    {
+        if (!Permissions::canAdminUsers() && !$ignoreAdmin) {
+            _error_log('You are not admin and cannot list all users');
+            //echo __LINE__;
+            return false;
+        }
+        //will receive
+        //current=1&rowCount=10&sort[sender]=asc&searchPhrase=
+        global $global;
+        $sql = "SELECT * ";
+
+        if (!empty($_REQUEST['getUsage'])) {
+            $sql .= ", (SELECT sum(filesize) as total FROM videos WHERE filesize > 0 AND (users_id = u.id)) as usageInBytes";
+        }
+
+        $sql .= " FROM users u WHERE 1=1 ";
+        if (!empty($status)) {
+            if (strtolower($status) === 'i') {
+                $sql .= " AND status = 'i' ";
+            } else {
+                $sql .= " AND status = 'a' ";
+            }
+        }
+        if (isset($isAdmin)) {
+            if (empty($isAdmin)) {
+                $sql .= " AND isAdmin = 0 ";
+            } else {
+                $sql .= " AND isAdmin = 1 ";
+            }
+        }
+        if (isset($canUpload)) {
+            if (empty($canUpload)) {
+                $sql .= " AND canUpload = 0 ";
+            } else {
+                $sql .= " AND canUpload = 1 ";
+            }
+        }
+        if (isset($isCompany)) {
+            if (!empty($isCompany) && $isCompany == self::$is_company_status_ISACOMPANY || $isCompany == self::$is_company_status_WAITINGAPPROVAL) {
+                $sql .= " AND is_company = $isCompany ";
+            } else {
+                $sql .= " AND (is_company = 0 OR is_company IS NULL) ";
+            }
+        }
+        $sql .= BootGrid::getSqlFromPost($searchFields);
+        //var_dump($isCompany, $sql);exit;
+        $user = [];
+        require_once $global['systemRootPath'] . 'objects/userGroups.php';
+        $res = sqlDAL::readSql($sql . ";");
+        $downloadedArray = sqlDAL::fetchAllAssoc($res);
+        sqlDAL::close($res);
+        if ($res !== false) {
+            foreach ($downloadedArray as $row) {
+                $row['creator'] = Video::getCreatorHTML($row['id'], '', true, true);
+                $row = self::getUserInfoFromRow($row);
+                $row = cleanUpRowFromDatabase($row);
+                $user[] = $row;
+            }
+        } else {
+            $user = false;
+            //die($sql . '\nError : (' . $global['mysqli']->errno . ') ' . $global['mysqli']->error);
+        }
+
+        return $user;
+    }
+
+===== objects/users.json.php:1-114 =====
+<?php
+
+global $global, $config;
+if (!isset($global['systemRootPath'])) {
+    require_once '../videos/configuration.php';
+}
+require_once $global['systemRootPath'] . 'videos/configuration.php';
+require_once $global['systemRootPath'] . 'objects/user.php';
+$global['showChannelPhotoOnVideoItem'] = 1;
+$global['showChannelNameOnVideoItem'] = 1;
+header('Content-Type: application/json');
+session_write_close();
+$canAdminUsers = canAdminUsers();
+if (empty($_POST['current'])) {
+    $_POST['current'] = 1;
+}
+if (empty($_REQUEST['rowCount'])) {
+    $_REQUEST['rowCount'] = 10;
+}
+// Cap rowCount for callers without user-search permissions to prevent
+// bulk harvesting of the full account list in a single request.
+if (!canSearchUsers()) {
+    $_REQUEST['rowCount'] = min($_REQUEST['rowCount'], 100);
+}
+if (!empty($_REQUEST['users_id'])) {
+    //echo __LINE__, PHP_EOL;
+    $requestedId = $_REQUEST['users_id'];
+    // Only admins/search-capable users, or a logged-in user fetching their own
+    // record, may use this path. Without this gate the endpoint is a sequential-ID
+    // existence oracle: unauthenticated callers can enumerate every account by ID.
+    if (!canSearchUsers() && (!User::isLogged() || $requestedId !== User::getId())) {
+        header('HTTP/1.1 403 Forbidden');
+        echo json_encode(['error' => 'forbidden', 'current' => 1, 'rowCount' => 0, 'total' => 0, 'rows' => []]);
+        exit;
+    }
+    $user = User::getUserFromID($requestedId);
+    if (!empty($user)) {
+        $users = [$user];
+        $total = 1;
+    } else {
+        $users = [];
+        $total = 0;
+    }
+} else if (empty($_REQUEST['user_groups_id'])) {
+    //echo __LINE__, PHP_EOL;
+    $isAdmin = null;
+    $isCompany = null;
+    $canUpload = null;
+    $ignoreAdmin = canSearchUsers() ? true : false;
+    if (isset($_REQUEST['isAdmin'])) {
+        $isAdmin = 1;
+    }
+    if (isset($_REQUEST['isCompany'])) {
+        $isCompany = intval($_REQUEST['isCompany']);
+        if (!$canAdminUsers) {
+            if (User::isACompany()) {
+                $isCompany = 0;
+            } else {
+                $isCompany = 1;
+            }
+            // Do NOT set $ignoreAdmin = true here. Doing so allows any unauthenticated
+            // caller to bypass the admin-only guard inside User::getAllUsers() by
+            // simply submitting isCompany=0/1. The $ignoreAdmin flag is already
+            // correctly set by canSearchUsers() above; honour that value.
+        }
+    }
+    if (isset($_REQUEST['canUpload'])) {
+        $canUpload = intval($_REQUEST['canUpload']);
+    }
+    $users = User::getAllUsers($ignoreAdmin, ['name', 'email', 'user', 'channelName', 'about'], @$_GET['status'], $isAdmin, $isCompany);
+    $total = User::getTotalUsers($ignoreAdmin, @$_GET['status'], $isAdmin, $isCompany);
+} else {
+    //echo __LINE__, PHP_EOL;
+    $users = User::getAllUsersFromUsergroup($_REQUEST['user_groups_id'], canSearchUsers() ? true : false, ['name', 'email', 'user', 'channelName', 'about'], @$_GET['status']);
+    $total = User::getTotalUsersFromUsergroup($_REQUEST['user_groups_id'], canSearchUsers() ? true : false, @$_GET['status']);
+}
+//var_dump($user);exit;
+//echo examineJSONError($users);exit;
+if (empty($users)) {
+    $json = '[]';
+    $total = 0;
+} else {
+    foreach ($users as $key => $value) {
+        if(!$canAdminUsers){
+            $u = [];
+            $u['id'] = $value['id'];
+            //$u['user'] = $user['user'];
+            $u['identification'] = $value['identification'];
+            $u['photo'] = $value['photo'];
+            $u['background'] = $value['background'];
+            $u['status'] = $value['status'];
+        }else{
+            $u = $value;
+        }
+        if(!empty($u['usageInBytes'])){
+            $u['usageTxt'] = humanFileSize($u['usageInBytes']);
+        }else{
+            $u['usageInBytes'] = 0;
+            $u['usageTxt'] = '0 bytes';
+        }
+        if(empty($u['creator'])){
+            $u['creator'] = Video::getCreatorHTML($u['id'], '', true, true);
+        }
+        if(empty($u['photo'])){
+            $u['photo'] = User::getPhoto($u['id']);
+        }
+        $users[$key] = $u;
+    }
+
+    $json = _json_encode($users);
+}
+//var_dump($users, $json);
+
+echo '{  "current": ' . $_POST['current'] . ',"rowCount": ' . $_REQUEST['rowCount'] . ', "total": ' . $total . ', "rows":' . $json . '}';

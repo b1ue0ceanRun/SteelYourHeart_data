@@ -1,0 +1,119 @@
+The following is a fix for an information disclosure vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable information disclosure vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py b/shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py
+--- a/shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py
++++ b/shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py
+@@ -344,14 +344,18 @@ def _redact_all(
+     def _redact(
+         self, item: Redactable, name: str | None, depth: int, max_depth: int, replacement: str = "***"
+     ) -> Redacted:
+-        # Avoid spending too much effort on redacting on deeply nested
+-        # structures. This also avoid infinite recursion if a structure has
+-        # reference to self.
+-        if depth > max_depth:
+-            return item
+         try:
++            # Key-name-based redaction is unbounded by depth — sensitive keys
++            # must fail closed at any nesting level. The depth cutoff below is
++            # only used to bound the work of pattern-based string masking and
++            # to terminate recursion through self-referential iterables.
+             if name and self.should_hide_value_for_key(name):
+                 return self._redact_all(item, depth, max_depth, replacement=replacement)
++            # Always walk dicts so deeper sensitive keys are still caught;
++            # JSON-loaded payloads cannot be self-referential, and any
++            # in-memory cycle hits Python's own recursion limit and is caught
++            # by the except clause below (which fails closed via
++            # "<redaction-failed>").
+             if isinstance(item, dict):
+                 to_return = {
+                     dict_key: self._redact(
+@@ -360,6 +364,10 @@ def _redact(
+                     for dict_key, subval in item.items()
+                 }
+                 return to_return
++            # Avoid spending too much effort on pattern-based masking of
++            # deeply nested non-dict structures.
++            if depth > max_depth:
++                return item
+             if isinstance(item, Enum):
+                 return self._redact(
+                     item=item.value, name=name, depth=depth, max_depth=max_depth, replacement=replacement
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:344-420 =====
+    def _redact(
+        self, item: Redactable, name: str | None, depth: int, max_depth: int, replacement: str = "***"
+    ) -> Redacted:
+        try:
+            # Key-name-based redaction is unbounded by depth — sensitive keys
+            # must fail closed at any nesting level. The depth cutoff below is
+            # only used to bound the work of pattern-based string masking and
+            # to terminate recursion through self-referential iterables.
+            if name and self.should_hide_value_for_key(name):
+                return self._redact_all(item, depth, max_depth, replacement=replacement)
+            # Always walk dicts so deeper sensitive keys are still caught;
+            # JSON-loaded payloads cannot be self-referential, and any
+            # in-memory cycle hits Python's own recursion limit and is caught
+            # by the except clause below (which fails closed via
+            # "<redaction-failed>").
+            if isinstance(item, dict):
+                to_return = {
+                    dict_key: self._redact(
+                        subval, name=dict_key, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for dict_key, subval in item.items()
+                }
+                return to_return
+            # Avoid spending too much effort on pattern-based masking of
+            # deeply nested non-dict structures.
+            if depth > max_depth:
+                return item
+            if isinstance(item, Enum):
+                return self._redact(
+                    item=item.value, name=name, depth=depth, max_depth=max_depth, replacement=replacement
+                )
+            if _is_v1_env_var(item):
+                tmp = item.to_dict()
+                if self.should_hide_value_for_key(tmp.get("name", "")) and "value" in tmp:
+                    tmp["value"] = replacement
+                else:
+                    return self._redact(
+                        item=tmp, name=name, depth=depth, max_depth=max_depth, replacement=replacement
+                    )
+                return tmp
+            if isinstance(item, str):
+                if self.replacer:
+                    # We can't replace specific values, but the key-based redacting
+                    # can still happen, so we can't short-circuit, we need to walk
+                    # the structure.
+                    return self.replacer.sub(replacement, str(item))
+                return item
+            if isinstance(item, (tuple, set)):
+                # Turn set in to tuple!
+                return tuple(
+                    self._redact(
+                        subval, name=None, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for subval in item
+                )
+            if isinstance(item, list):
+                return [
+                    self._redact(
+                        subval, name=None, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for subval in item
+                ]
+            return item
+        # I think this should never happen, but it does not hurt to leave it just in case
+        # Well. It happened (see https://github.com/apache/airflow/issues/19816#issuecomment-983311373)
+        # but it caused infinite recursion, to avoid this we mark the log as already filtered.
+        except Exception as exc:
+            log.warning(
+                "Unable to redact value of type %s, please report this via "
+                "<https://github.com/apache/airflow/issues>. Error was: %s: %s",
+                type(item),
+                type(exc).__name__,
+                exc,
+                extra={self.ALREADY_FILTERED_FLAG: True},
+            )
+            # Rather than expose sensitive info, lets play it safe
+            return "<redaction-failed>"

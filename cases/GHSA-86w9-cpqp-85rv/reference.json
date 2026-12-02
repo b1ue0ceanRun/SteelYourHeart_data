@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-86w9-cpqp-85rv",
+  "summary": "The first patch only checks that the outer DigestInfo SEQUENCE has 2 elements and that PS is at least 8 bytes. The nested AlgorithmIdentifier and how each element is encoded are still unchecked. The second patch re-encodes the DigestInfo canonically and compares bytes, which closes these gaps.",
+  "bypass_reasons": [
+    {
+      "check": "lib/rsa.js, key.verify (RSASSA-PKCS1-V1_5 scheme verify): after the first patch, the only structural check is `obj.value.length !== 2` on the outer DigestInfo SEQUENCE. asn1.validate with digestInfoValidator still accepts extra elements inside the nested DigestAlgorithm SEQUENCE, and nothing counts them.",
+      "bypass": "With an e=3 key, the attacker builds an EM that meets the new 8-byte padding minimum and puts the garbage inside the AlgorithmIdentifier: 0001 ff*8 00 30 81f2 30 81cd <OID sha256> 0500 04 81bd <189 attacker bytes> 0420 <sha256(m)>. The outer SEQUENCE still has exactly 2 elements, all bytes are parsed, and the validator captures the OID and digest while ignoring the extra OCTET STRING. The 189 free bytes are enough for a cube-root (Bleichenbacher) forgery, so key.verify returns true for an arbitrary message without the private key.",
+      "fixed_by": "lib/rsa.js: the second patch adds a `_encodeDigestInfo(oid, digest, withParameters)` helper. In key.verify it builds the canonical DER DigestInfo from the captured OID and digest, once with NULL parameters and once without. It throws 'ASN.1 object does not contain a valid RSASSA-PKCS1-v1_5 DigestInfo value.' unless the decoded bytes `d` start with one of them byte-for-byte. Any extra nested element now fails the check."
+    },
+    {
+      "check": "lib/rsa.js, key.verify (RSASSA-PKCS1-V1_5): the BER parser and digestInfoValidator still accept non-canonical DigestInfo encodings that the first patch's outer-count check does not catch. Examples: NULL parameters with content, non-NULL or constructed parameters, non-minimal (long-form) lengths, padded or non-canonical OID encodings, and indefinite-length encoding.",
+      "bypass": "The outer SEQUENCE still has 2 elements, but attacker bytes go inside the parameters field, for example NULL with content (05 xx <garbage>) or another type the optional validator entry skips. Long-form lengths and padded OID subidentifiers also give extra freedom. These encodings pass validation and the digest comparison, which leaves room for low-exponent forgery.",
+      "fixed_by": "lib/rsa.js, key.verify: the same canonical re-encode and byte comparison means only the exact minimal DER DigestInfo, with an empty NULL or no parameters, is accepted. The new unit tests in tests/unit/rsa.js ('canonical DigestInfo checks') reject each of these variants."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vvf7-6rmr-m29q",
+  "summary": "The first patch blocked only the exact path /debug/pprof/cmdline on Alpha. expvar's /debug/vars on http.DefaultServeMux still returns os.Args, which includes the admin token. The second patch moves the filter into x.SanitizedDefaultServeMux, which also serves a /debug/vars response without cmdline. The same filter is applied to the bulk, live and debug tools, but those tools don't carry the Alpha admin token, so they are not listed as gaps. The DQL injection checks in edgraph are unrelated. Zero still passes nil and serves the default mux unfiltered after both patches, so the second patch does not close that.",
+  "bypass_reasons": [
+    {
+      "check": "dgraph/cmd/alpha/run.go, setupServer: the inline serverHandler only rejects r.URL.Path == \"/debug/pprof/cmdline\" and sends every other request to http.DefaultServeMux",
+      "bypass": "An unauthenticated GET /debug/vars reaches the expvar handler that importing expvar (x/metrics.go) registers on http.DefaultServeMux. Its JSON includes \"cmdline\" (os.Args), which holds --security \"token=...\". The attacker sends the leaked token in X-Dgraph-AuthToken and gets past the admin token check (adminAuthHandler / admin.go) to admin-only endpoints such as /admin/config/cache_mb.",
+      "fixed_by": "x/server.go adds SanitizedDefaultServeMux(), which still 404s /debug/pprof/cmdline and sends /debug/vars to filteredExpvarHandler. That handler loops over expvar.Do and skips the \"cmdline\" key. dgraph/cmd/alpha/run.go setupServer now uses serverHandler := x.SanitizedDefaultServeMux()."
+    }
+  ]
+}

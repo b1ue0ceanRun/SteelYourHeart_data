@@ -1,0 +1,970 @@
+The following is a fix for a server-side request forgery (SSRF) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable server-side request forgery (SSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/packages/components/nodes/chains/ApiChain/postCore.ts b/packages/components/nodes/chains/ApiChain/postCore.ts
+--- a/packages/components/nodes/chains/ApiChain/postCore.ts
++++ b/packages/components/nodes/chains/ApiChain/postCore.ts
+@@ -1,9 +1,9 @@
+-import { BaseLanguageModel } from '@langchain/core/language_models/base'
+ import { CallbackManagerForChainRun } from '@langchain/core/callbacks/manager'
+-import { BaseChain, ChainInputs, LLMChain, SerializedAPIChain } from 'langchain/chains'
++import { BaseLanguageModel } from '@langchain/core/language_models/base'
+ import { BasePromptTemplate, PromptTemplate } from '@langchain/core/prompts'
+ import { ChainValues } from '@langchain/core/utils/types'
+-import fetch from 'node-fetch'
++import { BaseChain, ChainInputs, LLMChain, SerializedAPIChain } from 'langchain/chains'
++import { secureFetch } from '../../../src'
+ 
+ export const API_URL_RAW_PROMPT_TEMPLATE = `You are given the below API Documentation:
+ {api_docs}
+@@ -92,22 +92,7 @@ async
+ 
+             const { url, data } = JSON.parse(api_url_body)
+ 
+-            // Validate request is not to internal/private networks
+-            const urlObj = new URL(url)
+-            const hostname = urlObj.hostname
+-
+-            if (
+-                hostname === 'localhost' ||
+-                hostname === '127.0.0.1' ||
+-                hostname.startsWith('192.168.') ||
+-                hostname.startsWith('10.') ||
+-                hostname.startsWith('172.16.') ||
+-                hostname.includes('internal')
+-            ) {
+-                throw new Error('Access to internal networks is not allowed')
+-            }
+-
+-            const res = await fetch(url, {
++            const res = await secureFetch(url, {
+                 method: 'POST',
+                 headers: this.headers,
+                 body: JSON.stringify(data)
+diff --git a/packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts b/packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts
+--- a/packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts
++++ b/packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts
+@@ -1,10 +1,9 @@
+-import { INode, INodeParams, INodeData, ICommonObject } from '../../../src/Interface'
+-import { getBaseClasses } from '../../../src/utils'
+ import { Tool } from '@langchain/core/tools'
+-import fetch from 'node-fetch'
+ import * as cheerio from 'cheerio'
+ import { URL } from 'url'
+-import { xmlScrape } from '../../../src/utils'
++import { secureFetch } from '../../../src'
++import { ICommonObject, INode, INodeData, INodeParams } from '../../../src/Interface'
++import { getBaseClasses, xmlScrape } from '../../../src/utils'
+ 
+ interface ScrapedPageData {
+     url: string
+@@ -60,7 +59,7 @@     constructor(maxDepth: number = 1, maxPages: number | null = 10, timeoutMs: n
+ 
+     private async scrapeSingleUrl(url: string): Promise<Omit<ScrapedPageData, 'url'> & { foundLinks: string[] }> {
+         try {
+-            const response = await fetch(url, { timeout: this.timeoutMs, redirect: 'follow', follow: 5 })
++            const response = await secureFetch(url, { timeout: this.timeoutMs, redirect: 'follow', follow: 5 })
+             if (!response.ok) {
+                 const errorText = await response.text()
+                 return {
+diff --git a/packages/components/src/httpSecurity.ts b/packages/components/src/httpSecurity.ts
+--- a/packages/components/src/httpSecurity.ts
++++ b/packages/components/src/httpSecurity.ts
+@@ -2,6 +2,8 @@
+ import dns from 'dns/promises'
+ import axios, { AxiosRequestConfig, AxiosResponse } from 'axios'
+ import fetch, { RequestInit, Response } from 'node-fetch'
++import http from 'http'
++import https from 'https'
+ 
+ /**
+  * Checks if an IP address is in the deny list
+@@ -62,96 +64,58 @@ async
+  */
+ export async function secureAxiosRequest(config: AxiosRequestConfig, maxRedirects: number = 5): Promise<AxiosResponse> {
+     let currentUrl = config.url
+-    let redirectCount = 0
+-    let currentConfig = { ...config, maxRedirects: 0 } // Disable automatic redirects
+-
+-    // Validate the initial URL
+-    if (currentUrl) {
+-        await checkDenyList(currentUrl)
++    if (!currentUrl) {
++        throw new Error('secureAxiosRequest: url is required')
+     }
+ 
+-    while (redirectCount <= maxRedirects) {
+-        try {
+-            // Update the URL in config for subsequent requests
+-            currentConfig.url = currentUrl
+-
+-            const response = await axios(currentConfig)
+-
+-            // If it's a successful response (not a redirect), return it
+-            if (response.status < 300 || response.status >= 400) {
+-                return response
+-            }
+-
+-            // Handle redirect
+-            const location = response.headers.location
+-            if (!location) {
+-                // No location header, but it's a redirect status - return the response
+-                return response
+-            }
+-
+-            redirectCount++
++    let redirects = 0
++    let currentConfig = { ...config, maxRedirects: 0 } // Disable automatic redirects
+ 
+-            if (redirectCount > maxRedirects) {
+-                throw new Error('Too many redirects')
++    while (redirects <= maxRedirects) {
++        const target = await resolveAndValidate(currentUrl)
++        const agent = createPinnedAgent(target)
++
++        currentConfig = {
++            ...currentConfig,
++            url: currentUrl,
++            ...(target.protocol === 'http' ? { httpAgent: agent } : { httpsAgent: agent }),
++            headers: {
++                ...currentConfig.headers,
++                Host: target.hostname
+             }
++        }
+ 
+-            // Resolve the redirect URL (handle relative URLs)
+-            const redirectUrl = new URL(location, currentUrl).toString()
+-
+-            // Validate the redirect URL against the deny list
+-            await checkDenyList(redirectUrl)
++        const response = await axios(currentConfig)
+ 
+-            // Update current URL for next iteration
+-            currentUrl = redirectUrl
++        // If it's a successful response (not a redirect), return it
++        if (response.status < 300 || response.status >= 400) {
++            return response
++        }
+ 
+-            // For redirects, we only need to preserve certain headers and change method if needed
+-            if (response.status === 301 || response.status === 302 || response.status === 303) {
+-                // For 303, or when redirecting POST requests, change to GET
+-                if (
+-                    response.status === 303 ||
+-                    (currentConfig.method && ['POST', 'PUT', 'PATCH'].includes(currentConfig.method.toUpperCase()))
+-                ) {
+-                    currentConfig.method = 'GET'
+-                    delete currentConfig.data
+-                }
+-            }
+-        } catch (error) {
+-            // If it's not a redirect-related error from axios, propagate it
+-            if (error.response && error.response.status >= 300 && error.response.status < 400) {
+-                // This is a redirect response that axios couldn't handle automatically
+-                // Continue with our manual redirect handling
+-                const response = error.response
+-                const location = response.headers.location
+-
+-                if (!location) {
+-                    return response
+-                }
++        // Handle redirect
++        const location = response.headers.location
++        if (!location) {
++            // No location header, but it's a redirect status - return the response
++            return response
++        }
+ 
+-                redirectCount++
++        redirects++
++        if (redirects > maxRedirects) {
++            throw new Error('Too many redirects')
++        }
+ 
+-                if (redirectCount > maxRedirects) {
+-                    throw new Error('Too many redirects')
+-                }
++        currentUrl = new URL(location, currentUrl).toString()
+ 
+-                const redirectUrl = new URL(location, currentUrl).toString()
+-                await checkDenyList(redirectUrl)
+-                currentUrl = redirectUrl
+-
+-                // Handle method changes for redirects
+-                if (response.status === 301 || response.status === 302 || response.status === 303) {
+-                    if (
+-                        response.status === 303 ||
+-                        (currentConfig.method && ['POST', 'PUT', 'PATCH'].includes(currentConfig.method.toUpperCase()))
+-                    ) {
+-                        currentConfig.method = 'GET'
+-                        delete currentConfig.data
+-                    }
+-                }
+-                continue
++        // For redirects, we only need to preserve certain headers and change method if needed
++        if (response.status === 301 || response.status === 302 || response.status === 303) {
++            // For 303, or when redirecting POST requests, change to GET
++            if (
++                response.status === 303 ||
++                (currentConfig.method && ['POST', 'PUT', 'PATCH'].includes(currentConfig.method.toUpperCase()))
++            ) {
++                currentConfig.method = 'GET'
++                delete currentConfig.data
+             }
+-
+-            // For other errors, re-throw
+-            throw error
+         }
+     }
+ 
+@@ -171,11 +135,11 @@ async
+     let redirectCount = 0
+     let currentInit = { ...init, redirect: 'manual' as const } // Disable automatic redirects
+ 
+-    // Validate the initial URL
+-    await checkDenyList(currentUrl)
+-
+     while (redirectCount <= maxRedirects) {
+-        const response = await fetch(currentUrl, currentInit)
++        const resolved = await resolveAndValidate(currentUrl)
++        const agent = createPinnedAgent(resolved)
++
++        const response = await fetch(currentUrl, { ...currentInit, agent: () => agent })
+ 
+         // If it's a successful response (not a redirect), return it
+         if (response.status < 300 || response.status >= 400) {
+@@ -196,13 +160,7 @@ async
+         }
+ 
+         // Resolve the redirect URL (handle relative URLs)
+-        const redirectUrl = new URL(location, currentUrl).toString()
+-
+-        // Validate the redirect URL against the deny list
+-        await checkDenyList(redirectUrl)
+-
+-        // Update current URL for next iteration
+-        currentUrl = redirectUrl
++        currentUrl = new URL(location, currentUrl).toString()
+ 
+         // Handle method changes for redirects according to HTTP specs
+         if (response.status === 301 || response.status === 302 || response.status === 303) {
+@@ -219,3 +177,62 @@ async
+ 
+     throw new Error('Too many redirects')
+ }
++
++type ResolvedTarget = {
++    hostname: string
++    ip: string
++    family: 4 | 6
++    protocol: 'http' | 'https'
++}
++
++async function resolveAndValidate(url: string): Promise<ResolvedTarget> {
++    const denyListString = process.env.HTTP_DENY_LIST
++    const denyList = denyListString ? denyListString.split(',').map((s) => s.trim()) : null
++
++    const u = new URL(url)
++    const hostname = u.hostname
++    const protocol: 'http' | 'https' = u.protocol === 'https:' ? 'https' : 'http'
++
++    if (ipaddr.isValid(hostname)) {
++        if (denyList) {
++            isDeniedIP(hostname, denyList)
++        }
++
++        return {
++            hostname,
++            ip: hostname,
++            family: hostname.includes(':') ? 6 : 4,
++            protocol
++        }
++    }
++
++    const records = await dns.lookup(hostname, { all: true })
++    if (records.length === 0) {
++        throw new Error(`DNS resolution failed for ${hostname}`)
++    }
++
++    if (denyList) {
++        for (const r of records) {
++            isDeniedIP(r.address, denyList)
++        }
++    }
++
++    const chosen = records.find((r) => r.family === 4) ?? records[0]
++
++    return {
++        hostname,
++        ip: chosen.address,
++        family: chosen.family as 4 | 6,
++        protocol
++    }
++}
++
++function createPinnedAgent(target: ResolvedTarget): http.Agent | https.Agent {
++    const Agent = target.protocol === 'https' ? https.Agent : http.Agent
++
++    return new Agent({
++        lookup: (_host, _opts, cb) => {
++            cb(null, target.ip, target.family)
++        }
++    })
++}
+
+===== packages/components/nodes/chains/ApiChain/postCore.ts:1-37 =====
+import { CallbackManagerForChainRun } from '@langchain/core/callbacks/manager'
+import { BaseLanguageModel } from '@langchain/core/language_models/base'
+import { BasePromptTemplate, PromptTemplate } from '@langchain/core/prompts'
+import { ChainValues } from '@langchain/core/utils/types'
+import { BaseChain, ChainInputs, LLMChain, SerializedAPIChain } from 'langchain/chains'
+import { secureFetch } from '../../../src'
+
+export const API_URL_RAW_PROMPT_TEMPLATE = `You are given the below API Documentation:
+{api_docs}
+Using this documentation, generate a json string with two keys: "url" and "data".
+The value of "url" should be a string, which is the API url to call for answering the user question.
+The value of "data" should be a dictionary of key-value pairs you want to POST to the url as a JSON body.
+Be careful to always use double quotes for strings in the json string.
+You should build the json string in order to get a response that is as short as possible, while still getting the necessary information to answer the question. Pay attention to deliberately exclude any unnecessary pieces of data in the API call.
+
+Question:{question}
+json string:`
+
+export const API_RESPONSE_RAW_PROMPT_TEMPLATE = `${API_URL_RAW_PROMPT_TEMPLATE} {api_url_body}
+
+Here is the response from the API:
+
+{api_response}
+
+Summarize this response to answer the original question.
+
+Summary:`
+
+const defaultApiUrlPrompt = new PromptTemplate({
+    inputVariables: ['api_docs', 'question'],
+    template: API_URL_RAW_PROMPT_TEMPLATE
+})
+
+const defaultApiResponsePrompt = new PromptTemplate({
+    inputVariables: ['api_docs', 'question', 'api_url_body', 'api_response'],
+    template: API_RESPONSE_RAW_PROMPT_TEMPLATE
+})
+
+===== packages/components/nodes/chains/ApiChain/postCore.ts:86-112 =====
+    /** @ignore */
+    async _call(values: ChainValues, runManager?: CallbackManagerForChainRun): Promise<ChainValues> {
+        try {
+            const question: string = values[this.inputKey]
+
+            const api_url_body = await this.apiRequestChain.predict({ question, api_docs: this.apiDocs }, runManager?.getChild())
+
+            const { url, data } = JSON.parse(api_url_body)
+
+            const res = await secureFetch(url, {
+                method: 'POST',
+                headers: this.headers,
+                body: JSON.stringify(data)
+            })
+
+            const api_response = await res.text()
+
+            const answer = await this.apiAnswerChain.predict(
+                { question, api_docs: this.apiDocs, api_url_body, api_response },
+                runManager?.getChild()
+            )
+
+            return { [this.outputKey]: answer }
+        } catch (error) {
+            return { [this.outputKey]: error }
+        }
+    }
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:1-10 =====
+import { load } from 'js-yaml'
+import { ICommonObject, INode, INodeData, INodeParams } from '../../../src/Interface'
+import { getFileFromStorage, getVars, IDatabaseEntity, IVariable } from '../../../src'
+import $RefParser from '@apidevtools/json-schema-ref-parser'
+import { z, ZodSchema, ZodTypeAny } from 'zod'
+import { defaultCode, DynamicStructuredTool, howToUseCode } from './core'
+import { DataSource } from 'typeorm'
+import fetch from 'node-fetch'
+
+class OpenAPIToolkit_Tools implements INode {
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:22-67 =====
+    constructor() {
+        this.label = 'OpenAPI Toolkit'
+        this.name = 'openAPIToolkit'
+        this.version = 2.1
+        this.type = 'OpenAPIToolkit'
+        this.icon = 'openapi.svg'
+        this.category = 'Tools'
+        this.description = 'Load OpenAPI specification, and converts each API endpoint to a tool'
+        this.inputs = [
+            {
+                label: 'Input Type',
+                name: 'inputType',
+                type: 'options',
+                options: [
+                    {
+                        label: 'Upload File',
+                        name: 'file'
+                    },
+                    {
+                        label: 'Provide Link',
+                        name: 'link'
+                    }
+                ],
+                default: 'file',
+                description: 'Choose how to provide the OpenAPI specification'
+            },
+            {
+                label: 'OpenAPI File',
+                name: 'openApiFile',
+                type: 'file',
+                fileType: '.yaml,.json',
+                description: 'Upload your OpenAPI specification file (YAML or JSON)',
+                show: {
+                    inputType: 'file'
+                }
+            },
+            {
+                label: 'OpenAPI Link',
+                name: 'openApiLink',
+                type: 'string',
+                placeholder: 'https://api.example.com/openapi.yaml or https://api.example.com/openapi.json',
+                description: 'Provide a link to your OpenAPI specification (YAML or JSON)',
+                show: {
+                    inputType: 'link'
+                }
+            },
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:124-130 =====
+    async init(nodeData: INodeData, _: string, options: ICommonObject): Promise<any> {
+        const toolReturnDirect = nodeData.inputs?.returnDirect as boolean
+        const inputType = nodeData.inputs?.inputType as string
+        const openApiFile = nodeData.inputs?.openApiFile as string
+        const openApiLink = nodeData.inputs?.openApiLink as string
+        const selectedServer = nodeData.inputs?.selectedServer as string
+        const customCode = nodeData.inputs?.customCode as string
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:182-198 =====
+    //@ts-ignore
+    loadMethods = {
+        listServers: async (nodeData: INodeData, options: ICommonObject) => {
+            try {
+                const inputType = nodeData.inputs?.inputType as string
+                const openApiFile = nodeData.inputs?.openApiFile as string
+                const openApiLink = nodeData.inputs?.openApiLink as string
+                const specData: any = await this.loadOpenApiSpec(
+                    {
+                        inputType,
+                        openApiFile,
+                        openApiLink
+                    },
+                    options
+                )
+                if (!specData) return []
+                const _data: any = await $RefParser.dereference(specData)
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:276-300 =====
+    private async loadOpenApiSpec(
+        args: {
+            inputType?: string
+            openApiFile?: string
+            openApiLink?: string
+        },
+        options: ICommonObject
+    ): Promise<any | null> {
+        const { inputType = 'file', openApiFile = '', openApiLink = '' } = args
+        try {
+            if (inputType === 'link' && openApiLink) {
+                const res = await fetch(openApiLink)
+                const text = await res.text()
+
+                // Auto-detect format from URL extension or content
+                const isJsonUrl = openApiLink.toLowerCase().includes('.json')
+                const isYamlUrl = openApiLink.toLowerCase().includes('.yaml') || openApiLink.toLowerCase().includes('.yml')
+
+                if (isJsonUrl) {
+                    return JSON.parse(text)
+                } else if (isYamlUrl) {
+                    return load(text)
+                } else {
+                    // Auto-detect format from content
+                    try {
+
+===== packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts:566-566 =====
+module.exports = { nodeClass: OpenAPIToolkit_Tools }
+
+===== packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts:1-9 =====
+import { Tool } from '@langchain/core/tools'
+import * as cheerio from 'cheerio'
+import { URL } from 'url'
+import { secureFetch } from '../../../src'
+import { ICommonObject, INode, INodeData, INodeParams } from '../../../src/Interface'
+import { getBaseClasses, xmlScrape } from '../../../src/utils'
+
+interface ScrapedPageData {
+    url: string
+
+===== packages/components/nodes/tools/WebScraperTool/WebScraperTool.ts:27-163 =====
+    constructor(maxDepth: number = 1, maxPages: number | null = 10, timeoutMs: number = 60000, useSitemap: boolean = false) {
+        super()
+
+        this.maxDepth = Math.max(1, maxDepth)
+        this.maxPages = maxPages !== null && maxPages > 0 ? maxPages : null
+        this.timeoutMs = timeoutMs > 0 ? timeoutMs : 60000
+        this.useSitemap = useSitemap
+        this.visitedUrls = new Set<string>()
+        this.scrapedPagesCount = 0
+
+        let desc = ''
+        if (this.useSitemap) {
+            desc = `Scrapes URLs listed in the detected default sitemap (/sitemap.xml)`
+            if (this.maxPages !== null) {
+                desc += ` up to ${this.maxPages} pages`
+            }
+            desc += `, with a ${
+                this.timeoutMs / 1000
+            }-second timeout per page. Falls back to Recursive Link Following if sitemap is not found or empty.`
+        } else {
+            desc = `Recursively scrapes web pages starting from a given URL`
+            if (this.maxDepth > 0) {
+                desc += ` up to ${this.maxDepth} level(s) deep`
+            }
+            if (this.maxPages !== null) {
+                desc += ` or until ${this.maxPages} pages are scraped`
+            }
+            desc += `, with a ${this.timeoutMs / 1000}-second timeout per page, whichever comes first.`
+        }
+        desc += ` Extracts title, description, and paragraph text. Input should be a single URL string. Returns a JSON string array of scraped page data.`
+        this.description = desc
+    }
+
+    private async scrapeSingleUrl(url: string): Promise<Omit<ScrapedPageData, 'url'> & { foundLinks: string[] }> {
+        try {
+            const response = await secureFetch(url, { timeout: this.timeoutMs, redirect: 'follow', follow: 5 })
+            if (!response.ok) {
+                const errorText = await response.text()
+                return {
+                    title: '',
+                    description: '',
+                    body_text: '',
+                    foundLinks: [],
+                    error: `HTTP Error: ${response.status} ${response.statusText}. ${errorText}`
+                }
+            }
+            const contentType = response.headers.get('content-type')
+
+            if (contentType === null) {
+                return {
+                    title: '',
+                    description: '',
+                    body_text: '',
+                    foundLinks: [],
+                    error: `Skipped content due to missing Content-Type header`
+                }
+            }
+
+            if (!contentType.includes('text/html') && url !== this.visitedUrls.values().next().value) {
+                if (!contentType.includes('text/xml') && !contentType.includes('application/xml')) {
+                    return {
+                        title: '',
+                        description: '',
+                        body_text: '',
+                        foundLinks: [],
+                        error: `Skipped non-HTML/XML content (Content-Type: ${contentType})`
+                    }
+                }
+
+                if (!contentType.includes('text/html')) {
+                    return {
+                        title: '',
+                        description: '',
+                        body_text: '',
+                        foundLinks: [],
+                        error: `Skipped non-HTML content (Content-Type: ${contentType})`
+                    }
+                }
+            }
+
+            const html = await response.text()
+            const $ = cheerio.load(html)
+            const title = $('title').first().text() || 'No title found'
+            let description =
+                $('meta[name="description"]').attr('content') ||
+                $('meta[property="og:description"]').attr('content') ||
+                $('meta[name="twitter:description"]').attr('content') ||
+                'No description found'
+            const paragraphs: string[] = []
+            $('p').each((_i, elem) => {
+                const paragraphText = $(elem).text()
+                if (paragraphText) {
+                    paragraphs.push(paragraphText.trim())
+                }
+            })
+            const body_text = paragraphs.join(' ').replace(/\s\s+/g, ' ').trim()
+            const foundLinks: string[] = []
+
+            $('a').each((_i, elem) => {
+                const href = $(elem).attr('href')
+                if (href) {
+                    try {
+                        const absoluteUrl = new URL(href, url).toString()
+                        if (absoluteUrl.startsWith('http') && !absoluteUrl.includes('#')) {
+                            foundLinks.push(absoluteUrl)
+                        }
+                    } catch (e) {
+                        // Ignore invalid URLs
+                    }
+                }
+            })
+
+            return {
+                title: title.trim(),
+                description: description.trim(),
+                body_text: body_text,
+                foundLinks: [...new Set(foundLinks)]
+            }
+        } catch (error: any) {
+            if (error.type === 'request-timeout') {
+                return {
+                    title: '',
+                    description: '',
+                    body_text: '',
+                    foundLinks: [],
+                    error: `Scraping Error: Request Timeout after ${this.timeoutMs}ms`
+                }
+            }
+            return {
+                title: '',
+                description: '',
+                body_text: '',
+                foundLinks: [],
+                error: `Scraping Error: ${error?.message || 'Unknown error'}`
+            }
+        }
+    }
+
+===== packages/components/src/httpSecurity.ts:1-56 =====
+import * as ipaddr from 'ipaddr.js'
+import dns from 'dns/promises'
+import axios, { AxiosRequestConfig, AxiosResponse } from 'axios'
+import fetch, { RequestInit, Response } from 'node-fetch'
+import http from 'http'
+import https from 'https'
+
+/**
+ * Checks if an IP address is in the deny list
+ * @param ip - IP address to check
+ * @param denyList - Array of denied IP addresses/CIDR ranges
+ * @throws Error if IP is in deny list
+ */
+export function isDeniedIP(ip: string, denyList: string[]): void {
+    const parsedIp = ipaddr.parse(ip)
+    for (const entry of denyList) {
+        if (entry.includes('/')) {
+            try {
+                const [range, _] = entry.split('/')
+                const parsedRange = ipaddr.parse(range)
+                if (parsedIp.kind() === parsedRange.kind()) {
+                    if (parsedIp.match(ipaddr.parseCIDR(entry))) {
+                        throw new Error('Access to this host is denied by policy.')
+                    }
+                }
+            } catch (error) {
+                throw new Error(`isDeniedIP: ${error}`)
+            }
+        } else if (ip === entry) {
+            throw new Error('Access to this host is denied by policy.')
+        }
+    }
+}
+
+/**
+ * Checks if a URL is allowed based on HTTP_DENY_LIST environment variable
+ * @param url - URL to check
+ * @throws Error if URL hostname resolves to a denied IP
+ */
+export async function checkDenyList(url: string): Promise<void> {
+    const httpDenyListString: string | undefined = process.env.HTTP_DENY_LIST
+    if (!httpDenyListString) return
+
+    const httpDenyList = httpDenyListString.split(',').map((ip) => ip.trim())
+    const urlObj = new URL(url)
+    const hostname = urlObj.hostname
+
+    if (ipaddr.isValid(hostname)) {
+        isDeniedIP(hostname, httpDenyList)
+    } else {
+        const addresses = await dns.lookup(hostname, { all: true })
+        for (const address of addresses) {
+            isDeniedIP(address.address, httpDenyList)
+        }
+    }
+}
+
+===== packages/components/src/httpSecurity.ts:58-238 =====
+/**
+ * Makes a secure HTTP request that validates all URLs in redirect chains against the deny list
+ * @param config - Axios request configuration
+ * @param maxRedirects - Maximum number of redirects to follow (default: 5)
+ * @returns Promise<AxiosResponse>
+ * @throws Error if any URL in the redirect chain is denied
+ */
+export async function secureAxiosRequest(config: AxiosRequestConfig, maxRedirects: number = 5): Promise<AxiosResponse> {
+    let currentUrl = config.url
+    if (!currentUrl) {
+        throw new Error('secureAxiosRequest: url is required')
+    }
+
+    let redirects = 0
+    let currentConfig = { ...config, maxRedirects: 0 } // Disable automatic redirects
+
+    while (redirects <= maxRedirects) {
+        const target = await resolveAndValidate(currentUrl)
+        const agent = createPinnedAgent(target)
+
+        currentConfig = {
+            ...currentConfig,
+            url: currentUrl,
+            ...(target.protocol === 'http' ? { httpAgent: agent } : { httpsAgent: agent }),
+            headers: {
+                ...currentConfig.headers,
+                Host: target.hostname
+            }
+        }
+
+        const response = await axios(currentConfig)
+
+        // If it's a successful response (not a redirect), return it
+        if (response.status < 300 || response.status >= 400) {
+            return response
+        }
+
+        // Handle redirect
+        const location = response.headers.location
+        if (!location) {
+            // No location header, but it's a redirect status - return the response
+            return response
+        }
+
+        redirects++
+        if (redirects > maxRedirects) {
+            throw new Error('Too many redirects')
+        }
+
+        currentUrl = new URL(location, currentUrl).toString()
+
+        // For redirects, we only need to preserve certain headers and change method if needed
+        if (response.status === 301 || response.status === 302 || response.status === 303) {
+            // For 303, or when redirecting POST requests, change to GET
+            if (
+                response.status === 303 ||
+                (currentConfig.method && ['POST', 'PUT', 'PATCH'].includes(currentConfig.method.toUpperCase()))
+            ) {
+                currentConfig.method = 'GET'
+                delete currentConfig.data
+            }
+        }
+    }
+
+    throw new Error('Too many redirects')
+}
+
+/**
+ * Makes a secure fetch request that validates all URLs in redirect chains against the deny list
+ * @param url - URL to fetch
+ * @param init - Fetch request options
+ * @param maxRedirects - Maximum number of redirects to follow (default: 5)
+ * @returns Promise<Response>
+ * @throws Error if any URL in the redirect chain is denied
+ */
+export async function secureFetch(url: string, init?: RequestInit, maxRedirects: number = 5): Promise<Response> {
+    let currentUrl = url
+    let redirectCount = 0
+    let currentInit = { ...init, redirect: 'manual' as const } // Disable automatic redirects
+
+    while (redirectCount <= maxRedirects) {
+        const resolved = await resolveAndValidate(currentUrl)
+        const agent = createPinnedAgent(resolved)
+
+        const response = await fetch(currentUrl, { ...currentInit, agent: () => agent })
+
+        // If it's a successful response (not a redirect), return it
+        if (response.status < 300 || response.status >= 400) {
+            return response
+        }
+
+        // Handle redirect
+        const location = response.headers.get('location')
+        if (!location) {
+            // No location header, but it's a redirect status - return the response
+            return response
+        }
+
+        redirectCount++
+
+        if (redirectCount > maxRedirects) {
+            throw new Error('Too many redirects')
+        }
+
+        // Resolve the redirect URL (handle relative URLs)
+        currentUrl = new URL(location, currentUrl).toString()
+
+        // Handle method changes for redirects according to HTTP specs
+        if (response.status === 301 || response.status === 302 || response.status === 303) {
+            // For 303, or when redirecting POST/PUT/PATCH requests, change to GET
+            if (response.status === 303 || (currentInit.method && ['POST', 'PUT', 'PATCH'].includes(currentInit.method.toUpperCase()))) {
+                currentInit = {
+                    ...currentInit,
+                    method: 'GET',
+                    body: undefined
+                }
+            }
+        }
+    }
+
+    throw new Error('Too many redirects')
+}
+
+type ResolvedTarget = {
+    hostname: string
+    ip: string
+    family: 4 | 6
+    protocol: 'http' | 'https'
+}
+
+async function resolveAndValidate(url: string): Promise<ResolvedTarget> {
+    const denyListString = process.env.HTTP_DENY_LIST
+    const denyList = denyListString ? denyListString.split(',').map((s) => s.trim()) : null
+
+    const u = new URL(url)
+    const hostname = u.hostname
+    const protocol: 'http' | 'https' = u.protocol === 'https:' ? 'https' : 'http'
+
+    if (ipaddr.isValid(hostname)) {
+        if (denyList) {
+            isDeniedIP(hostname, denyList)
+        }
+
+        return {
+            hostname,
+            ip: hostname,
+            family: hostname.includes(':') ? 6 : 4,
+            protocol
+        }
+    }
+
+    const records = await dns.lookup(hostname, { all: true })
+    if (records.length === 0) {
+        throw new Error(`DNS resolution failed for ${hostname}`)
+    }
+
+    if (denyList) {
+        for (const r of records) {
+            isDeniedIP(r.address, denyList)
+        }
+    }
+
+    const chosen = records.find((r) => r.family === 4) ?? records[0]
+
+    return {
+        hostname,
+        ip: chosen.address,
+        family: chosen.family as 4 | 6,
+        protocol
+    }
+}
+
+function createPinnedAgent(target: ResolvedTarget): http.Agent | https.Agent {
+    const Agent = target.protocol === 'https' ? https.Agent : http.Agent
+
+    return new Agent({
+        lookup: (_host, _opts, cb) => {
+            cb(null, target.ip, target.family)
+        }
+    })
+}
+
+===== packages/server/src/NodesPool.ts:26-40 =====
+    private async initializeNodes() {
+        const disabled_nodes = process.env.DISABLED_NODES ? process.env.DISABLED_NODES.split(',') : []
+        const packagePath = getNodeModulesPackagePath('flowise-components')
+        const nodesPath = path.join(packagePath, 'dist', 'nodes')
+        const nodeFiles = await this.getFiles(nodesPath)
+        return Promise.all(
+            nodeFiles.map(async (file) => {
+                if (file.endsWith('.js')) {
+                    try {
+                        const nodeModule = await require(file)
+
+                        if (nodeModule.nodeClass) {
+                            const newNodeInstance = new nodeModule.nodeClass()
+                            newNodeInstance.filePath = file
+
+
+===== packages/server/src/NodesPool.ts:72-72 =====
+                                this.componentNodes[newNodeInstance.name] = newNodeInstance
+
+===== packages/server/src/controllers/nodes/index.ts:57-78 =====
+const getSingleNodeAsyncOptions = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        if (!req.body) {
+            throw new InternalFlowiseError(
+                StatusCodes.PRECONDITION_FAILED,
+                `Error: nodesController.getSingleNodeAsyncOptions - body not provided!`
+            )
+        }
+        if (typeof req.params === 'undefined' || !req.params.name) {
+            throw new InternalFlowiseError(
+                StatusCodes.PRECONDITION_FAILED,
+                `Error: nodesController.getSingleNodeAsyncOptions - name not provided!`
+            )
+        }
+        const body = req.body
+        body.searchOptions = getWorkspaceSearchOptionsFromReq(req)
+        const apiResponse = await nodesService.getSingleNodeAsyncOptions(req.params.name, body)
+        return res.json(apiResponse)
+    } catch (error) {
+        next(error)
+    }
+}
+
+===== packages/server/src/routes/index.ts:31-31 =====
+import nodeLoadMethodRouter from './node-load-methods'
+
+===== packages/server/src/routes/index.ts:101-101 =====
+router.use('/node-load-method', nodeLoadMethodRouter)
+
+===== packages/server/src/routes/node-load-methods/index.ts:1-7 =====
+import express from 'express'
+import nodesRouter from '../../controllers/nodes'
+const router = express.Router()
+
+router.post(['/', '/:name'], nodesRouter.getSingleNodeAsyncOptions)
+
+export default router
+
+===== packages/server/src/services/nodes/index.ts:91-110 =====
+const getSingleNodeAsyncOptions = async (nodeName: string, requestBody: any): Promise<any> => {
+    try {
+        const appServer = getRunningExpressApp()
+        const nodeData: INodeData = requestBody
+        if (Object.prototype.hasOwnProperty.call(appServer.nodesPool.componentNodes, nodeName)) {
+            try {
+                const nodeInstance = appServer.nodesPool.componentNodes[nodeName]
+                const methodName = nodeData.loadMethod || ''
+
+                const dbResponse: INodeOptionsValue[] = await nodeInstance.loadMethods![methodName]!.call(nodeInstance, nodeData, {
+                    appDataSource: appServer.AppDataSource,
+                    databaseEntities: databaseEntities,
+                    componentNodes: appServer.nodesPool.componentNodes,
+                    previousNodes: requestBody.previousNodes,
+                    currentNode: requestBody.currentNode,
+                    searchOptions: requestBody.searchOptions,
+                    cachePool: appServer.cachePool
+                })
+
+                return dbResponse

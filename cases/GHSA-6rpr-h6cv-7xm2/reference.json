@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-6rpr-h6cv-7xm2",
+  "summary": "The first patch swapped wp_remote_get for wp_safe_remote_get in CheckReciprocalLink but left the error fallback to file_get_contents in place. wp_safe_remote_get returns a WP_Error for exactly the internal destinations it is meant to block, so a blocked URL drops into an unprotected fetch. The second patch removes that fallback. Its other changes (image-generator capability and path checks, settings ID validation, output escaping, linkpopup post-type check) are separate hardening. They do not close a way around the first patch's SSRF fix.",
+  "bypass_reasons": [
+    {
+      "check": "link-library.php, CheckReciprocalLink(): the is_wp_error($response) branch after wp_safe_remote_get() still calls file_get_contents($external_link) with no check on the destination",
+      "bypass": "An unauthenticated visitor uses the public link submission form (with reciprocal-link validation enabled) to submit a reciprocal or link URL pointing at an internal host, such as http://127.0.0.1:port/, a private-range IP, or a metadata endpoint. wp_safe_remote_get rejects it as an unsafe destination and returns a WP_Error. The code then falls back to file_get_contents() on the same URL, so the server makes the internal request anyway with no restriction. The return value tells the attacker whether an internal service answered: 'exists_found' if data came back, 'error_403' if not. That turns the form into an SSRF and internal port/service scanning oracle.",
+      "fixed_by": "link-library.php, CheckReciprocalLink(): the file_get_contents() fallback and its 'exists_found' / error-code branching are removed. Any WP_Error from wp_safe_remote_get now just returns 'error_403', so a rejected URL is never fetched by an unprotected method and the response no longer reveals whether an internal service exists."
+    }
+  ]
+}

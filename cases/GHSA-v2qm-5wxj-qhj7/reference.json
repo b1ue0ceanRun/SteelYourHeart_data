@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-v2qm-5wxj-qhj7",
+  "summary": "The first patch added validate_profile_image_url only to ChannelWebhookForm, after the user profile forms had already been fixed. Model profile images use the same profile_image_url data-URI sink but had no input validation and no output-side checks. The second patch fixes both sides for models.",
+  "bypass_reasons": [
+    {
+      "check": "backend/open_webui/models/models.py, ModelMeta: there is no field_validator on profile_image_url, so validate_profile_image_url never runs on model metadata.",
+      "bypass": "Any user with the workspace.models permission (on by default) can POST /api/v1/models/create, or /models/update as owner or admin, or /models/import as admin, with meta.profile_image_url set to 'data:image/svg+xml;base64,<SVG containing <script>>'. The value is saved without any check. GET /api/v1/models/model/profile/image?id=... then serves it, and a victim who opens that URL as a top-level page runs the script on the Open WebUI origin. The script can read localStorage.token, which leads to account takeover.",
+      "fixed_by": "backend/open_webui/models/models.py, ModelMeta: imports validate_profile_image_url and adds a field_validator('profile_image_url', mode='before'), check_profile_image_url, that calls it. SVG and other non-raster data URIs are now rejected on create, update and import."
+    },
+    {
+      "check": "backend/open_webui/routers/models.py, get_model_profile_image: the data:image branch takes media_type straight from the stored header and returns it inline. It has no MIME allowlist and no X-Content-Type-Options: nosniff header.",
+      "bypass": "Any model profile_image_url that is already stored, or that gets past input validation, as data:image/svg+xml (or another non-raster type) is served with Content-Type image/svg+xml and Content-Disposition: inline. A victim who opens the image URL directly gets the SVG as a same-origin document, and its script runs.",
+      "fixed_by": "backend/open_webui/routers/models.py, get_model_profile_image: lowercases media_type and checks it against PROFILE_IMAGE_ALLOWED_MIME_TYPES. Disallowed types get a 302 redirect to /static/favicon.png. Allowed images are served with the X-Content-Type-Options: nosniff header."
+    }
+  ]
+}

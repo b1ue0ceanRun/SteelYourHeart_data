@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-wwhq-w58m-w29c",
+  "summary": "The first patch skipped re-expansion only for placeholder keys. Values stored under plain variable names (set by the vars handler from request headers) were still expanded again. The second patch removes the re-expansion entirely in both MatchVarsRE and VarsMatcher.",
+  "bypass_reasons": [
+    {
+      "check": "modules/caddyhttp/vars.go, MatchVarsRE.MatchWithError: the second expansion is skipped only when fromPlaceholder is true; values looked up by a plain variable name still go through repl.ReplaceAll(varStr, \"\")",
+      "bypass": "The config stores request input under a plain name (e.g. `vars tenant_id {http.request.header.X-Tenant-ID}`) and matches it with `vars_regexp tenant tenant_id (.+)`. The attacker sends `X-Tenant-ID: {env.AWS_SECRET_ACCESS_KEY}` (or {file./etc/passwd}, {file./proc/self/environ}, {system.hostname}). The vars handler stores that text unchanged; the matcher looks it up by plain name (fromPlaceholder=false) and expands it again. The regex runs on the secret, and the capture {re.tenant.1} reflects it in a response header or forwards it to the backend.",
+      "fixed_by": "modules/caddyhttp/vars.go, MatchVarsRE.MatchWithError: the fromPlaceholder flag and the conditional repl.ReplaceAll are removed, so val.Match is called on the value as stored (varStr) for all keys."
+    },
+    {
+      "check": "modules/caddyhttp/vars.go, VarsMatcher.MatchWithError: same pattern; values looked up by a plain variable name are expanded again with repl.ReplaceAll before comparison with the matcher values",
+      "bypass": "A var with a plain name set from a request header (e.g. `vars role {http.request.header.X-Role}`) and matched with the `vars` matcher. Attacker-supplied placeholders such as {env.*}, {file.*} or {system.*} in the header are expanded during matching, which reads server secrets and files and lets the attacker satisfy the equality check by sending a placeholder that resolves to the expected value.",
+      "fixed_by": "modules/caddyhttp/vars.go, VarsMatcher.MatchWithError: the fromPlaceholder flag and the conditional expansion are removed; varStr is compared directly with the expanded matcher values."
+    }
+  ]
+}

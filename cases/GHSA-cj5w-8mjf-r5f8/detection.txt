@@ -1,0 +1,28 @@
+Determine whether the following code contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== src/commandsAndMenu.tsx:153-177 =====
+        'terminal:create-new',
+        args
+      )) as MainAreaWidget<ITerminal.ITerminal>;
+
+      try {
+        if (gitModel.pathRepository !== null) {
+          const terminal = main.content;
+          terminal.session.send({
+            type: 'stdin',
+            content: [
+              `cd "${gitModel.pathRepository
+                .split('"')
+                .join('\\"')
+                .split('`')
+                .join('\\`')}"\n`
+            ]
+          });
+        }
+
+        return main;
+      } catch (e) {
+        console.error(e);
+        main.dispose();
+      }
+    },

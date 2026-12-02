@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-54cp-27ww-4fm3",
+  "summary": "The first patch only shadows the `Function` identifier and overwrites `Function.prototype.constructor`. Other ways to reach the real global scope stay open. One possible bypass that the second patch does not close: `Object.getPrototypeOf(async function(){}).constructor`, which is AsyncFunction. It isn't listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "common/macros.js, window.AscCommon.safePluginEval: the first patch blocks only `Function` (shadowed parameter) and `Object.getPrototypeOf(function(){}).constructor`. It leaves the GeneratorFunction constructor and generator execution untouched.",
+      "bypass": "A macro can get the real GeneratorFunction constructor with `Object.getPrototypeOf(function*(){}).constructor`. Example: `Object.getPrototypeOf(function*(){}).constructor('alert(document.cookie)')().next()`, typically wrapped in an IIFE. A function built by this constructor is compiled in the global scope, not inside the `_safe_eval_closure` scope. Its body therefore sees the real `window`, `document`, `alert`, `XMLHttpRequest` and so on, and calling `.next()` runs it. This is XSS in the editor origin.",
+      "fixed_by": "common/macros.js, safePluginEval: before the macro runs, the second patch replaces `Object.getPrototypeOf(function*(){}).prototype.next` (the generator prototype's `next`) with a no-op. A generator built with the GeneratorFunction constructor can no longer run its body. The original `constructor` and `next` are restored after evaluation."
+    },
+    {
+      "check": "common/macros.js, safePluginEval / _safe_eval_closure: `setTimeout` and `setInterval` are not shadowed, so the macro gets the real global timers.",
+      "bypass": "A macro can pass a code string, e.g. `setTimeout(\"alert(document.cookie)\", 0)` or the same with `setInterval`. The browser evaluates that string in the global scope, outside the closure's shadowed `window`/`document`/`Function`. That gives full access to the page's DOM and globals.",
+      "fixed_by": "common/macros.js: the second patch adds `setTimeout` and `setInterval` as parameters of `_safe_eval_closure` and passes in wrappers that call `cb.bind({})`. A string argument has no `.bind`, so the call throws instead of evaluating code. Function callbacks are bound to `{}` instead of the global object."
+    }
+  ]
+}

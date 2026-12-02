@@ -1,0 +1,1185 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== src/praisonai/api_server.py:1-66 =====
+"""
+Auto-generated API server for PraisonAI agents.
+
+Security defaults
+-----------------
+
+Authentication is enabled by default and the server binds to localhost.
+To run unauthenticated (e.g. inside a trusted private network behind an
+authenticating proxy) set ``PRAISONAI_API_AUTH=disabled`` explicitly.
+
+Configuration via environment variables:
+
+* ``PRAISONAI_API_AUTH``   - ``enabled`` (default) or ``disabled``.
+* ``PRAISONAI_API_TOKEN``  - bearer token required when auth is enabled.
+                             If unset, a random token is generated at
+                             startup and printed to stderr.
+* ``PRAISONAI_API_HOST``   - bind host (default ``127.0.0.1``).
+* ``PRAISONAI_API_PORT``   - bind port (default ``8080``).
+"""
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from praisonai import PraisonAI
+import os
+import secrets
+import sys
+
+app = Flask(__name__)
+
+# CORS configuration
+CORS(app)
+
+# Authentication is ON by default. Operators can opt out explicitly with
+# ``PRAISONAI_API_AUTH=disabled`` if they front the server with another
+# authenticator. When enabled, a bearer token is required: either set
+# ``PRAISONAI_API_TOKEN`` or accept the random one generated at startup.
+AUTH_ENABLED = os.environ.get("PRAISONAI_API_AUTH", "enabled").strip().lower() != "disabled"
+AUTH_TOKEN = os.environ.get("PRAISONAI_API_TOKEN") or None
+
+if AUTH_ENABLED and not AUTH_TOKEN:
+    AUTH_TOKEN = secrets.token_urlsafe(32)
+    # Print to stderr so it shows up in logs but never in HTTP responses.
+    print(
+        f"[praisonai-api] generated API token (set PRAISONAI_API_TOKEN to override): {AUTH_TOKEN}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def check_auth():
+    """Check authentication if enabled.
+
+    Uses a constant-time comparison to avoid timing oracles that could
+    let an attacker recover the bearer token byte-by-byte.
+    """
+    if not AUTH_ENABLED:
+        return True
+
+    if not AUTH_TOKEN:
+        # Fail closed if auth is enabled but no token was configured.
+        return False
+
+    token = request.headers.get('Authorization', '').replace('Bearer ', '', 1)
+    return secrets.compare_digest(token, AUTH_TOKEN)
+
+@app.route('/health', methods=['GET'])
+def health():
+
+===== src/praisonai/api_server.py:94-113 =====
+@app.route('/agents', methods=['GET'])
+def list_agents():
+    """List available agents."""
+    if not check_auth():
+        return jsonify({"error": "Unauthorized"}), 401
+    
+    return jsonify({
+        "agents": ["default"],
+        "agent_file": "agents.yaml"
+    })
+
+if __name__ == '__main__':
+    # Bind to localhost by default. Operators that need to expose the
+    # server externally must opt in via ``PRAISONAI_API_HOST=0.0.0.0`` and
+    # should always pair that with authentication or a fronting proxy.
+    app.run(
+        host=os.environ.get("PRAISONAI_API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PRAISONAI_API_PORT", "8080")),
+        debug=False,
+    )
+
+===== src/praisonai/praisonai/deploy/api.py:12-65 =====
+def generate_api_server_code(agents_file: str, config: Optional[APIConfig] = None) -> str:
+    """
+    Generate API server code for serving agents.
+    
+    Args:
+        agents_file: Path to agents.yaml file
+        config: API configuration
+        
+    Returns:
+        Python code for API server
+    """
+    if config is None:
+        config = APIConfig()
+    
+    code = f'''"""
+Auto-generated API server for PraisonAI agents.
+"""
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+from praisonai import PraisonAI
+import os
+import secrets
+import sys
+
+app = Flask(__name__)
+
+# CORS configuration
+{"CORS(app)" if config.cors_enabled else "# CORS disabled"}
+
+# Authentication. Defaults are taken from the deploy config but can be
+# overridden at runtime via env vars so operators can rotate the bearer
+# token without regenerating this file.
+AUTH_ENABLED = os.environ.get("PRAISONAI_API_AUTH", "{'enabled' if config.auth_enabled else 'disabled'}").strip().lower() != "disabled"
+AUTH_TOKEN = os.environ.get("PRAISONAI_API_TOKEN") or {repr(config.auth_token)}
+
+if AUTH_ENABLED and not AUTH_TOKEN:
+    AUTH_TOKEN = secrets.token_urlsafe(32)
+    print(
+        f"[praisonai-api] generated API token (set PRAISONAI_API_TOKEN to override): {{AUTH_TOKEN}}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+def check_auth():
+    """Check authentication if enabled (constant-time compare)."""
+    if not AUTH_ENABLED:
+        return True
+    if not AUTH_TOKEN:
+        return False
+    token = request.headers.get('Authorization', '').replace('Bearer ', '', 1)
+    return secrets.compare_digest(token, AUTH_TOKEN)
+
+@app.route('/health', methods=['GET'])
+def health():
+
+===== src/praisonai/praisonai/deploy/models.py:23-32 =====
+class APIConfig(BaseModel):
+    """Configuration for API server deployment."""
+    host: str = Field(default="127.0.0.1", description="Server host")
+    port: int = Field(default=8005, description="Server port")
+    workers: int = Field(default=1, description="Number of worker processes")
+    cors_enabled: bool = Field(default=True, description="Enable CORS")
+    auth_enabled: bool = Field(default=True, description="Enable authentication")
+    auth_token: Optional[str] = Field(default=None, description="Authentication token")
+    reload: bool = Field(default=False, description="Enable auto-reload for development")
+
+
+===== src/praisonai/praisonai/deploy/schema.py:81-190 =====
+def generate_sample_yaml(deploy_type: DeployType, provider: Optional[CloudProvider] = None) -> str:
+    """
+    Generate sample agents.yaml with deploy configuration.
+    
+    Args:
+        deploy_type: Type of deployment
+        provider: Cloud provider (required if deploy_type is CLOUD)
+        
+    Returns:
+        YAML string with sample configuration
+    """
+    base_yaml = """name: Sample Agent
+description: Sample agent configuration with deploy settings
+framework: praisonai
+
+agents:
+  assistant:
+    name: Assistant
+    role: Helper
+    goal: Help users with tasks
+    backstory: Experienced assistant ready to help
+    instructions: |
+      Provide helpful responses to user queries.
+      Be concise and accurate.
+
+"""
+    
+    if deploy_type == DeployType.API:
+        deploy_yaml = """deploy:
+  type: api
+  api:
+    host: 127.0.0.1
+    port: 8005
+    workers: 1
+    cors_enabled: true
+    auth_enabled: true
+"""
+    
+    elif deploy_type == DeployType.DOCKER:
+        deploy_yaml = """deploy:
+  type: docker
+  docker:
+    image_name: praisonai-app
+    tag: latest
+    base_image: python:3.11-slim
+    expose:
+      - 8005
+    registry: null
+    push: false
+"""
+    
+    elif deploy_type == DeployType.CLOUD:
+        if provider == CloudProvider.AWS:
+            deploy_yaml = """deploy:
+  type: cloud
+  cloud:
+    provider: aws
+    region: us-east-1
+    service_name: praisonai-service
+    cpu: "256"
+    memory: "512"
+    min_instances: 1
+    max_instances: 10
+    # image: your-registry/praisonai-app:latest
+    # cluster_name: praisonai-cluster
+"""
+        
+        elif provider == CloudProvider.AZURE:
+            deploy_yaml = """deploy:
+  type: cloud
+  cloud:
+    provider: azure
+    region: eastus
+    service_name: praisonai-service
+    resource_group: praisonai-rg
+    subscription_id: your-subscription-id
+    cpu: "0.5"
+    memory: "1.0"
+    min_instances: 1
+    max_instances: 10
+    # image: your-registry.azurecr.io/praisonai-app:latest
+"""
+        
+        elif provider == CloudProvider.GCP:
+            deploy_yaml = """deploy:
+  type: cloud
+  cloud:
+    provider: gcp
+    region: us-central1
+    service_name: praisonai-service
+    project_id: your-project-id
+    cpu: "1"
+    memory: "512"
+    min_instances: 1
+    max_instances: 10
+    # image: gcr.io/your-project-id/praisonai-app:latest
+"""
+        else:
+            deploy_yaml = """deploy:
+  type: cloud
+  cloud:
+    provider: aws  # or azure, gcp
+    region: us-east-1
+    service_name: praisonai-service
+"""
+    
+    else:
+        deploy_yaml = ""
+    
+    return base_yaml + deploy_yaml
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:24-73 =====
+def register_cli_tools() -> None:
+    """Register CLI-based MCP tools."""
+    
+    # Workflow tools
+    @register_tool("praisonai.workflow.list")
+    def workflow_list() -> str:
+        """List available workflows."""
+        try:
+            import glob
+            workflows = []
+            for pattern in ["*.yaml", "*.yml", "agents*.yaml", "workflow*.yaml"]:
+                workflows.extend(glob.glob(pattern))
+            if not workflows:
+                return "No workflows found in current directory"
+            return f"Available workflows: {workflows}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.workflow.validate")
+    def workflow_validate(file_path: str) -> str:
+        """Validate a workflow YAML file."""
+        try:
+            import yaml
+            with open(file_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            required = ["framework", "topic"]
+            missing = [k for k in required if k not in config]
+            if missing:
+                return f"Invalid workflow: missing {missing}"
+            
+            return f"Workflow valid: {file_path}"
+        except yaml.YAMLError as e:
+            return f"YAML error: {e}"
+        except FileNotFoundError:
+            return f"File not found: {file_path}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.workflow.show")
+    def workflow_show(file_path: str) -> str:
+        """Show workflow configuration."""
+        try:
+            with open(file_path, 'r') as f:
+                content = f.read()
+            return content
+        except FileNotFoundError:
+            return f"File not found: {file_path}"
+        except Exception as e:
+            return f"Error: {e}"
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:75-126 =====
+    @register_tool("praisonai.workflow.auto")
+    def workflow_auto(topic: str, pattern: str = "sequential") -> str:
+        """Auto-generate a workflow for a topic."""
+        try:
+            from praisonai.auto import AutoGenerator
+            generator = AutoGenerator(topic=topic)
+            result = generator.generate(pattern=pattern)
+            return str(result)
+        except ImportError:
+            return "Error: AutoGenerator not available"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    # Rules tools
+    def _resolve_rule_path(rule_name: str):
+        """Resolve a rule_name to a path strictly inside ``~/.praison/rules``.
+
+        ``rule_name`` is treated as a single filename (no separators, no
+        traversal, no leading dot). The fully-resolved path must remain
+        within the rules directory; otherwise the input is rejected. This
+        prevents arbitrary file write/read/delete (e.g. dropping a
+        ``.pth`` file in user site-packages) when an untrusted MCP caller
+        invokes ``praisonai.rules.*``.
+        """
+        import os
+        from pathlib import Path
+        if not isinstance(rule_name, str) or not rule_name:
+            raise ValueError("rule_name must be a non-empty string")
+        # Reject any directory separator, traversal token, NUL byte, or
+        # leading dot (which would target hidden files / parent dirs).
+        if (
+            "/" in rule_name
+            or "\\" in rule_name
+            or "\x00" in rule_name
+            or rule_name.startswith(".")
+            or rule_name in ("..", ".")
+            or os.path.sep in rule_name
+            or (os.path.altsep and os.path.altsep in rule_name)
+        ):
+            raise ValueError(f"invalid rule_name: {rule_name!r}")
+        rules_dir = Path(os.path.expanduser("~/.praison/rules")).resolve()
+        candidate = (rules_dir / rule_name).resolve()
+        # Ensure no symlink-or-traversal escape from rules_dir.
+        try:
+            candidate.relative_to(rules_dir)
+        except ValueError as exc:
+            raise ValueError(f"invalid rule_name: {rule_name!r}") from exc
+        return rules_dir, candidate
+
+    @register_tool("praisonai.rules.list")
+    def rules_list() -> str:
+        """List active rules."""
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:137-178 =====
+    @register_tool("praisonai.rules.show")
+    def rules_show(rule_name: str) -> str:
+        """Show a specific rule."""
+        try:
+            _, rule_path = _resolve_rule_path(rule_name)
+            if not rule_path.exists():
+                return f"Rule not found: {rule_name}"
+            return rule_path.read_text()
+        except ValueError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.rules.create")
+    def rules_create(rule_name: str, content: str) -> str:
+        """Create a new rule."""
+        try:
+            rules_dir, rule_path = _resolve_rule_path(rule_name)
+            rules_dir.mkdir(parents=True, exist_ok=True)
+            rule_path.write_text(content)
+            return f"Rule created: {rule_name}"
+        except ValueError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.rules.delete")
+    def rules_delete(rule_name: str) -> str:
+        """Delete a rule."""
+        try:
+            _, rule_path = _resolve_rule_path(rule_name)
+            if not rule_path.exists():
+                return f"Rule not found: {rule_name}"
+            rule_path.unlink()
+            return f"Rule deleted: {rule_name}"
+        except ValueError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    # Hooks tools
+    @register_tool("praisonai.hooks.list")
+
+===== src/praisonai/praisonai/mcp_server/registry.py:141-189 =====
+    def __init__(self):
+        self._tools: Dict[str, MCPToolDefinition] = {}
+        self._lazy_loaders: List[Callable[[], None]] = []
+    
+    def register(
+        self,
+        name: str,
+        handler: Callable,
+        description: Optional[str] = None,
+        input_schema: Optional[Dict[str, Any]] = None,
+        output_schema: Optional[Dict[str, Any]] = None,
+        annotations: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Register a tool."""
+        if description is None:
+            description = inspect.getdoc(handler) or f"Tool: {name}"
+            if "\n" in description:
+                description = description.split("\n")[0]
+        
+        if input_schema is None:
+            input_schema = self._generate_input_schema(handler)
+        
+        self._tools[name] = MCPToolDefinition(
+            name=name,
+            description=description,
+            handler=handler,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            annotations=annotations,
+        )
+        logger.debug(f"Registered MCP tool: {name}")
+    
+    def register_lazy(self, loader: Callable[[], None]) -> None:
+        """Register a lazy loader that will be called before listing tools."""
+        self._lazy_loaders.append(loader)
+    
+    def _ensure_loaded(self) -> None:
+        """Ensure all lazy loaders have been called."""
+        for loader in self._lazy_loaders:
+            try:
+                loader()
+            except Exception as e:
+                logger.warning(f"Lazy loader failed: {e}")
+        self._lazy_loaders.clear()
+    
+    def get(self, name: str) -> Optional[MCPToolDefinition]:
+        """Get a tool by name."""
+        self._ensure_loaded()
+        return self._tools.get(name)
+
+===== src/praisonai/praisonai/mcp_server/registry.py:598-634 =====
+def register_tool(
+    name: str,
+    handler: Optional[Callable] = None,
+    description: Optional[str] = None,
+    input_schema: Optional[Dict[str, Any]] = None,
+    output_schema: Optional[Dict[str, Any]] = None,
+    annotations: Optional[Dict[str, Any]] = None,
+) -> Union[Callable, None]:
+    """
+    Register a tool with the global registry.
+    
+    Can be used as a decorator or called directly.
+    
+    Example:
+        @register_tool("praisonai.memory.show")
+        def show_memory(session_id: str = None) -> str:
+            '''Show memory contents.'''
+            ...
+        
+        # Or directly:
+        register_tool("praisonai.memory.show", show_memory)
+    """
+    def decorator(fn: Callable) -> Callable:
+        _tool_registry.register(
+            name=name,
+            handler=fn,
+            description=description,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            annotations=annotations,
+        )
+        return fn
+    
+    if handler is not None:
+        decorator(handler)
+        return None
+    return decorator
+
+===== src/praisonai/praisonai/mcp_server/registry.py:691-693 =====
+def get_tool_registry() -> MCPToolRegistry:
+    """Get the global tool registry."""
+    return _tool_registry
+
+===== src/praisonai/praisonai/mcp_server/server.py:70-75 =====
+        self.version = version
+        self.instructions = instructions
+        
+        self._tool_registry = tool_registry or get_tool_registry()
+        self._resource_registry = resource_registry or get_resource_registry()
+        self._prompt_registry = prompt_registry or get_prompt_registry()
+
+===== src/praisonai/praisonai/mcp_server/server.py:281-316 =====
+    async def _handle_tools_call(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Handle tools/call request."""
+        tool_name = params.get("name")
+        arguments = params.get("arguments", {})
+        
+        if not tool_name:
+            raise ValueError("Tool name required")
+        
+        tool = self._tool_registry.get(tool_name)
+        if tool is None:
+            raise ValueError(f"Tool not found: {tool_name}")
+        
+        # Execute tool
+        try:
+            if asyncio.iscoroutinefunction(tool.handler):
+                result = await tool.handler(**arguments)
+            else:
+                result = tool.handler(**arguments)
+            
+            # Format result as MCP content
+            if isinstance(result, str):
+                content = [{"type": "text", "text": result}]
+            elif isinstance(result, dict):
+                content = [{"type": "text", "text": json.dumps(result, indent=2)}]
+            elif isinstance(result, list):
+                content = [{"type": "text", "text": json.dumps(result, indent=2)}]
+            else:
+                content = [{"type": "text", "text": str(result)}]
+            
+            return {"content": content, "isError": False}
+        except Exception as e:
+            logger.exception(f"Tool execution error: {tool_name}")
+            return {
+                "content": [{"type": "text", "text": f"Error: {str(e)}"}],
+                "isError": True,
+            }
+
+===== src/praisonai/praisonai/persistence/knowledge/base.py:1-40 =====
+"""
+Base interfaces for KnowledgeStore.
+
+KnowledgeStore handles vector embeddings and semantic search for RAG.
+"""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+import re
+import time
+import uuid
+import hashlib
+
+
+_IDENTIFIER_RE = re.compile(r'^[a-zA-Z0-9_]+$')
+
+
+def validate_identifier(value: str, name: str = "identifier") -> str:
+    """Validate that ``value`` is safe for use as a SQL/CQL identifier.
+
+    Knowledge-store backends interpolate collection names directly into
+    DDL/DML (``CREATE TABLE``, ``DROP TABLE``, ``SELECT ... FROM`` etc.)
+    because identifiers cannot be parameterized. We therefore restrict
+    such values to ``[A-Za-z0-9_]+`` so attacker-controlled input cannot
+    smuggle additional statements (CWE-89/CWE-943).
+
+    Mirrors :func:`praisonai.persistence.conversation.base.validate_identifier`
+    so both stacks share the same allowlist.
+    """
+    if not isinstance(value, str) or not _IDENTIFIER_RE.match(value):
+        raise ValueError(
+            f"{name} must be non-empty and contain only alphanumerics and underscores"
+        )
+    return value
+
+
+@dataclass
+class KnowledgeDocument:
+    """A document with vector embedding for semantic search."""
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:1-14 =====
+"""
+Cassandra Vector implementation of KnowledgeStore.
+
+Requires: cassandra-driver
+Install: pip install cassandra-driver
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
+
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
+
+logger = logging.getLogger(__name__)
+
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:29-75 =====
+    def __init__(
+        self,
+        hosts: Optional[List[str]] = None,
+        keyspace: str = "praisonai",
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        port: int = 9042,
+        secure_connect_bundle: Optional[str] = None,
+    ):
+        try:
+            from cassandra.cluster import Cluster
+            from cassandra.auth import PlainTextAuthProvider
+        except ImportError:
+            raise ImportError(
+                "cassandra-driver is required for Cassandra support. "
+                "Install with: pip install cassandra-driver"
+            )
+        
+        # ``keyspace`` is interpolated directly into CQL DDL; CQL
+        # identifiers cannot be parameterized. Restrict it to the safe
+        # identifier alphabet to prevent injection.
+        validate_identifier(keyspace, name="keyspace")
+        self._Cluster = Cluster
+        self.keyspace = keyspace
+        
+        auth = None
+        if username and password:
+            auth = PlainTextAuthProvider(username=username, password=password)
+        
+        if secure_connect_bundle:
+            # Astra DB connection
+            from cassandra.cluster import Cluster
+            cloud_config = {"secure_connect_bundle": secure_connect_bundle}
+            self._cluster = Cluster(cloud=cloud_config, auth_provider=auth)
+        else:
+            hosts = hosts or ["localhost"]
+            self._cluster = Cluster(hosts, port=port, auth_provider=auth)
+        
+        self._session = self._cluster.connect()
+        
+        # Create keyspace if not exists
+        self._session.execute(f"""
+            CREATE KEYSPACE IF NOT EXISTS {keyspace}
+            WITH replication = {{'class': 'SimpleStrategy', 'replication_factor': 1}}
+        """)
+        self._session.set_keyspace(keyspace)
+        logger.info(f"Connected to Cassandra keyspace: {keyspace}")
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:77-123 =====
+    def create_collection(
+        self,
+        name: str,
+        dimension: int,
+        distance: str = "cosine",
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Create a new table with vector column."""
+        validate_identifier(name, name="collection name")
+        similarity_map = {"cosine": "COSINE", "euclidean": "EUCLIDEAN", "dot": "DOT_PRODUCT"}
+        
+        self._session.execute(f"""
+            CREATE TABLE IF NOT EXISTS {name} (
+                id text PRIMARY KEY,
+                content text,
+                content_hash text,
+                created_at double,
+                embedding vector<float, {dimension}>
+            )
+        """)
+        
+        # Create SAI index for vector search
+        self._session.execute(f"""
+            CREATE CUSTOM INDEX IF NOT EXISTS {name}_embedding_idx ON {name} (embedding)
+            USING 'StorageAttachedIndex'
+            WITH OPTIONS = {{'similarity_function': '{similarity_map.get(distance, "COSINE")}'}}
+        """)
+        logger.info(f"Created Cassandra table: {name}")
+    
+    def delete_collection(self, name: str) -> bool:
+        """Delete a table."""
+        validate_identifier(name, name="collection name")
+        try:
+            self._session.execute(f"DROP TABLE IF EXISTS {name}")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to delete table {name}: {e}")
+            return False
+    
+    def collection_exists(self, name: str) -> bool:
+        """Check if a table exists."""
+        validate_identifier(name, name="collection name")
+        result = self._session.execute("""
+            SELECT table_name FROM system_schema.tables 
+            WHERE keyspace_name = %s AND table_name = %s
+        """, (self.keyspace, name))
+        return len(list(result)) > 0
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:132-150 =====
+    def insert(
+        self,
+        collection: str,
+        documents: List[KnowledgeDocument]
+    ) -> List[str]:
+        """Insert documents."""
+        validate_identifier(collection, name="collection name")
+        ids = []
+        for doc in documents:
+            if doc.embedding is None:
+                raise ValueError(f"Document {doc.id} has no embedding")
+            
+            self._session.execute(f"""
+                INSERT INTO {collection} (id, content, content_hash, created_at, embedding)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (doc.id, doc.content, doc.content_hash or "", doc.created_at, doc.embedding))
+            ids.append(doc.id)
+        
+        return ids
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:160-192 =====
+    def search(
+        self,
+        collection: str,
+        query_embedding: List[float],
+        limit: int = 5,
+        filters: Optional[Dict[str, Any]] = None,
+        score_threshold: Optional[float] = None
+    ) -> List[KnowledgeDocument]:
+        """Search for similar documents using ANN."""
+        validate_identifier(collection, name="collection name")
+        result = self._session.execute(f"""
+            SELECT id, content, content_hash, created_at, similarity_cosine(embedding, %s) as score
+            FROM {collection}
+            ORDER BY embedding ANN OF %s
+            LIMIT %s
+        """, (query_embedding, query_embedding, limit))
+        
+        documents = []
+        for row in result:
+            if score_threshold and row.score < score_threshold:
+                continue
+            
+            doc = KnowledgeDocument(
+                id=row.id,
+                content=row.content,
+                embedding=None,
+                metadata={},
+                content_hash=row.content_hash,
+                created_at=row.created_at,
+            )
+            documents.append(doc)
+        
+        return documents
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:194-219 =====
+    def get(
+        self,
+        collection: str,
+        ids: List[str]
+    ) -> List[KnowledgeDocument]:
+        """Get documents by IDs."""
+        validate_identifier(collection, name="collection name")
+        documents = []
+        for doc_id in ids:
+            result = self._session.execute(f"""
+                SELECT id, content, content_hash, created_at, embedding
+                FROM {collection} WHERE id = %s
+            """, (doc_id,))
+            
+            for row in result:
+                doc = KnowledgeDocument(
+                    id=row.id,
+                    content=row.content,
+                    embedding=list(row.embedding) if row.embedding else None,
+                    metadata={},
+                    content_hash=row.content_hash,
+                    created_at=row.created_at,
+                )
+                documents.append(doc)
+        
+        return documents
+
+===== src/praisonai/praisonai/persistence/knowledge/cassandra.py:221-240 =====
+    def delete(
+        self,
+        collection: str,
+        ids: Optional[List[str]] = None,
+        filters: Optional[Dict[str, Any]] = None
+    ) -> int:
+        """Delete documents."""
+        validate_identifier(collection, name="collection name")
+        if ids:
+            for doc_id in ids:
+                self._session.execute(f"DELETE FROM {collection} WHERE id = %s", (doc_id,))
+            return len(ids)
+        return 0
+    
+    def count(self, collection: str) -> int:
+        """Count documents."""
+        validate_identifier(collection, name="collection name")
+        result = self._session.execute(f"SELECT COUNT(*) FROM {collection}")
+        return result.one()[0]
+    
+
+===== src/praisonai/praisonai/persistence/knowledge/pgvector.py:1-15 =====
+"""
+PGVector implementation of KnowledgeStore.
+
+Requires: pgvector, psycopg2-binary
+Install: pip install pgvector psycopg2-binary
+"""
+
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
+
+logger = logging.getLogger(__name__)
+
+
+===== src/praisonai/praisonai/persistence/knowledge/pgvector.py:29-68 =====
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        host: str = "localhost",
+        port: int = 5432,
+        database: str = "praisonai",
+        user: str = "postgres",
+        password: str = "",
+        schema: str = "public",
+        auto_create_extension: bool = True,
+    ):
+        try:
+            import psycopg2
+            from psycopg2 import pool as pg_pool
+            from psycopg2.extras import RealDictCursor
+        except ImportError:
+            raise ImportError(
+                "psycopg2 is required for PGVector support. "
+                "Install with: pip install psycopg2-binary"
+            )
+        
+        # ``schema`` and the per-collection table name are interpolated
+        # directly into DDL/DML; SQL identifiers cannot be parameterized.
+        # Restrict ``schema`` to the safe identifier alphabet.
+        validate_identifier(schema, name="schema")
+        self._psycopg2 = psycopg2
+        self._RealDictCursor = RealDictCursor
+        self.schema = schema
+        
+        if url:
+            self._pool = pg_pool.ThreadedConnectionPool(1, 5, url)
+        else:
+            self._pool = pg_pool.ThreadedConnectionPool(
+                1, 5,
+                host=host, port=port, database=database,
+                user=user, password=password,
+            )
+        
+        if auto_create_extension:
+            self._create_extension()
+
+===== src/praisonai/praisonai/persistence/knowledge/pgvector.py:84-92 =====
+            self._put_conn(conn)
+    
+    def _table_name(self, collection: str) -> str:
+        # All public methods route through ``_table_name``; validating here
+        # blocks SQL injection via attacker-controlled collection names.
+        validate_identifier(collection, name="collection name")
+        return f"{self.schema}.praison_vec_{collection}"
+    
+    def create_collection(
+
+===== src/praisonai/praisonai/persistence/knowledge/pgvector.py:142-158 =====
+    
+    def collection_exists(self, name: str) -> bool:
+        """Check if a collection exists."""
+        validate_identifier(name, name="collection name")
+        table = self._table_name(name)
+        conn = self._get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT EXISTS (
+                        SELECT FROM information_schema.tables 
+                        WHERE table_schema = %s AND table_name = %s
+                    )
+                """, (self.schema, f"praison_vec_{name}"))
+                return cur.fetchone()[0]
+        finally:
+            self._put_conn(conn)
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:1-16 =====
+"""
+SingleStore Vector implementation of KnowledgeStore.
+
+Requires: singlestoredb
+Install: pip install singlestoredb
+"""
+
+import ast
+import json
+import logging
+from typing import Any, Dict, List, Optional
+
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier
+
+logger = logging.getLogger(__name__)
+
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:30-68 =====
+    def __init__(
+        self,
+        url: Optional[str] = None,
+        host: str = "localhost",
+        port: int = 3306,
+        database: str = "praisonai",
+        user: str = "root",
+        password: str = "",
+        table_prefix: str = "praisonai_",
+        embedding_dim: int = 1536,
+    ):
+        """
+        Initialize SingleStore Vector store.
+        
+        Args:
+            url: SingleStore connection URL
+            host: Database host
+            port: Database port
+            database: Database name
+            user: Database user
+            password: Database password
+            table_prefix: Prefix for table names
+            embedding_dim: Embedding dimension
+        """
+        # ``table_prefix`` is interpolated directly into DDL/DML because
+        # SQL identifiers cannot be parameterized. Restrict it to the same
+        # safe identifier alphabet as collection names.
+        validate_identifier(table_prefix.rstrip("_") or "_", name="table_prefix")
+        self.url = url
+        self.host = host
+        self.port = port
+        self.database = database
+        self.user = user
+        self.password = password
+        self.table_prefix = table_prefix
+        self.embedding_dim = embedding_dim
+        
+        self._conn = None
+        self._initialized = False
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:96-146 =====
+    def create_collection(
+        self,
+        name: str,
+        dimension: int = 1536,
+        distance: str = "cosine",
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Create a vector table."""
+        validate_identifier(name, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{name}"
+        
+        with self._conn.cursor() as cur:
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {table_name} (
+                    id VARCHAR(255) PRIMARY KEY,
+                    content TEXT,
+                    embedding VECTOR({dimension}),
+                    metadata JSON,
+                    content_hash VARCHAR(64),
+                    created_at DOUBLE
+                )
+            """)
+    
+    def delete_collection(self, name: str) -> bool:
+        """Delete a vector table."""
+        validate_identifier(name, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{name}"
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {table_name}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete collection {name}: {e}")
+            return False
+    
+    def collection_exists(self, name: str) -> bool:
+        """Check if table exists."""
+        validate_identifier(name, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{name}"
+        with self._conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT COUNT(*) FROM information_schema.tables 
+                WHERE table_schema = %s AND table_name = %s
+            """, (self.database, table_name))
+            return cur.fetchone()[0] > 0
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:159-182 =====
+    def insert(
+        self,
+        collection: str,
+        documents: List[KnowledgeDocument]
+    ) -> List[str]:
+        """Insert documents."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        ids = []
+        
+        with self._conn.cursor() as cur:
+            for doc in documents:
+                embedding_str = str(doc.embedding) if doc.embedding else None
+                cur.execute(f"""
+                    INSERT INTO {table_name} (id, content, embedding, metadata, content_hash, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (doc.id, doc.content, embedding_str,
+                      json.dumps(doc.metadata) if doc.metadata else None,
+                      doc.content_hash, doc.created_at))
+                ids.append(doc.id)
+        
+        return ids
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:184-207 =====
+    def upsert(
+        self,
+        collection: str,
+        documents: List[KnowledgeDocument]
+    ) -> List[str]:
+        """Upsert documents."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        ids = []
+        
+        with self._conn.cursor() as cur:
+            for doc in documents:
+                embedding_str = str(doc.embedding) if doc.embedding else None
+                cur.execute(f"""
+                    REPLACE INTO {table_name} (id, content, embedding, metadata, content_hash, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (doc.id, doc.content, embedding_str,
+                      json.dumps(doc.metadata) if doc.metadata else None,
+                      doc.content_hash, doc.created_at))
+                ids.append(doc.id)
+        
+        return ids
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:209-247 =====
+    def search(
+        self,
+        collection: str,
+        query_embedding: List[float],
+        limit: int = 5,
+        filters: Optional[Dict[str, Any]] = None,
+        score_threshold: Optional[float] = None
+    ) -> List[KnowledgeDocument]:
+        """Search for similar documents using vector search."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        embedding_str = str(query_embedding)
+        
+        with self._conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT id, content, metadata, content_hash, created_at,
+                       DOT_PRODUCT(embedding, %s) as score
+                FROM {table_name}
+                ORDER BY score DESC
+                LIMIT %s
+            """, (embedding_str, limit))
+            
+            documents = []
+            for row in cur.fetchall():
+                score = row[5] if len(row) > 5 else 0
+                if score_threshold and score < score_threshold:
+                    continue
+                
+                documents.append(KnowledgeDocument(
+                    id=row[0],
+                    content=row[1],
+                    metadata=self._deserialize_metadata(row[2]),
+                    content_hash=row[3],
+                    created_at=row[4]
+                ))
+            
+            return documents
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:249-279 =====
+    def get(
+        self,
+        collection: str,
+        ids: List[str]
+    ) -> List[KnowledgeDocument]:
+        """Get documents by IDs."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        placeholders = ','.join(['%s'] * len(ids))
+        
+        with self._conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT id, content, metadata, content_hash, created_at
+                FROM {table_name}
+                WHERE id IN ({placeholders})
+            """, ids)
+            
+            return [
+                KnowledgeDocument(
+                    id=row[0],
+                    content=row[1],
+                    metadata=self._deserialize_metadata(row[2]),
+                    content_hash=row[3],
+                    created_at=row[4]
+                )
+                for row in cur.fetchall()
+            ]
+
+    @staticmethod
+
+===== src/praisonai/praisonai/persistence/knowledge/singlestore_vector.py:319-347 =====
+    def delete(
+        self,
+        collection: str,
+        ids: Optional[List[str]] = None,
+        filters: Optional[Dict[str, Any]] = None
+    ) -> int:
+        """Delete documents."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        
+        with self._conn.cursor() as cur:
+            if ids:
+                placeholders = ','.join(['%s'] * len(ids))
+                cur.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", ids)
+            else:
+                cur.execute(f"DELETE FROM {table_name}")
+            return cur.rowcount
+    
+    def count(self, collection: str) -> int:
+        """Count documents."""
+        validate_identifier(collection, name="collection name")
+        self._init_client()
+        
+        table_name = f"{self.table_prefix}{collection}"
+        with self._conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {table_name}")
+            return cur.fetchone()[0]
+
+===== src/praisonai/praisonai/version.py:1-1 =====
+__version__ = "4.6.34"

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-wh29-fq99-4ww5",
+  "summary": "The first patch only checked for the exact $self->crlf sequence, which is normally CR+LF (\"\\015\\012\"). A bare LF (%0A) gets past the check. The second patch matches every newline form and treats only a space or tab after a newline as a header continuation.",
+  "bypass_reasons": [
+    {
+      "check": "lib/CGI/Simple.pm, header(): the newline check `if ($header =~ m/$CRLF/)` with `$CRLF = $self->crlf`. That value is normally the two-byte CR+LF, so the check only catches a full CR+LF.",
+      "bypass": "A header value that contains only a line feed, e.g. a query parameter with %0A passed into header()/redirect() as -type, -location or a custom header such as 'x' + LF + 'Set-Cookie: evil' or 'x' + LF + LF + '<script>...'. It does not contain CR+LF, so no die happens and the raw LF reaches the joined header block unchanged. Clients and servers accept a bare LF as a line ending, so the attacker can add headers or start the body early (response splitting, reflected XSS, open redirect, cache poisoning).",
+      "fixed_by": "lib/CGI/Simple.pm, header(): adds `$ALL_POSSIBLE_CRLF = qr/(?:\\r\\n|\\n|\\015\\012)/` and uses it for the invalid-newline check (m/$ALL_POSSIBLE_CRLF/). Any LF left in a header value now causes a die."
+    },
+    {
+      "check": "lib/CGI/Simple.pm, header(): the unfolding step `s/$CRLF(\\s)/$1/g` treats any \\s character after CRLF as folding whitespace, including LF, CR, FF and VT.",
+      "bypass": "A value such as 'x' + CR + LF + LF + 'Evil: hdr'. The unfolding step takes CR+LF followed by LF as a continuation and replaces it with a single LF, which leaves a bare LF before attacker text. The following CRLF-only check misses it, so the newline reaches the output headers and allows header injection or response splitting.",
+      "fixed_by": "lib/CGI/Simple.pm, header(): unfolding becomes `s/$ALL_POSSIBLE_CRLF([ \\t])/$1/g`, which folds only before a space or horizontal tab as RFC 822 LWSP-char requires. A newline after a newline is no longer folded and is rejected by the broader newline check."
+    }
+  ]
+}

@@ -1,0 +1,621 @@
+Determine whether the following code contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== lib/Froxlor/Api/ApiParameter.php:119-141 =====
+	protected function getParam(?string $param = null, bool $optional = false, $default = '')
+	{
+		// does it exist?
+		if (!isset($this->cmd_params[$param])) {
+			if ($optional === false) {
+				// get module + function for better error-messages
+				$inmod = $this->getModFunctionString();
+				throw new Exception('Requested parameter "' . $param . '" could not be found for "' . $inmod . '"', 404);
+			}
+			return $default;
+		}
+		// is it empty? - test really on string, as value 0 is being seen as empty by php
+		if (!is_array($this->cmd_params[$param]) && trim($this->cmd_params[$param]) === "") {
+			if ($optional === false) {
+				// get module + function for better error-messages
+				$inmod = $this->getModFunctionString();
+				throw new Exception('Requested parameter "' . $param . '" is empty where it should not be for "' . $inmod . '"', 406);
+			}
+			return '';
+		}
+		// everything else is fine
+		return $this->cmd_params[$param];
+	}
+
+===== lib/Froxlor/Api/Commands/DomainZones.php:70-100 =====
+	public function add()
+	{
+		if (Settings::Get('system.dnsenabled') != '1') {
+			throw new Exception("DNS service not enabled on this system", 405);
+		}
+
+		if ($this->isAdmin() == false && $this->getUserDetail('dnsenabled') != '1') {
+			throw new Exception("You cannot access this resource", 405);
+		}
+
+		$id = $this->getParam('id', true, 0);
+		$dn_optional = $id > 0;
+		$domainname = $this->getParam('domainname', $dn_optional, '');
+
+		// get requested domain
+		$result = $this->apiCall('SubDomains.get', [
+			'id' => $id,
+			'domainname' => $domainname
+		]);
+		$id = $result['id'];
+
+		// parameters
+		$record = $this->getParam('record', true, null);
+		$type = $this->getParam('type', true, 'A');
+		$prio = $this->getParam('prio', true, null);
+		$content = $this->getParam('content', true, null);
+		$ttl = $this->getParam('ttl', true, 18000);
+
+		if ($result['parentdomainid'] != '0') {
+			throw new Exception("DNS zones can only be generated for the main domain, not for subdomains", 406);
+		}
+
+===== lib/Froxlor/Api/Commands/DomainZones.php:147-160 =====
+
+		// TODO regex validate content for invalid characters
+
+		if ($ttl <= 0) {
+			$ttl = 18000;
+		}
+
+		$content = trim($content);
+		if (empty($content)) {
+			$errors[] = lng('error.dns_content_empty');
+		}
+
+		if ($type != 'CNAME') {
+			// check whether there is a CNAME-record for the same resource
+
+===== lib/Froxlor/Api/Commands/DomainZones.php:204-229 =====
+					}
+				}
+				// check www-alias setting
+				if ($result['wwwserveralias'] == '1' && $result['iswildcarddomain'] == '0' && $record == 'www') {
+					$errors[] = lng('error.no_wwwcnamae_ifwwwalias');
+				}
+			}
+			// append trailing dot (again)
+			$content .= '.';
+		} elseif ($type == 'LOC' && !empty($content)) {
+			if (!Validate::validateDnsLoc($content)) {
+				$errors[] = lng('error.dns_loc_invalid');
+			} else {
+				// keep content
+				$content = $content;
+			}
+		} elseif ($type == 'MX') {
+			if ($prio === null || $prio < 0) {
+				$errors[] = lng('error.dns_mx_prioempty');
+			}
+			// check for trailing dot
+			if (substr($content, -1) == '.') {
+				// remove it for checks
+				$content = substr($content, 0, -1);
+			}
+			if (!empty($content) && !Validate::validateDomain($content)) {
+
+===== lib/Froxlor/Api/Commands/DomainZones.php:249-274 =====
+			if (substr($content, -1) == '.') {
+				// remove it for checks
+				$content = substr($content, 0, -1);
+			}
+			if (!Validate::validateDomain($content)) {
+				$errors[] = lng('error.dns_ns_invaliddom');
+			}
+			// append trailing dot (again)
+			$content .= '.';
+		} elseif ($type == 'RP' && !empty($content)) {
+			if (!Validate::validateDnsRp($content)) {
+				$errors[] = lng('error.dns_rp_invalid');
+			} else {
+				// keep content
+				$content = $content;
+			}
+		} elseif ($type == 'SRV') {
+			if ($prio === null || $prio < 0) {
+				$errors[] = lng('error.dns_srv_prioempty');
+			}
+			// check only last part of content, as it can look like:
+			// _service._proto.name. TTL class SRV priority weight port target.
+			$_split_content = explode(" ", $content);
+			// SRV content must be [weight] [port] [target]
+			if (count($_split_content) != 3) {
+				$errors[] = lng('error.dns_srv_invalidcontent');
+
+===== lib/Froxlor/Api/Commands/DomainZones.php:291-360 =====
+						$errors[] = lng('error.dns_srv_noalias');
+						break;
+					}
+				}
+			}
+			// append trailing dot if there's none
+			if (substr($content, -1) != '.') {
+				$content .= '.';
+			}
+		} elseif ($type == 'SSHFP' && !empty($content)) {
+			if (!Validate::validateDnsSshfp($content)) {
+				$errors[] = lng('error.dns_sshfp_invalid');
+			} else {
+				// keep content
+				$content = $content;
+			}
+		} elseif ($type == 'TLSA' && !empty($content)) {
+			if (!Validate::validateDnsTlsa($content)) {
+				$errors[] = lng('error.dns_tlsa_invalid');
+			} else {
+				// keep content
+				$content = $content;
+			}
+		} elseif ($type == 'TXT' && !empty($content)) {
+			// check that TXT content is enclosed in " "
+			$content = Dns::encloseTXTContent($content);
+		}
+
+		$new_entry = [
+			'record' => $record,
+			'type' => $type,
+			'prio' => (int)$prio,
+			'content' => $content,
+			'ttl' => (int)$ttl,
+			'domain_id' => (int)$id
+		];
+		ksort($new_entry);
+
+		// check for duplicate
+		foreach ($dom_entries as $existing_entry) {
+			// compare json-encoded string of array
+			$check_entry = $existing_entry;
+			// new entry has no ID yet
+			unset($check_entry['id']);
+			// sort by key
+			ksort($check_entry);
+			// format integer fields to real integer (as they are read as string from the DB)
+			$check_entry['prio'] = (int)$check_entry['prio'];
+			$check_entry['ttl'] = (int)$check_entry['ttl'];
+			$check_entry['domain_id'] = (int)$check_entry['domain_id'];
+			// encode both
+			$check_entry = json_encode($check_entry);
+			$new = json_encode($new_entry);
+			// compare
+			if ($check_entry === $new) {
+				$errors[] = lng('error.dns_duplicate_entry');
+				unset($check_entry);
+				break;
+			}
+		}
+
+		if (empty($errors)) {
+			$ins_stmt = Database::prepare("
+				INSERT INTO `" . TABLE_DOMAIN_DNS . "` SET
+				`record` = :record,
+				`type` = :type,
+				`prio` = :prio,
+				`content` = :content,
+				`ttl` = :ttl,
+				`domain_id` = :domain_id
+
+===== lib/Froxlor/Cron/Dns/Bind.php:100-122 =====
+	private function walkDomainList($domain, $domains)
+	{
+		$zoneContent = '';
+		$subzones = '';
+
+		foreach ($domain['children'] as $child_domain_id) {
+			$subzones .= $this->walkDomainList($domains[$child_domain_id], $domains);
+		}
+
+		if ($domain['zonefile'] == '') {
+			// check for system-hostname
+			$isFroxlorHostname = false;
+			if (isset($domain['froxlorhost']) && $domain['froxlorhost'] == 1) {
+				$isFroxlorHostname = true;
+			}
+
+			if (!$domain['is_child']) {
+				$zoneContent = (string)Dns::createDomainZone(($domain['id'] == 'none') ? $domain : $domain['id'], $isFroxlorHostname);
+				$domain['zonefile'] = 'domains/' . $domain['domain'] . '.zone';
+				$zonefile_name = FileDir::makeCorrectFile(Settings::Get('system.bindconf_directory') . '/' . $domain['zonefile']);
+				$zonefile_handler = fopen($zonefile_name, 'w');
+				fwrite($zonefile_handler, $zoneContent . $subzones);
+				fclose($zonefile_handler);
+
+===== lib/Froxlor/Dns/Dns.php:86-110 =====
+	public static function createDomainZone($domain_id, bool $froxlorhostname = false, bool $isMainButSubTo = false)
+	{
+		if (!$froxlorhostname) {
+			// get domain-name
+			$dom_stmt = Database::prepare("SELECT * FROM `" . TABLE_PANEL_DOMAINS . "` WHERE id = :did");
+			$domain = Database::pexecute_first($dom_stmt, [
+				'did' => $domain_id
+			]);
+		} else {
+			$domain = $domain_id;
+		}
+
+		if (!isset($domain['isbinddomain']) || $domain['isbinddomain'] != '1') {
+			return;
+		}
+
+		$dom_entries = [];
+		if (!$froxlorhostname) {
+			// select all entries
+			$sel_stmt = Database::prepare("SELECT * FROM `" . TABLE_DOMAIN_DNS . "` WHERE domain_id = :did ORDER BY id ASC");
+			Database::pexecute($sel_stmt, [
+				'did' => $domain_id
+			]);
+			$dom_entries = $sel_stmt->fetchAll(PDO::FETCH_ASSOC);
+		}
+
+===== lib/Froxlor/Dns/Dns.php:233-298 =====
+		foreach ($dom_entries as $entry) {
+			if (array_key_exists($entry['type'], $required_entries)
+				&& array_key_exists( md5($entry['record']), $required_entries[$entry['type']])
+			) {
+				unset($required_entries[$entry['type']][md5($entry['record'])]);
+			}
+			if (Settings::Get('system.dns_createcaaentry') == '1'
+				&& $entry['type'] == 'CAA'
+				&& strtolower(substr($entry['content'], 0, 7 )) == '"v=caa1'
+			) {
+				// unset special CAA required-entry
+				unset($required_entries[$entry['type']][md5("@CAA@")]);
+			}
+			if (Settings::Get('spf.use_spf') == '1'
+				&& $entry['type'] == 'TXT'
+				&& (strtolower(substr($entry['content'], 0, 7)) == '"v=spf1' || strtolower(substr($entry['content'], 0, 6)) == 'v=spf1')
+			) {
+				// unset special spf required-entry
+				if ($entry['record'] == '@') {
+					unset($required_entries[$entry['type']][md5("@SPF@")]);
+				} else {
+					// subdomain
+					unset($required_entries[$entry['type']][md5("@SPF@." . $entry['record'])]);
+				}
+			}
+			if (Settings::Get('dmarc.use_dmarc') == '1'
+				&& $entry['type'] == 'TXT'
+				&& ($entry['record'] == '_dmarc' || substr($entry['record'], 0, 7) == '_dmarc.')
+				&& (strtolower(substr($entry['content'], 0, 9)) == '"v=dmarc1' || strtolower(substr($entry['content'], 0, 8)) == 'v=dmarc1')
+			) {
+				// unset special dmarc required-entry
+				if ($entry['record'] == '_dmarc') {
+					unset($required_entries[$entry['type']][md5("@DMARC@")]);
+				} else {
+					// subdomain
+					unset($required_entries[$entry['type']][md5("@DMARC@" . substr($entry['record'], 6))]);
+				}
+			}
+			if (empty($primary_ns) && $entry['record'] == '@' && $entry['type'] == 'NS') {
+				// use the first NS entry pertaining to the current domain as primary ns
+				$primary_ns = $entry['content'];
+			}
+			// check for CNAME on @, www- or wildcard-Alias and remove A/AAAA record accordingly
+			foreach (['@', 'www', '*'] as $crecord) {
+				if ($entry['type'] == 'CNAME'
+					&& $entry['record'] == '@'
+					&& (array_key_exists(md5($crecord), $required_entries['A']) || array_key_exists(md5($crecord), $required_entries['AAAA']))
+				) {
+					unset($required_entries['A'][md5($crecord)]);
+					unset($required_entries['AAAA'][md5($crecord)]);
+				}
+			}
+			// also allow overriding of auto-generated values (imap,pop3,mail,smtp) if enabled in the settings
+			if (Settings::Get('system.dns_createmailentry')) {
+				foreach (['imap', 'pop3', 'mail', 'smtp'] as $crecord) {
+					if ($entry['type'] == 'CNAME'
+						&& $entry['record'] == $crecord
+						&& (array_key_exists(md5($crecord), $required_entries['A']) || array_key_exists(md5($crecord), $required_entries['AAAA']))
+					) {
+						unset($required_entries['A'][md5($crecord)]);
+						unset($required_entries['AAAA'][md5($crecord)]);
+					}
+				}
+			}
+			$zonerecords[] = new DnsEntry($entry['record'], $entry['type'], $entry['content'], $entry['prio'] ?? 0, $entry['ttl']);
+		}
+
+===== lib/Froxlor/Dns/Dns.php:522-529 =====
+		$zone = new DnsZone(
+			(int)Settings::Get('system.defaultttl'),
+			$domain['domain'],
+			$domain['bindserial'],
+			$zonerecords
+		);
+
+		return $zone;
+
+===== lib/Froxlor/Dns/Dns.php:571-592 =====
+	public static function encloseTXTContent(string $txt_content, bool $isMultiLine = false): string
+	{
+		// check that TXT content is enclosed in " "
+		if (!$isMultiLine && Settings::Get('system.dns_server') != 'PowerDNS') {
+			if (substr($txt_content, 0, 1) != '"') {
+				$txt_content = '"' . $txt_content;
+			}
+			if (substr($txt_content, -1) != '"') {
+				$txt_content .= '"';
+			}
+		}
+		if (Settings::Get('system.dns_server') == 'PowerDNS') {
+			// no quotation for PowerDNS
+			if (substr($txt_content, 0, 1) == '"') {
+				$txt_content = substr($txt_content, 1);
+			}
+			if (substr($txt_content, -1) == '"') {
+				$txt_content = substr($txt_content, 0, -1);
+			}
+		}
+		return $txt_content;
+	}
+
+===== lib/Froxlor/Dns/DnsEntry.php:47-55 =====
+	public function __construct(string $record = '', string $type = 'A', string $content = null, int $prio = 0, int $ttl = 0, string $class = 'IN')
+	{
+		$this->record = $record;
+		$this->type = $type;
+		$this->content = $content;
+		$this->priority = $prio;
+		$this->ttl = ($ttl <= 0 ? Settings::Get('system.defaultttl') : $ttl);
+		$this->class = $class;
+	}
+
+===== lib/Froxlor/Dns/DnsEntry.php:57-84 =====
+	public function __toString()
+	{
+		$_content = $this->content;
+		// check content length for txt records for bind9 (multiline)
+		if (Settings::Get('system.dns_server') != 'pdns' && $this->type == 'TXT' && strlen($_content) >= 255) {
+			// split string
+			$_contentlines = str_split($_content, 254);
+			// first line
+			$_l = array_shift($_contentlines);
+			// check for starting quote
+			if (substr($_l, 0, 1) == '"') {
+				$_l = substr($_l, 1);
+			}
+			$_content = '("' . $_l . '"' . PHP_EOL;
+			$_l = array_pop($_contentlines);
+			// check for ending quote
+			if (substr($_l, -1) == '"') {
+				$_l = substr($_l, 0, -1);
+			}
+			foreach ($_contentlines as $_cl) {
+				// lines in between
+				$_content .= "\t\t\t\t" . '"' . $_cl . '"' . PHP_EOL;
+			}
+			// last line
+			$_content .= "\t\t\t\t" . '"' . $_l . '")';
+		}
+		return $this->record . "\t" . $this->ttl . "\t" . $this->class . "\t" . $this->type . "\t" . (($this->priority >= 0 && ($this->type == 'MX' || $this->type == 'SRV')) ? $this->priority . "\t" : "") . $_content . PHP_EOL;
+	}
+
+===== lib/Froxlor/Dns/DnsZone.php:51-61 =====
+	public function __toString()
+	{
+		$zone_file = "\$TTL " . $this->ttl . PHP_EOL;
+		$zone_file .= "\$ORIGIN " . $this->origin . "." . PHP_EOL;
+		if (!empty($this->records)) {
+			foreach ($this->records as $record) {
+				$zone_file .= (string)$record;
+			}
+		}
+		return $zone_file;
+	}
+
+===== lib/Froxlor/Validate/Validate.php:353-560 =====
+	/**
+	 * validates whether a given base64 string decodes to an image
+	 *
+	 * @param string $base64string
+	 * @return bool
+	 * @throws Exception
+	 */
+	public static function validateBase64Image(string $base64string)
+	{
+
+		if (!extension_loaded('gd')) {
+			Response::standardError('phpgdextensionnotavailable', null, true);
+		}
+
+		// Decode the base64 string
+		$data = base64_decode($base64string);
+
+		// Create an image from the decoded data
+		$image = @imagecreatefromstring($data);
+
+		// Check if the image was created successfully
+		if (!$image) {
+			return false;
+		}
+
+		// Get the MIME type of the image
+		$mime = image_type_to_mime_type(getimagesizefromstring($data)[2]);
+
+		// Check if the MIME type is a valid image MIME type
+		if (strpos($mime, 'image/') !== 0) {
+			return false;
+		}
+
+		// If everything is okay, return true
+		return true;
+	}
+
+	public static function validateDnsLoc(string $input)
+	{
+		$pattern = '/^
+        (\d{1,2})\s+                # latitude degrees
+        (\d{1,2})\s+                # latitude minutes
+        (\d{1,2}(?:\.\d+)?)\s+      # latitude seconds
+        ([NS])\s+                   # latitude direction
+        (\d{1,3})\s+                # longitude degrees
+        (\d{1,2})\s+                # longitude minutes
+        (\d{1,2}(?:\.\d+)?)\s+      # longitude seconds
+        ([EW])\s+                   # longitude direction
+        (-?\d+(?:\.\d+)?)m          # altitude
+        (?:\s+(\d+(?:\.\d+)?)m      # size (optional)
+        (?:\s+(\d+(?:\.\d+)?)m      # horiz precision (optional)
+        (?:\s+(\d+(?:\.\d+)?)m)?    # vert precision (optional)
+        )?)?$/x';
+
+		if (!preg_match($pattern, $input, $matches)) {
+			return false;
+		}
+
+		[
+			,
+			$latDeg, $latMin, $latSec, $latDir,
+			$lonDeg, $lonMin, $lonSec, $lonDir,
+			$alt,
+			$size, $hPrec, $vPrec
+		] = $matches + array_fill(0, 13, null);
+
+		// Range checks
+		if ($latDeg > 90) return false;
+		if ($latMin > 59) return false;
+		if ($latSec >= 60) return false;
+
+		if ($lonDeg > 180) return false;
+		if ($lonMin > 59) return false;
+		if ($lonSec >= 60) return false;
+
+		return $input;
+	}
+
+	public static function validateDnsRp(string $input)
+	{
+		$parts = preg_split('/\s+/', trim($input));
+
+		if (count($parts) !== 2) {
+			return false;
+		}
+
+		[$mboxDname, $txtDname] = $parts;
+
+		// remove trailing dot if any
+		$mboxDname = rtrim($mboxDname, '.');
+		$txtDname  = rtrim($txtDname, '.');
+
+		if (!self::validateDomain($mboxDname)) {
+			return false;
+		}
+
+		if (!self::validateDomain($txtDname)) {
+			return false;
+		}
+
+		return $input;
+	}
+
+	public static function validateDnsSshfp(string $input)
+	{
+		$parts = preg_split('/\s+/', trim($input));
+
+		if (count($parts) !== 3) {
+			return false;
+		}
+
+		[$algorithm, $type, $fingerprint] = $parts;
+
+		// ---- algorithm ----
+		$validAlgorithms = [1, 2, 3, 4, 6];
+
+		if (!ctype_digit($algorithm) || !in_array((int)$algorithm, $validAlgorithms, true)) {
+			return false;
+		}
+
+		// ---- fingerprint type ----
+		$validTypes = [1, 2];
+
+		if (!ctype_digit($type) || !in_array((int)$type, $validTypes, true)) {
+			return false;
+		}
+
+		// ---- check fingerprint ----
+		if (!ctype_xdigit($fingerprint)) {
+			return false;
+		}
+
+		$type = (int)$type;
+
+		switch ($type) {
+			case 1: // SHA-1
+				$expectedLength = 40;
+				break;
+
+			case 2: // SHA-256
+				$expectedLength = 64;
+				break;
+
+			default:
+				$expectedLength = 0;
+				break;
+		}
+
+		if (strlen($fingerprint) !== $expectedLength) {
+			return false;
+		}
+
+		return $input;
+	}
+
+	public static function validateDnsTlsa(string $input)
+	{
+		$parts = preg_split('/\s+/', trim($input));
+
+		if (count($parts) !== 4) {
+			return false;
+		}
+
+		[$usage, $selector, $matchingType, $data] = $parts;
+
+		// ---- usage ----
+		$validUsage = [0, 1, 2, 3];
+
+		if (!ctype_digit($usage) || !in_array((int)$usage, $validUsage, true)) {
+			return false;
+		}
+
+		// ---- selector ----
+		$validSelector = [0, 1];
+
+		if (!ctype_digit($selector) || !in_array((int)$selector, $validSelector, true)) {
+			return false;
+		}
+
+		// ---- matching type ----
+		$validMatching = [0, 1, 2];
+
+		if (!ctype_digit($matchingType) || !in_array((int)$matchingType, $validMatching, true)) {
+			return false;
+		}
+
+		// ---- certificate association data ----
+		if (!ctype_xdigit($data)) {
+			return false;
+		}
+
+		$matchingType = (int)$matchingType;
+
+		if ($matchingType === 1 && strlen($data) !== 64) {
+			return false; // SHA-256
+		}
+
+		if ($matchingType === 2 && strlen($data) !== 128) {
+			return false; // SHA-512
+		}
+
+		if ($matchingType === 0 && strlen($data) < 2) {
+			return false; // at least 1 byte hex
+		}
+
+		return $input;
+	}
+}

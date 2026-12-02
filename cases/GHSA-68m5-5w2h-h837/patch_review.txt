@@ -1,0 +1,696 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/client/src/app/_helpers/utils.ts b/client/src/app/_helpers/utils.ts
+--- a/client/src/app/_helpers/utils.ts
++++ b/client/src/app/_helpers/utils.ts
+@@ -320,6 +320,22 @@ static
+             }
+         });
+         return result;
++    };
++
++    static copyToClipboard(text) {
++        // Create a temporary textarea element
++        const textarea = document.createElement('textarea');
++        textarea.value = text;
++        // Make the textarea hidden
++        textarea.style.position = 'fixed';
++        textarea.style.opacity = '0';
++        // Append the textarea to the document
++        document.body.appendChild(textarea);
++        // Select and copy the text from the textarea
++        textarea.select();
++        document.execCommand('copy');
++        // Remove the textarea from the document
++        document.body.removeChild(textarea);
+     }
+ }
+ 
+diff --git a/client/src/app/device/device-list/device-list.component.html b/client/src/app/device/device-list/device-list.component.html
+--- a/client/src/app/device/device-list/device-list.component.html
++++ b/client/src/app/device/device-list/device-list.component.html
+@@ -104,21 +104,27 @@
+             </mat-cell>
+         </ng-container>
+ 
+-        <!-- Info Column -->
+-        <ng-container matColumnDef="info">
+-            <mat-header-cell *matHeaderCellDef mat-sort-header> </mat-header-cell>
+-            <mat-cell *matCellDef="let element" [jsonTooltip]="element">
+-                <mat-icon>data_object</mat-icon>
+-            </mat-cell>
+-        </ng-container>
+-
+         <!-- Button edit options row -->
+         <ng-container matColumnDef="options">
+             <mat-header-cell *matHeaderCellDef></mat-header-cell>
+             <mat-cell *matCellDef="let element">
+-                <button *ngIf="!readonly && deviceSelected.type !== deviceType.internal" mat-icon-button (click)="$event.stopPropagation();onEditOptions(element)" class="options" matTooltip="{{'device.list-options' | translate}}">
++                <button mat-icon-button 
++                        [matMenuTriggerFor]="options">
+                     <mat-icon>more_vert</mat-icon>
+                 </button>
++                <mat-menu #options="matMenu" xPosition="before">
++                    <button *ngIf="!readonly && deviceSelected.type !== deviceType.internal" 
++                            mat-menu-item
++                            class="context-menu"
++                            (click)="onEditOptions(element)">
++                        {{'device.list-options' | translate}}
++                    </button>
++                    <button mat-menu-item 
++                            class="context-menu"
++                            (click)="onCopyTagToClipboard(element)">
++                        {{'device.list-clipboard' | translate}}
++                    </button>
++                </mat-menu>
+             </mat-cell>
+         </ng-container>
+ 
+diff --git a/client/src/app/device/device-list/device-list.component.ts b/client/src/app/device/device-list/device-list.component.ts
+--- a/client/src/app/device/device-list/device-list.component.ts
++++ b/client/src/app/device/device-list/device-list.component.ts
+@@ -29,7 +29,7 @@
+ 
+ export class DeviceListComponent implements OnInit, AfterViewInit {
+ 
+-    readonly defAllColumns = ['select', 'name', 'address', 'device', 'type', 'value', 'timestamp', 'warning', 'logger', 'info', 'options', 'remove'];
++    readonly defAllColumns = ['select', 'name', 'address', 'device', 'type', 'value', 'timestamp', 'warning', 'logger', 'options', 'remove'];
+     readonly defInternalColumns = ['select', 'name', 'device', 'type', 'value', 'timestamp', 'options', 'remove'];
+     readonly defAllRowWidth = 1400;
+     readonly defClientRowWidth = 1400;
+@@ -407,6 +407,10 @@     editTopics(topic: Tag = null) {
+         }
+     }
+ 
++    onCopyTagToClipboard(tag: Tag) {
++        Utils.copyToClipboard(JSON.stringify(tag));
++    }
++
+     private addTopicSubscription(oldTopic: Tag, topics: Tag[]) {
+         if (topics) {
+             let existNames = Object.values(this.deviceSelected.tags).filter((t: Tag) => { if (!oldTopic || t.id !== oldTopic.id) {return t.name;} }).map((t: Tag) => t.name);
+diff --git a/server/api/command/index.js b/server/api/command/index.js
+--- a/server/api/command/index.js
++++ b/server/api/command/index.js
+@@ -66,9 +66,10 @@
+             } else {
+                 if (req.query.cmd === CommanTypeEnum.reportDownload) {
+                     try {
+-                        var reportPath = path.join(runtime.settings.reportsDir, req.query.name);
++                        const fileName = req.query.name.replace(new RegExp('../', 'g'), '');
++                        var reportPath = path.join(runtime.settings.reportsDir, fileName);
+                         if (!fs.existsSync(reportPath)) {
+-                            reportPath = path.join(process.cwd(), runtime.settings.reportsDir, req.query.name);
++                            reportPath = path.join(process.cwd(), runtime.settings.reportsDir, fileName);
+                         }
+                         if (fs.existsSync(reportPath)) {
+                             res.sendFile(reportPath, (err) => {
+@@ -90,6 +91,33 @@
+             }
+         });
+ 
++        /**
++         * POST set tag value report
++         */
++         commandApp.post("/api/setTagValue", secureFnc, function (req, res, next) {
++            var groups = checkGroupsFnc(req);
++            if (res.statusCode === 403) {
++                runtime.logger.error("api post setTagValue: Tocken Expired");
++            } else if (authJwt.adminGroups.indexOf(groups) === -1 ) {
++                res.status(401).json({error:"unauthorized_error", message: "Unauthorized!"});
++                runtime.logger.error("api post command: Unauthorized");
++            } else {
++                try {
++                    if (req.body.id && req.body.value) {
++                        if (runtime.devices.setTagValue(req.body.id, req.body.value)) {
++                            res.end();
++                        } else {
++                            res.status(400).json({ error: "not_found", message: 'tag id not found!'});
++                            runtime.logger.error("api post setTagValue: " + 'id not found!');
++                        }
++                    }
++                } catch (error) {
++                    res.status(400).json({ error: "error", message: error});
++                    runtime.logger.error("api post setTagValue: " + error);
++                }
++            }
++        });
++
+         return commandApp;
+     }
+ }
+diff --git a/server/api/diagnose/index.js b/server/api/diagnose/index.js
+--- a/server/api/diagnose/index.js
++++ b/server/api/diagnose/index.js
+@@ -67,7 +67,8 @@
+                 runtime.logger.error("api get logs: Unauthorized!");
+             } else {
+                 try {
+-                    var logFileName = req.query.file || 'fuxa.log';
++                    const fileName = req.query.file.replace(new RegExp('../', 'g'), '');
++                    var logFileName = fileName || 'fuxa.log';
+                     var logPath = runtime.logger.logDir();
+                     if (!fs.existsSync(logPath)) {
+                         logPath = path.join(process.cwd(), runtime.logger.logDir());
+
+===== client/src/app/_helpers/utils.ts:303-344 =====
+    /** Merge of array of object, the next overwrite the last */
+    static mergeDeep(...objArray) {
+        const result = {};
+        objArray.forEach((obj) => {
+            if (obj) {
+                Object.keys(obj).forEach((key) => {
+                    if (obj[key] && typeof obj[key] === 'object' && !Array.isArray(obj[key])) {
+                        result[key] = Utils.mergeDeep(result[key], obj[key]);
+                    } else if (Array.isArray(obj[key])) {
+                        if (!Array.isArray(result[key])) {
+                            result[key] = [];
+                        }
+                        result[key] = result[key].concat(obj[key]);
+                    } else {
+                        result[key] = obj[key];
+                    }
+                });
+            }
+        });
+        return result;
+    };
+
+    static copyToClipboard(text) {
+        // Create a temporary textarea element
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        // Make the textarea hidden
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        // Append the textarea to the document
+        document.body.appendChild(textarea);
+        // Select and copy the text from the textarea
+        textarea.select();
+        document.execCommand('copy');
+        // Remove the textarea from the document
+        document.body.removeChild(textarea);
+    }
+}
+
+@Pipe({
+    name: 'enumToArray'
+})
+
+===== client/src/app/device/device-list/device-list.component.html:1-149 =====
+<div class="container">
+    <div class="filter" *ngIf="deviceSelected" style="color:var(--formInputColor)">
+        <button mat-icon-button title="Device Map" (click)="onGoBack()" style="margin-right:10px;margin-left:-10px;">
+            <mat-icon aria-label="Show devices map">arrow_back</mat-icon>
+        </button>
+        <div class="my-form-field" style="padding-right: 10px;">
+            <span>{{'device.list-device' | translate}}</span>
+            <mat-select [(value)]="deviceSelected" style="width: 300px"
+                (selectionChange)="onDeviceChange($event.source)">
+                <mat-option *ngFor="let device of devicesValue()" [value]="device">
+                    {{ device.name }}
+                </mat-option>
+            </mat-select>
+        </div>
+        <div class="my-form-field" style="padding-right: 10px;">
+            <span>{{'device.list-filter' | translate}}</span>
+            <input (keyup)="applyFilter($event.target.value)" style="width: 450px" type="text">
+        </div>
+    </div>
+    <mat-table #table [dataSource]="dataSource" matSort>
+        <!-- Checkbox Column -->
+        <ng-container matColumnDef="select">
+            <mat-header-cell *matHeaderCellDef [ngClass]="'selectidthClass'">
+                <button *ngIf="!readonly && isDeviceToEdit" mat-icon-button (click)="onAddTag()" class="remove" matTooltip="{{'device.list-add' | translate}}">
+                    <mat-icon>add</mat-icon>
+                </button>
+            </mat-header-cell>
+            <mat-cell *matCellDef="let element" [ngClass]="'selectidthClass'">
+                <button mat-icon-button (click)="onEditRow(element)" class="remove" matTooltip="{{'device.list-edit' | translate}}"
+                    *ngIf="!readonly && isToEdit(deviceSelected.type, element)">
+                    <mat-icon>edit</mat-icon>
+                </button>
+            </mat-cell>
+        </ng-container>
+
+        <!-- Name Column -->
+        <ng-container matColumnDef="name">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-name' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{getTagLabel(element)}} </mat-cell>
+        </ng-container>
+
+        <!-- Address Column -->
+        <ng-container matColumnDef="address">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-address' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{getAddress(element)}} </mat-cell>
+        </ng-container>
+
+        <!-- Device Column -->
+        <ng-container matColumnDef="device">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-device' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{deviceSelected.name}} </mat-cell>
+        </ng-container>
+
+        <!-- Device Column -->
+        <ng-container matColumnDef="type">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-type' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{element.type}} </mat-cell>
+        </ng-container>
+
+        <!-- Min Column -->
+        <ng-container matColumnDef="min">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-min' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{element.min}} </mat-cell>
+        </ng-container>
+
+        <!-- Max Column -->
+        <ng-container matColumnDef="max">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-max' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{element.max}} </mat-cell>
+        </ng-container>
+
+        <!-- Value Column -->
+        <ng-container matColumnDef="value">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-value' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{element.value}} </mat-cell>
+        </ng-container>
+
+        <!-- Timestamp Column -->
+        <ng-container matColumnDef="timestamp">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> {{'device.list-timestamp' | translate}} </mat-header-cell>
+            <mat-cell *matCellDef="let element"> {{element.timestamp | date : 'dd-MM-yyyy HH:mm:ss' }} </mat-cell>
+        </ng-container>
+        
+        <!-- Logger Column -->
+        <ng-container matColumnDef="logger">
+            <mat-header-cell *matHeaderCellDef mat-sort-header> </mat-header-cell>
+            <mat-cell *matCellDef="let element">
+                <div *ngIf="element.daq && element.daq.enabled">
+                    <mat-icon>storage</mat-icon>
+                    <span *ngIf="element.daq.interval" style="display: inline-block;vertical-align: super;">
+                        {{element.daq.interval}} s
+                    </span>
+                </div>
+            </mat-cell>
+        </ng-container>
+
+        <!-- Warning Column -->
+        <ng-container matColumnDef="warning">
+            <mat-header-cell *matHeaderCellDef mat-sort-header></mat-header-cell>
+            <mat-cell *matCellDef="let element" [matTooltip]="element.error ? element.error : null" matTooltipPosition="left">
+                <button mat-icon-button *ngIf="element.error" class="warning">
+                    <mat-icon>warning_amber</mat-icon>
+                </button>
+            </mat-cell>
+        </ng-container>
+
+        <!-- Button edit options row -->
+        <ng-container matColumnDef="options">
+            <mat-header-cell *matHeaderCellDef></mat-header-cell>
+            <mat-cell *matCellDef="let element">
+                <button mat-icon-button 
+                        [matMenuTriggerFor]="options">
+                    <mat-icon>more_vert</mat-icon>
+                </button>
+                <mat-menu #options="matMenu" xPosition="before">
+                    <button *ngIf="!readonly && deviceSelected.type !== deviceType.internal" 
+                            mat-menu-item
+                            class="context-menu"
+                            (click)="onEditOptions(element)">
+                        {{'device.list-options' | translate}}
+                    </button>
+                    <button mat-menu-item 
+                            class="context-menu"
+                            (click)="onCopyTagToClipboard(element)">
+                        {{'device.list-clipboard' | translate}}
+                    </button>
+                </mat-menu>
+            </mat-cell>
+        </ng-container>
+
+        <!-- Button remove Column -->
+        <ng-container matColumnDef="remove">
+            <mat-header-cell *matHeaderCellDef>
+                <button *ngIf="!readonly" mat-icon-button (click)="onRemoveAll()" class="remove" matTooltip="{{'device.list-remove-all' | translate}}">
+                    <mat-icon>clear</mat-icon>
+                </button>
+            </mat-header-cell>
+            <mat-cell *matCellDef="let element">
+                <button *ngIf="!readonly" mat-icon-button (click)="$event.stopPropagation();onRemoveRow(element)" class="remove" matTooltip="{{'device.list-remove' | translate}}">
+                    <mat-icon>clear</mat-icon>
+                </button>
+            </mat-cell>
+        </ng-container>
+
+        <mat-header-row *matHeaderRowDef="displayedColumns" [ngStyle]="{'min-width.px': tableWidth}"></mat-header-row>
+        <mat-row *matRowDef="let row; columns: displayedColumns;" class="my-mat-row" [ngStyle]="{'min-width.px': tableWidth}"></mat-row>
+    </mat-table>
+    <mat-paginator [pageSizeOptions]="[10, 25, 100]" [pageSize]="25" style="position: relative; right: 100px;"></mat-paginator>
+</div>
+
+===== client/src/app/device/device-list/device-list.component.ts:29-64 =====
+
+export class DeviceListComponent implements OnInit, AfterViewInit {
+
+    readonly defAllColumns = ['select', 'name', 'address', 'device', 'type', 'value', 'timestamp', 'warning', 'logger', 'options', 'remove'];
+    readonly defInternalColumns = ['select', 'name', 'device', 'type', 'value', 'timestamp', 'options', 'remove'];
+    readonly defAllRowWidth = 1400;
+    readonly defClientRowWidth = 1400;
+    readonly defInternalRowWidth = 1200;
+
+    displayedColumns = this.defAllColumns;
+
+    dataSource = new MatTableDataSource([]);
+    selection = new SelectionModel<Element>(true, []);
+    devices: Device[];
+    dirty = false;
+    deviceType = DeviceType;
+    tableWidth = this.defAllRowWidth;
+    tagsMap = {};
+    deviceSelected: Device = null;
+    isDeviceToEdit = true;
+
+    @Input() readonly = false;
+    @Output() save = new EventEmitter();
+    @Output() goto = new EventEmitter();
+
+    @ViewChild(MatTable, {static: false}) table: MatTable<any>;
+    @ViewChild(MatSort, {static: false}) sort: MatSort;
+    @ViewChild(MatMenuTrigger, {static: false}) trigger: MatMenuTrigger;
+    @ViewChild(MatPaginator, {static: false}) paginator: MatPaginator;
+
+    constructor(private dialog: MatDialog,
+        private hmiService: HmiService,
+        private translateService: TranslateService,
+        private changeDetector: ChangeDetectorRef,
+        private projectService: ProjectService,
+        private toastr: ToastrService) { }
+
+===== client/src/app/device/device-list/device-list.component.ts:407-416 =====
+        }
+    }
+
+    onCopyTagToClipboard(tag: Tag) {
+        Utils.copyToClipboard(JSON.stringify(tag));
+    }
+
+    private addTopicSubscription(oldTopic: Tag, topics: Tag[]) {
+        if (topics) {
+            let existNames = Object.values(this.deviceSelected.tags).filter((t: Tag) => { if (!oldTopic || t.id !== oldTopic.id) {return t.name;} }).map((t: Tag) => t.name);
+
+===== server/api/command/index.js:1-130 =====
+/**
+ * 'api/command': Command API to process command like build Report
+ */
+
+var express = require("express");
+const authJwt = require('../jwt-helper');
+const fs = require('fs');
+const path = require('path');
+var runtime;
+var secureFnc;
+var checkGroupsFnc;
+
+module.exports = {
+    init: function (_runtime, _secureFnc, _checkGroupsFnc) {
+        runtime = _runtime;
+        secureFnc = _secureFnc;
+        checkGroupsFnc = _checkGroupsFnc;
+    },
+    app: function () {
+        var commandApp = express();
+        commandApp.use(function (req, res, next) {
+            if (!runtime.project) {
+                res.status(404).end();
+            } else {
+                next();
+            }
+        });
+
+        /**
+         * POST build report
+         */
+         commandApp.post("/api/command", secureFnc, function (req, res, next) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api post command: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1 ) {
+                res.status(401).json({error:"unauthorized_error", message: "Unauthorized!"});
+                runtime.logger.error("api post command: Unauthorized");
+            } else {
+                try {
+                    if (req.body.params.cmd === CommanTypeEnum.reportBuild) {
+                        if (runtime.jobsMgr.forceReport(req.body.params.report)) {
+                            res.end();
+                        } else {
+                            res.status(400).json({ error: "not_found", message: 'report not found!'});
+                            runtime.logger.error("api post buildreport: " + 'report not found!');
+                        }
+                    }
+                } catch (error) {
+                    res.status(400).json({ error: "error", message: error});
+                    runtime.logger.error("api post buildreport: " + error);
+                }
+            }
+        });
+
+        /**
+         * GET download
+         */
+        commandApp.get('/api/download', function(req, res){
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api post command: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1 ) {
+                res.status(401).json({error:"unauthorized_error", message: "Unauthorized!"});
+                runtime.logger.error("api post command: Unauthorized");
+            } else {
+                if (req.query.cmd === CommanTypeEnum.reportDownload) {
+                    try {
+                        const fileName = req.query.name.replace(new RegExp('../', 'g'), '');
+                        var reportPath = path.join(runtime.settings.reportsDir, fileName);
+                        if (!fs.existsSync(reportPath)) {
+                            reportPath = path.join(process.cwd(), runtime.settings.reportsDir, fileName);
+                        }
+                        if (fs.existsSync(reportPath)) {
+                            res.sendFile(reportPath, (err) => {
+                                if (err) {
+                                    runtime.logger.error("api get download: " + err);
+                                }
+                            });
+                        } else {
+                            res.status(400).json({ error: "not_found", message: 'report not found!'});
+                            runtime.logger.error("api get download: " + 'report not found!');
+                        }
+                    } catch (error) {
+                        res.status(400).json({ error: 'error', message: error});
+                        runtime.logger.error("api get download: " + error);
+                    }
+                } else {
+                    res.status(400).json({ error: "not_found", message: 'command not found!'});
+                }
+            }
+        });
+
+        /**
+         * POST set tag value report
+         */
+         commandApp.post("/api/setTagValue", secureFnc, function (req, res, next) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api post setTagValue: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1 ) {
+                res.status(401).json({error:"unauthorized_error", message: "Unauthorized!"});
+                runtime.logger.error("api post command: Unauthorized");
+            } else {
+                try {
+                    if (req.body.id && req.body.value) {
+                        if (runtime.devices.setTagValue(req.body.id, req.body.value)) {
+                            res.end();
+                        } else {
+                            res.status(400).json({ error: "not_found", message: 'tag id not found!'});
+                            runtime.logger.error("api post setTagValue: " + 'id not found!');
+                        }
+                    }
+                } catch (error) {
+                    res.status(400).json({ error: "error", message: error});
+                    runtime.logger.error("api post setTagValue: " + error);
+                }
+            }
+        });
+
+        return commandApp;
+    }
+}
+
+
+const CommanTypeEnum = {
+    reportBuild: 'REPORT-BUILD',
+    reportDelete: 'REPORT-DELETE',
+    reportDownload: 'REPORT-DOWNLOAD'
+};
+
+===== server/api/diagnose/index.js:1-163 =====
+/**
+ * 'api/logs': Diagnose API to GET logs data
+ */
+
+const fs = require('fs');
+const path = require('path');
+var express = require("express");
+const authJwt = require('../jwt-helper');
+var runtime;
+var secureFnc;
+var checkGroupsFnc;
+
+module.exports = {
+    init: function (_runtime, _secureFnc, _checkGroupsFnc) {
+        runtime = _runtime;
+        secureFnc = _secureFnc;
+        checkGroupsFnc = _checkGroupsFnc;
+    },
+    app: function () {
+        var diagnoseApp = express();
+        diagnoseApp.use(function (req, res, next) {
+            if (!runtime.project) {
+                res.status(404).end();
+            } else {
+                next();
+            }
+        });
+
+        /**
+         * GET Server logs folder content
+         */
+        diagnoseApp.get('/api/logsdir', secureFnc, function (req, res) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api get logsdir: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1) {
+                res.status(401).json({ error: "unauthorized_error", message: "Unauthorized!" });
+                runtime.logger.error("api get logsdir: Unauthorized!");
+            } else {
+                try {
+                    var logPath = runtime.logger.logDir();
+                    if (!fs.existsSync(logPath)) {
+                        logPath = path.join(process.cwd(), runtime.logger.logDir());
+                    }
+                    var logFiles = fs.readdirSync(logPath);
+                    res.json(logFiles);
+                } catch (err) {
+                    if (err.code) {
+                        res.status(400).json({ error: err.code, message: err.message });
+                    } else {
+                        res.status(400).json({ error: "unexpected_error", message: err.toString() });
+                    }
+                    runtime.logger.error("api get logsdir: " + err.message);
+                }
+            }
+        });
+
+        /**
+         * GET Server logs data
+         */
+        diagnoseApp.get('/api/logs', secureFnc, function (req, res) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api get logs: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1) {
+                res.status(401).json({ error: "unauthorized_error", message: "Unauthorized!" });
+                runtime.logger.error("api get logs: Unauthorized!");
+            } else {
+                try {
+                    const fileName = req.query.file.replace(new RegExp('../', 'g'), '');
+                    var logFileName = fileName || 'fuxa.log';
+                    var logPath = runtime.logger.logDir();
+                    if (!fs.existsSync(logPath)) {
+                        logPath = path.join(process.cwd(), runtime.logger.logDir());
+                    }
+                    var logFiles = fs.readdirSync(logPath);
+                    let logFile = path.join(logPath, logFileName);
+                    res.header('Content-Type', 'text/plain; charset=utf-8');
+                    res.download(logFile, (err) => {
+                        if (err) {
+                            res.status(500).send({
+                                message: "Could not download the file. " + err,
+                            });
+                            runtime.logger.error("api get logs: " + err);
+                        }
+                    });
+                } catch (err) {
+                    if (err.code) {
+                        res.status(400).json({ error: err.code, message: err.message });
+                    } else {
+                        res.status(400).json({ error: "unexpected_error", message: err.toString() });
+                    }
+                    runtime.logger.error("api get logs: " + err.message);
+                }
+            }
+        });
+
+        /**
+         * GET Server report folder content
+         */
+        diagnoseApp.get('/api/reportsdir', secureFnc, function (req, res) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api get reportdir: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1) {
+                res.status(401).json({ error: "unauthorized_error", message: "Unauthorized!" });
+                runtime.logger.error("api get reportdir: Unauthorized!");
+            } else {
+                try {
+                    var reportPath = runtime.settings.reportsDir;
+                    if (!fs.existsSync(reportPath)) {
+                        reportPath = path.join(process.cwd(), runtime.settings.reportsDir);
+                    }
+                    var reportFiles = fs.readdirSync(reportPath);
+                    reportFiles = reportFiles.filter(file => file.startsWith(req.query.name + '_'));
+                    res.json(reportFiles);
+                } catch (err) {
+                    if (err.code) {
+                        res.status(400).json({ error: err.code, message: err.message });
+                    } else {
+                        res.status(400).json({ error: "unexpected_error", message: err.toString() });
+                    }
+                    runtime.logger.error("api get reportdir: " + err.message);
+                }
+            }
+        });
+
+        /**
+         * POST testmail
+         * Test SMTP send mail
+         */
+        diagnoseApp.post("/api/sendmail", secureFnc, function (req, res, next) {
+            var groups = checkGroupsFnc(req);
+            if (res.statusCode === 403) {
+                runtime.logger.error("api post sendmail: Tocken Expired");
+            } else if (authJwt.adminGroups.indexOf(groups) === -1 ) {
+                res.status(401).json({error:"unauthorized_error", message: "Unauthorized!"});
+                runtime.logger.error("api post sendmail: Unauthorized");
+            } else {
+                try {
+                    if (req.body.params.smtp && !req.body.params.smtp.password && runtime.settings.smtp && runtime.settings.smtp.password) {
+                        req.body.params.smtp.password = runtime.settings.smtp.password;
+                    }                
+                    runtime.notificatorMgr.sendMail(req.body.params.msg, req.body.params.smtp).then(function() {
+                        res.end();
+                    }).catch(function(err) {
+                        if (err.code) {
+                            res.status(400).json({error:err.code, message: err.message});
+                        } else {
+                            res.status(400).json({error:"unexpected_error", message:err.toString()});
+                        }
+                        runtime.logger.error("api post sendmail: " + err.message);
+                    });
+                } catch (error) {
+                    res.status(400).json({error:"unexpected_error", message:error.toString()});
+                    runtime.logger.error("api port sendmail: " + error.message);
+                }
+            }
+        });
+
+        return diagnoseApp;
+    }
+}

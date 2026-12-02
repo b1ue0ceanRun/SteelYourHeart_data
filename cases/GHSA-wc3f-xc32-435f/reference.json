@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-wc3f-xc32-435f",
+  "summary": "Second patch adds '&' to the stripped metacharacter class, closing the single-ampersand command-separator bypass left by the first patch.",
+  "bypass_reasons": [
+    {
+      "check": "plugin/API/standAlone/functions.php, sanitizeFFmpegCommand(): after the first patch it removes '&&' (str_replace) and removes '&' only when '>' follows it (the '/\\s*&?>.*/' regex). The character class '/[;|`<>$()\\n\\r{}]/' still has no '&', so a single '&' is never removed.",
+      "bypass": "A decrypted ffmpegCommand such as 'ffmpeg -i input.mp4 & touch /tmp/x & echo done out.mp4' (sent via codeToExecEncrypted to plugin/API/standAlone/ffmpeg.json.php) comes through the sanitizer unchanged and passes the 'ffmpeg' prefix check. It reaches execAsync() in objects/functionsExec.php, where addcslashes escapes only '\"' and the command is placed in 'nohup sh -c \"$command & echo $! > ...\"'. The single '&' acts as a command separator in the inner shell, so arbitrary injected commands run on the standalone encoder.",
+      "fixed_by": "plugin/API/standAlone/functions.php, sanitizeFFmpegCommand(): the denylist regex becomes '/[;|`<>&$()\\n\\r{}]/', which removes every '&' (including a single one) before the prefix check and the execAsync sink."
+    }
+  ]
+}

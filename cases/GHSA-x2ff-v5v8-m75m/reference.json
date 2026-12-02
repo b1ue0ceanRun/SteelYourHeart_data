@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-x2ff-v5v8-m75m",
+  "summary": "The first patch gated the channel: branch of chat_completion, but it checked only the first message_id in the multimodel message_ids map. The second patch checks every entry and also makes the channel emitter refuse writes to messages from other channels.",
+  "bypass_reasons": [
+    {
+      "check": "backend/open_webui/main.py, chat_completion: in the channel: branch, the first patch checks that the target message belongs to the channel only for list(message_ids.values())[0]. The other entries are never checked. Also, backend/open_webui/socket/main.py, _make_channel_emitter calls Messages.update_message_by_id(message_id, ...) without checking that the message belongs to channel_id.",
+      "bypass": "An authenticated user who is a member of, or has write access to, their own channel sends POST /api/chat/completions with chat_id 'channel:<attacker_channel_id>'. In message_ids, the first entry points to a message in the attacker's channel, so it passes the check. A later entry, e.g. model-b, points to a message in a victim channel, which can be private, a group, or a DM the attacker cannot access. The per-model fan-out sends that message_id to _make_channel_emitter, which calls Messages.update_message_by_id with no channel binding. This overwrites the victim's message with model output or a provider error string, and the message keeps the original author's attribution.",
+      "fixed_by": "backend/open_webui/main.py, chat_completion: the single first-entry check becomes a loop over every entry in message_ids, and the request is rejected with 403 if any target message belongs to a different channel. backend/open_webui/socket/main.py, _make_channel_emitter/_emit_channel_update: before each write, it re-reads the message and returns without writing if the message is missing or msg.channel_id != channel_id (fail-closed)."
+    }
+  ]
+}

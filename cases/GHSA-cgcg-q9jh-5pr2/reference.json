@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-cgcg-q9jh-5pr2",
+  "summary": "The first patch added isFilterable checks for unique where inputs in update/delete (getFilteredItem) and findOne, but not for the cursor argument of findMany, which uses the same UniqueWhere type. The second patch adds that check.",
+  "bypass_reasons": [
+    {
+      "check": "packages/core/src/lib/core/queries/resolvers.ts, findMany: only the `where` argument goes through traverse() and checkFilterOrderAccess(..., 'filter'). The `cursor` argument (a UniqueWhere input) is never checked against field-level or list-level isFilterable access control.",
+      "bypass": "An attacker who is not allowed to filter on a field (isFilterable is a function that returns false) sends a findMany query with `cursor: { <protectedUniqueField>: <guess> }`, or a nested 1-to-1 relation unique filter now allowed in UniqueWhere. The cursor is passed straight to context.prisma[list].findMany({ cursor }). Whether results come back shows whether a record with that protected value exists, so the cursor works as a filtering oracle on fields the attacker cannot filter by.",
+      "fixed_by": "packages/core/src/lib/core/queries/resolvers.ts, findMany: adds `if (cursor) await checkFilterOrderAccess([...traverse(list, cursor)], context, 'filter')` before the query runs, so every field in the cursor, including nested relation fields, is checked against isFilterable."
+    }
+  ]
+}

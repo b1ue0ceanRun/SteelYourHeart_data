@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-v3f3-cmj4-cvj9",
+  "summary": "The first patch put a formie-accessSettings check in IntegrationsController::beforeAction, but only for a fixed list of actions. form-settings is not on that list. It can still reach the stored, fully configured integrations and lets the request overwrite their properties. The second patch adds a CP-request check and a per-form integration permission to actionFormSettings, and filters the request settings against an allowlist.",
+  "bypass_reasons": [
+    {
+      "check": "src/controllers/IntegrationsController.php, beforeAction / actionFormSettings: the formie-accessSettings check added by the first patch only covers save-integration, reorder-integrations, delete-integration, check-connection, connect and disconnect. 'form-settings' is not on the list, and actionFormSettings has no permission or CP-request check of its own (only requirePostRequest).",
+      "bypass": "Any logged-in user, including a front-end member on a site with open registration and no Formie or settings permissions, can POST to formie/integrations/form-settings with integration=<handle of a configured integration> and settings[...]. The action loads the stored integration, which holds its API keys and OAuth tokens, and calls getFormSettings(), which sends authenticated outbound requests to the provider. The JSON response is returned to the caller.",
+      "fixed_by": "The second patch changes IntegrationsController::actionFormSettings to call requireCpRequest() and to require a valid formId. A new helper, _requireIntegrationFormPermission(), loads that form and throws ForbiddenHttpException unless the user has formie-showFormIntegrations or formie-showFormIntegrations:<form uid> (Craft 5), or formie-manageFormIntegrations / formie-manageFormIntegrations:<uid> (Craft 4). It also rejects unknown integration handles."
+    },
+    {
+      "check": "src/controllers/IntegrationsController.php, actionFormSettings: request-supplied settings go straight into $integration->setAttributes($settings, false) with safeOnly=false, so the request can overwrite any property of the stored integration.",
+      "bypass": "The attacker sends settings[apiUrl] (or a domain, host or endpoint property) pointing at a server they control. getFormSettings() then sends the stored API key or OAuth token to that host, and the remote response comes back in the JSON body. This leaks the integration credentials and gives a non-blind SSRF for probing internal endpoints.",
+      "fixed_by": "The second patch passes settings through new helpers, _filterIntegrationFormSettings and _isAllowedIntegrationFormSetting. Allowed keys are mapTo*, *FieldMapping, *Id, sendEmailCampaign and attachFiles. _isSensitiveIntegrationAttribute rejects any key containing key, secret, token, password, url, domain, uri, host, credential or auth. Non-array settings are ignored."
+    }
+  ]
+}

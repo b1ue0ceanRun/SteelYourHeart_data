@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-mvwx-582f-56r7",
+  "summary": "The first patch added a correct commonpath-based is_within_directory() and routed safejoin() through it. It never touched the tar extraction guard, which still used a character-level commonprefix check. The second patch swaps that guard for the shared helper.",
+  "bypass_reasons": [
+    {
+      "check": "src/pyload/plugins/extractors/UnTar.py, _safe_extractall() → inner _is_within_directory(). It still compares os.path.commonprefix([abs_directory, abs_target]) with abs_directory. That is a string-prefix test, not a path-component test. The first patch only switched UnTar.list() to safejoin and left this check alone.",
+      "bypass": "Use a tar member whose name climbs out of the destination and into a sibling directory whose name starts with the destination's name. For example, with dest /downloads/pkg, a member named ../pkg_evil/payload resolves to /downloads/pkg_evil/payload. commonprefix returns '/downloads/pkg', which equals the destination, so the check passes. tar.extractall(path, ...) then writes the file outside the extraction directory. The path to this code is ExtractArchive.package_finished → extract_queued → UnTar.extract → _safe_extractall(t, self.dest).",
+      "fixed_by": "src/pyload/plugins/extractors/UnTar.py, _safe_extractall(): the inline commonprefix-based _is_within_directory is removed. The function now imports and calls pyload.core.utils.fs.is_within_directory, which runs realpath on both paths and requires os.path.commonpath([base, target]) == base. A sibling such as /downloads/pkg_evil gets the common path /downloads, so the archive is rejected with ArchiveError."
+    }
+  ]
+}

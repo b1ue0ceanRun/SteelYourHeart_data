@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-3p6r-x275-5x98",
+  "summary": "The first patch limits distinct header names per part, not the total number of header lines. The second patch counts every header line that gets stored.",
+  "bypass_reasons": [
+    {
+      "check": "core/src/main/java/org/apache/cxf/attachment/AttachmentDeserializerUtil.java, addHeaderLine (called from loadPartHeaders): the first patch only checks `heads.size() >= maxHeadersCount`. `heads` is a case-insensitive TreeMap keyed by header name, so this caps the number of distinct header names, not the total number of header lines.",
+      "bypass": "An attacker sends a MIME part (the root part or any later attachment) that repeats the same header name, or case variants of it such as `X-A`/`x-a`/`X-a`, an unbounded number of times. Every repeat maps to the same TreeMap key, so `heads.size()` stays at 1 and the 500 limit never triggers. Each value is still appended to that key's `List<String>` through `computeIfAbsent(...).add(value)`. Through AttachmentDeserializer.initializeRootMessage/readNext and AttachmentBoundaryDeserializer.read, this lets the parser read and store any number of header lines, which causes the uncontrolled CPU and memory use (DoS) that CVE-2026-50645 was supposed to stop. Empty or very short values are enough, and they also get past the per-name size check that appears in the second patch's context.",
+      "fixed_by": "The second patch changes AttachmentDeserializerUtil.addHeaderLine to return the result of `v.add(value)`, or false for a null line. loadPartHeaders now increments a per-part `totalHeadersCollected` counter for every stored header line, both inside the loop and when flushing the last buffered line, and throws IOException(\"The attachment contains more headers than are permitted\") once the counter exceeds maxHeadersCount. Repeated or case-variant header names now count toward the limit."
+    }
+  ]
+}

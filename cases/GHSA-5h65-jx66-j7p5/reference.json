@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-5h65-jx66-j7p5",
+  "summary": "The first patch (ff66426) wrapped worker.generate_gate in asyncio.to_thread only in base_model_worker.py's api_generate. Other async entry points still ran blocking inference directly on the event loop. The second patch fixes the /worker_generate handlers in multi_model_worker.py and huggingface_api_worker.py, and /worker_get_embeddings in base_model_worker.py.",
+  "bypass_reasons": [
+    {
+      "check": "fastchat/serve/multi_model_worker.py, api_generate (/worker_generate): still calls worker.generate_gate(params) directly inside the async handler",
+      "bypass": "An attacker sends POST /worker_generate requests to a multi-model worker. These can be long requests, for example with a large max_new_tokens. Generation runs synchronously on the asyncio event loop, so the whole worker process stops responding during it: heartbeats, status, streaming and other requests all hang. This is the same DoS the first patch fixed for base_model_worker.",
+      "fixed_by": "The second patch changes multi_model_worker.py api_generate to `output = await asyncio.to_thread(worker.generate_gate, params)`, so blocking generation runs in a thread pool instead of on the event loop."
+    },
+    {
+      "check": "fastchat/serve/huggingface_api_worker.py, api_generate (/worker_generate): still calls worker.generate_gate(params) synchronously in the async handler",
+      "bypass": "POST /worker_generate to the HuggingFace API worker makes a blocking call (the remote HF inference request and the generation loop) on the event loop. A slow or long request stalls every other request the worker handles, causing a denial of service.",
+      "fixed_by": "The second patch changes huggingface_api_worker.py api_generate to `await asyncio.to_thread(worker.generate_gate, params)`."
+    },
+    {
+      "check": "fastchat/serve/base_model_worker.py, api_get_embeddings (/worker_get_embeddings): still calls worker.get_embeddings(params) synchronously in the async handler",
+      "bypass": "POST /worker_get_embeddings with large or many inputs runs the blocking embedding forward pass on the event loop, which freezes the base model worker for all other clients. The first patch fixed /worker_generate in the same file but left this endpoint open.",
+      "fixed_by": "The second patch changes api_get_embeddings to `embedding = await asyncio.to_thread(worker.get_embeddings, params)`."
+    }
+  ]
+}

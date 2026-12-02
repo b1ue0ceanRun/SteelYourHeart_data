@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-f8fg-pg57-v4j8",
+  "summary": "The first patch added AttributesHelper::filterAttributes(), which compares attribute names against literal strings. parseAttributes() still keeps a leading U+000C byte in the name, because PCRE \\s matches it but PHP's default trim() charlist does not strip it. HtmlElement then writes the name out without escaping, and browsers read U+000C as whitespace. The second patch closes this in two ways: it strips U+000C when trimming, and it rejects any name that isn't a well-formed attribute name.",
+  "bypass_reasons": [
+    {
+      "check": "src/Extension/Attributes/Util/AttributesHelper.php, filterAttributes(): the event-handler check `str_starts_with(strtolower($name), 'on')` (used when the allow list is empty, which is the default). parseAttributes() also trims names with PHP's default trim(), which does not strip \\x0C.",
+      "bypass": "Markdown such as `hello {\\x0Conclick=\"alert(1)\"}` or `![x](url){\\x0Conerror=\"alert(1)\"}`. The `\\s*` in SINGLE_ATTRIBUTE matches the form feed, but trim() leaves it in place, so the name becomes \"\\x0Conclick\". That name does not start with 'on', so filterAttributes() keeps it. HtmlElement::__toString() then writes the key raw into the tag, and the browser treats \\x0C as a separator and reads a real onclick/onerror handler. This gives stored XSS under the default configuration (attributes.allow = []), and the onerror case fires without any user interaction.",
+      "fixed_by": "AttributesHelper: (1) adds a WHITESPACE constant \" \\t\\n\\r\\0\\x0B\\x0C\" and passes it to every trim() call in parseAttributes() (the attribute match, the name, the class value, and the name and value), so the form feed is removed from names; (2) filterAttributes() now unsets any attribute whose name fails `/^RegexHelper::PARTIAL_ATTRIBUTENAME$/i` before any other check, so names carrying stray bytes are dropped."
+    },
+    {
+      "check": "src/Extension/Attributes/Util/AttributesHelper.php, filterAttributes(): the unsafe-link check `$attrNameLower === 'href' || $attrNameLower === 'src'` combined with RegexHelper::isLinkPotentiallyUnsafe(), which applies when allow_unsafe_links is false.",
+      "bypass": "`[click](https://example.com){\\x0Chref=\"javascript:alert(1)\"}`. The name \"\\x0Chref\" is not equal to 'href', so the javascript: URI is never checked and is not removed. It is emitted before the real href, and under HTML5's rule for duplicate attributes the first one wins, so the javascript: link becomes the effective href even with allow_unsafe_links=false. The same trick works for src.",
+      "fixed_by": "The same changes in AttributesHelper. The WHITESPACE-aware trim in parseAttributes() turns the name back into a plain 'href', which the unsafe-link check then catches. The new PARTIAL_ATTRIBUTENAME validation in filterAttributes() rejects any name that still contains stray bytes."
+    }
+  ]
+}

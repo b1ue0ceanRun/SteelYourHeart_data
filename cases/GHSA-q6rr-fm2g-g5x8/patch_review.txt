@@ -1,0 +1,3629 @@
+The following is a fix for a denial of service vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable denial of service vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/Scriban.Tests/TestQueryable.cs b/src/Scriban.Tests/TestQueryable.cs
+--- a/src/Scriban.Tests/TestQueryable.cs
++++ b/src/Scriban.Tests/TestQueryable.cs
+@@ -250,5 +250,25 @@ public void TestQueryableLoopLimitQueryableDisable()
+ 
+             TextAssert.AreEqual("0123456789", result);
+         }
++
++        [Test]
++        public void TestQueryableArraySizeUsesQueryableLoopLimit()
++        {
++            var context = new TemplateContext
++            {
++                LoopLimit = 5,
++                LoopLimitQueryable = 6,
++            };
++            context.PushGlobal(new ScriptObject
++            {
++                { "data", Enumerable.Range(0, 10).AsQueryable() }
++            });
++
++            var template = Template.Parse("{{ data | array.size }}");
++
++            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
++
++            TextAssert.AreEqual("<input>(1,11) : error : Exceeding number of iteration limit `6` for internal iteration.", exception.Message);
++        }
+     }
+ }
+diff --git a/src/Scriban.Tests/TestRuntime.cs b/src/Scriban.Tests/TestRuntime.cs
+--- a/src/Scriban.Tests/TestRuntime.cs
++++ b/src/Scriban.Tests/TestRuntime.cs
+@@ -10,6 +10,7 @@
+ using System.Linq;
+ using System.Numerics;
+ using System.Reflection;
++using System.Threading;
+ using System.Threading.Tasks;
+ using Newtonsoft.Json;
+ using NUnit.Framework;
+@@ -173,6 +174,83 @@ public void ArrayJoinShouldRespectLimitToString()
+             StringAssert.Contains("LimitToString", exception!.Message);
+         }
+ 
++        [Test]
++        public void ArraySizeShouldRespectLoopLimitForInternalIteration()
++        {
++            var context = new TemplateContext
++            {
++                LoopLimit = 5
++            };
++            context.PushGlobal(new ScriptObject
++            {
++                { "numbers", Enumerable.Range(0, 10) }
++            });
++
++            var template = Template.Parse("{{ numbers | array.size }}");
++
++            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
++
++            StringAssert.Contains("iteration limit `5`", exception!.Message);
++        }
++
++        [Test]
++        public void ArrayJoinShouldRespectLoopLimitForInternalIteration()
++        {
++            var context = new TemplateContext
++            {
++                LoopLimit = 5
++            };
++            context.PushGlobal(new ScriptObject
++            {
++                { "numbers", Enumerable.Range(0, 10) }
++            });
++
++            var template = Template.Parse("{{ numbers | array.join '' }}");
++
++            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
++
++            StringAssert.Contains("iteration limit `5`", exception!.Message);
++        }
++
++        [Test]
++        public void ArrayOffsetShouldRespectLoopLimitForInternalIteration()
++        {
++            var context = new TemplateContext
++            {
++                LoopLimit = 5
++            };
++            context.PushGlobal(new ScriptObject
++            {
++                { "numbers", Enumerable.Range(0, 10) }
++            });
++
++            var template = Template.Parse("{{ numbers | array.offset 8 | array.first }}");
++
++            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
++
++            StringAssert.Contains("iteration limit `5`", exception!.Message);
++        }
++
++        [Test]
++        public void InternalArrayEnumerationShouldCheckCancellation()
++        {
++            using var cancellation = new CancellationTokenSource();
++            cancellation.Cancel();
++
++            var context = new TemplateContext
++            {
++                CancellationToken = cancellation.Token
++            };
++            context.PushGlobal(new ScriptObject
++            {
++                { "numbers", Enumerable.Range(0, 10) }
++            });
++
++            var template = Template.Parse("{{ numbers | array.size }}");
++
++            Assert.Throws<ScriptAbortException>(() => template.Render(context));
++        }
++
+         [Test]
+         public void TestAssignValToDictionary()
+         {
+diff --git a/src/Scriban/Functions/ArrayFunctions.cs b/src/Scriban/Functions/ArrayFunctions.cs
+--- a/src/Scriban/Functions/ArrayFunctions.cs
++++ b/src/Scriban/Functions/ArrayFunctions.cs
+@@ -65,11 +65,17 @@ public static IEnumerable Add(IEnumerable list, object value)
+         /// [1, 2, 3, 4, 5]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable AddRange(IEnumerable list1, IEnumerable list2)
+         {
+             return Concat(list1, list2);
+         }
+ 
++        public static IEnumerable AddRange(TemplateContext context, SourceSpan span, IEnumerable list1, IEnumerable list2)
++        {
++            return Concat(context, span, list1, list2);
++        }
++
+         /// <summary>
+         /// Removes any null values from the input list.
+         /// </summary>
+@@ -83,11 +89,17 @@ public static IEnumerable AddRange(IEnumerable list1, IEnumerable list2)
+         /// [1, 3]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Compact(IEnumerable list)
+         {
+             return ScriptRange.Compact(list);
+         }
+ 
++        public static IEnumerable Compact(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            return ScriptRange.Compact(context, span, list);
++        }
++
+         /// <summary>
+         /// Concatenates two lists.
+         /// </summary>
+@@ -102,11 +114,17 @@ public static IEnumerable Compact(IEnumerable list)
+         /// [1, 2, 3, 4, 5]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Concat(IEnumerable list1, IEnumerable list2)
+         {
+             return ScriptRange.Concat(list1, list2);
+         }
+ 
++        public static IEnumerable Concat(TemplateContext context, SourceSpan span, IEnumerable list1, IEnumerable list2)
++        {
++            return ScriptRange.Concat(context, span, list1, list2);
++        }
++
+         /// <summary>
+         /// Loops through a group of strings and outputs them in the order that they were passed as parameters. Each time cycle is called, the next string that was passed as a parameter is output.
+         /// </summary>
+@@ -200,8 +218,11 @@ public static bool Any(TemplateContext context, SourceSpan span, IEnumerable lis
+ 
+             var arguments = new ScriptArray { null };
+             arguments.AddRange(args);
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
+             foreach (var item in list)
+             {
++                context.StepLoop(span, ref loopStep, loopType);
+                 arguments[0] = item;
+                 var result = ScriptFunctionCall.Call(context, context.CurrentNode, scriptFunction, arguments);
+                 if (result is bool b && b)
+@@ -235,8 +256,11 @@ public static ScriptRange Each(TemplateContext context, SourceSpan span, IEnumer
+         private static IEnumerable EachInternal(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType)
+         {
+             var arg = new ScriptArray(1);
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
+             foreach (var item in list)
+             {
++                context.StepLoop(span, ref loopStep, loopType);
+                 var itemToTransform = context.ToObject(span, item, destType);
+                 arg[0] = itemToTransform;
+                 var itemTransformed = ScriptFunctionCall.Call(context, callerContext, function, arg);
+@@ -271,8 +295,11 @@ public static ScriptRange Filter(TemplateContext context, SourceSpan span, IEnum
+         static IEnumerable FilterInternal(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType)
+         {
+             var arg = new ScriptArray(1);
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
+             foreach (var item in list)
+             {
++                context.StepLoop(span, ref loopStep, loopType);
+                 var itemToTransform = context.ToObject(span, item, destType);
+                 arg[0] = itemToTransform;
+                 var itemTransformed = ScriptFunctionCall.Call(context, callerContext, function, arg);
+@@ -385,8 +412,11 @@ public static string Join(TemplateContext context, SourceSpan span, IEnumerable
+             var text = new StringBuilder();
+             bool afterFirst = false;
+             var arg = new ScriptArray(1);
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
+             foreach (var obj in list)
+             {
++                context.StepLoop(span, ref loopStep, loopType);
+                 if (afterFirst)
+                 {
+                     ValidateJoinedTextLength(context, span, text.Length, delimiter?.Length ?? 0);
+@@ -429,6 +459,7 @@ private static void ValidateJoinedTextLength(TemplateContext context, SourceSpan
+         /// 6
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static object Last(IEnumerable list)
+         {
+             if (list == null)
+@@ -446,6 +477,33 @@ public static object Last(IEnumerable list)
+             return list.Cast<object>().LastOrDefault();
+         }
+ 
++        public static object Last(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            if (list == null)
++            {
++                return null;
++            }
++
++            var readList = list as IList;
++            if (readList != null)
++            {
++                return readList.Count > 0 ? readList[readList.Count - 1] : null;
++            }
++
++            object last = null;
++            var hasValue = false;
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                last = item;
++                hasValue = true;
++            }
++
++            return hasValue ? last : null;
++        }
++
+         /// <summary>
+         /// Returns a limited number of elments from the input list
+         /// </summary>
+@@ -459,11 +517,17 @@ public static object Last(IEnumerable list)
+         /// [4, 5]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Limit(IEnumerable list, int count)
+         {
+             return ScriptRange.Limit(list, count);
+         }
+ 
++        public static IEnumerable Limit(TemplateContext context, SourceSpan span, IEnumerable list, int count)
++        {
++            return ScriptRange.Limit(context, span, list, count);
++        }
++
+         /// <summary>
+         /// Accepts an array element's attribute as a parameter and creates an array out of each array element's value.
+         /// </summary>
+@@ -494,14 +558,22 @@ private static IEnumerable MapImpl(TemplateContext context, SourceSpan span, obj
+             }
+ 
+             var enumerable = list as IEnumerable;
+-            var realList = enumerable?.Cast<object>().ToList() ?? new List<object>(1) { list };
+-            if (realList.Count == 0)
++            if (enumerable == null)
+             {
++                var itemAccessor = context.GetMemberAccessor(list);
++                if (itemAccessor.HasMember(context, span, list, member))
++                {
++                    itemAccessor.TryGetValue(context, span, list, member, out object value);
++                    yield return value;
++                }
+                 yield break;
+             }
+ 
+-            foreach (var item in realList)
++            var loopStep = 0;
++            var loopType = GetLoopType(enumerable);
++            foreach (var item in enumerable)
+             {
++                context.StepLoop(span, ref loopStep, loopType);
+                 var itemAccessor = context.GetMemberAccessor(item);
+                 if (itemAccessor.HasMember(context, span, item, member))
+                 {
+@@ -524,11 +596,17 @@ private static IEnumerable MapImpl(TemplateContext context, SourceSpan span, obj
+         /// [6, 7, 8]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Offset(IEnumerable list, int index)
+         {
+             return ScriptRange.Offset(list, index);
+         }
+ 
++        public static IEnumerable Offset(TemplateContext context, SourceSpan span, IEnumerable list, int index)
++        {
++            return ScriptRange.Offset(context, span, list, index);
++        }
++
+         /// <summary>
+         /// Removes an element at the specified `index` from the input `list`
+         /// </summary>
+@@ -585,11 +663,17 @@ public static IList RemoveAt(IList list, int index)
+         /// [7, 6, 5, 4]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Reverse(IEnumerable list)
+         {
+             return ScriptRange.Reverse(list);
+         }
+ 
++        public static IEnumerable Reverse(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            return ScriptRange.Reverse(context, span, list);
++        }
++
+         /// <summary>
+         /// Returns the number of elements in the input `list`
+         /// </summary>
+@@ -603,6 +687,7 @@ public static IEnumerable Reverse(IEnumerable list)
+         /// 3
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static int Size(IEnumerable list)
+         {
+             if (list == null)
+@@ -619,6 +704,32 @@ public static int Size(IEnumerable list)
+             return list.Cast<object>().Count();
+         }
+ 
++        public static int Size(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            if (list == null)
++            {
++                return 0;
++            }
++
++            var collection = list as ICollection;
++            if (collection != null)
++            {
++                context.CheckAbort();
++                return collection.Count;
++            }
++
++            var count = 0;
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var _ in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                count++;
++            }
++
++            return count;
++        }
++
+         /// <summary>
+         /// Sorts the elements of the input `list` according to the value of each element or the value of the specified `member` of each element
+         /// </summary>
+@@ -659,7 +770,14 @@ public static IEnumerable Sort(TemplateContext context, SourceSpan span, object
+                 return new ScriptArray(1) { list };
+             }
+ 
+-            var realList = enumerable.Cast<object>().ToList();
++            var realList = new List<object>();
++            var loopStep = 0;
++            var loopType = GetLoopType(enumerable);
++            foreach (var item in enumerable)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                realList.Add(item);
++            }
+             if (realList.Count == 0)
+                 return new ScriptArray();
+ 
+@@ -706,11 +824,17 @@ public static IEnumerable Sort(TemplateContext context, SourceSpan span, object
+         /// [1, 4, 5, 8]
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static IEnumerable Uniq(IEnumerable list)
+         {
+             return ScriptRange.Uniq(list);
+         }
+ 
++        public static IEnumerable Uniq(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            return ScriptRange.Uniq(context, span, list);
++        }
++
+         /// <summary>
+         /// Returns if a `list` contains a specific `item`.
+         /// </summary>
+@@ -725,6 +849,7 @@ public static IEnumerable Uniq(IEnumerable list)
+         /// true
+         /// ```
+         /// </remarks>
++        [ScriptMemberIgnore]
+         public static bool Contains(IEnumerable list, object item)
+         {
+             if (list == null)
+@@ -741,6 +866,25 @@ public static bool Contains(IEnumerable list, object item)
+             return false;
+         }
+ 
++        public static bool Contains(TemplateContext context, SourceSpan span, IEnumerable list, object item)
++        {
++            if (list == null)
++            {
++                return false;
++            }
++
++            var loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var element in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (element == item || (element != null && element.Equals(item))) return true;
++                if (element is Enum e && CompareEnum(e, item)) return true;
++            }
++
++            return false;
++        }
++
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         static bool CompareEnum(Enum e, object item)
+         {
+@@ -757,6 +901,11 @@ static bool CompareEnum(Enum e, object item)
+         /// </summary>
+         private delegate IEnumerable ListProcessor(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType);
+ 
++        private static TemplateContext.LoopType GetLoopType(IEnumerable list)
++        {
++            return list is IQueryable ? TemplateContext.LoopType.Queryable : TemplateContext.LoopType.Default;
++        }
++
+ 
+         /// <summary>
+         /// Attempts to apply a Scriban function to a list and returns the results as a ScriptRange
+diff --git a/src/Scriban/Runtime/CustomFunction.Generated.cs b/src/Scriban/Runtime/CustomFunction.Generated.cs
+--- a/src/Scriban/Runtime/CustomFunction.Generated.cs
++++ b/src/Scriban/Runtime/CustomFunction.Generated.cs
+@@ -1,5 +1,5 @@
+ // ----------------------------------------------------------------------------------
+-// This file was automatically generated - 03/21/2026 07:12:59 by Scriban.DelegateCodeGen
++// This file was automatically generated - 03/21/2026 07:41:46 by Scriban.DelegateCodeGen
+ // DOT NOT EDIT THIS FILE MANUALLY
+ // ----------------------------------------------------------------------------------
+ 
+@@ -32,6 +32,7 @@ static DynamicCustomFunction()
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Empty), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionbool_string(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Whitespace), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionbool_string(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Any), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object), typeof(Object[]) }, null), method => new Functionbool_TemplateContext_SourceSpan_IEnumerable_object_objectArray(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Contains), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object) }, null), method => new Functionbool_TemplateContext_SourceSpan_IEnumerable_object(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.Now), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null), method => new FunctionDateTime(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddDays), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddHours), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+@@ -53,16 +54,25 @@ static DynamicCustomFunction()
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Reverse), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Uniq), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Split), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new FunctionIEnumerable_string_string(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.AddRange), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Concat), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Limit), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Offset), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Compact), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Reverse), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Uniq), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Sort), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_object_string___Opt(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Map), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_object_string(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.RemoveAt), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IList), typeof(int) }, null), method => new FunctionIList_IList_int(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionint_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object) }, null), method => new Functionint_object(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionint_string(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new Functionint_TemplateContext_SourceSpan_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.First), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionobject_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Last), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionobject_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Default), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object), typeof(object) }, null), method => new Functionobject_object_object(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.DividedBy), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(double), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_double_object(method));
++            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Last), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new Functionobject_TemplateContext_SourceSpan_IEnumerable(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Cycle), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IList), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_IList_object___Opt(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Random), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(int), typeof(int) }, null), method => new Functionobject_TemplateContext_SourceSpan_int_int(method));
+             BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Minus), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object_object(method));
+@@ -258,6 +268,29 @@ public override object Invoke(TemplateContext context, ScriptNode callerContext,
+             }
+         }
+ 
++        /// <summary>
++        /// Optimized custom function for: bool (TemplateContext, SourceSpan, IEnumerable, object)
++        /// </summary>
++        private partial class Functionbool_TemplateContext_SourceSpan_IEnumerable_object : DynamicCustomFunction
++        {
++            private delegate bool InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, object arg3);
++
++            private readonly InternalDelegate _delegate;
++
++            public Functionbool_TemplateContext_SourceSpan_IEnumerable_object(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++                var arg1 = (object)arguments[1];
++
++                return _delegate(context, callerContext.Span, arg0, arg1);
++            }
++        }
++
+         /// <summary>
+         /// Optimized custom function for: DateTime ()
+         /// </summary>
+@@ -508,6 +541,74 @@ public override object Invoke(TemplateContext context, ScriptNode callerContext,
+             }
+         }
+ 
++        /// <summary>
++        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable, IEnumerable)
++        /// </summary>
++        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable : DynamicCustomFunction
++        {
++            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, IEnumerable arg3);
++
++            private readonly InternalDelegate _delegate;
++
++            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++                var arg1 = (IEnumerable)arguments[1];
++
++                return _delegate(context, callerContext.Span, arg0, arg1);
++            }
++        }
++
++        /// <summary>
++        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable, int)
++        /// </summary>
++        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int : DynamicCustomFunction
++        {
++            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, int arg3);
++
++            private readonly InternalDelegate _delegate;
++
++            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++                var arg1 = (int)arguments[1];
++
++                return _delegate(context, callerContext.Span, arg0, arg1);
++            }
++        }
++
++        /// <summary>
++        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable)
++        /// </summary>
++        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
++        {
++            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
++
++            private readonly InternalDelegate _delegate;
++
++            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++
++                return _delegate(context, callerContext.Span, arg0);
++            }
++        }
++
+         /// <summary>
+         /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, object, string = ...)
+         /// </summary>
+@@ -643,6 +744,28 @@ public override object Invoke(TemplateContext context, ScriptNode callerContext,
+             }
+         }
+ 
++        /// <summary>
++        /// Optimized custom function for: int (TemplateContext, SourceSpan, IEnumerable)
++        /// </summary>
++        private partial class Functionint_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
++        {
++            private delegate int InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
++
++            private readonly InternalDelegate _delegate;
++
++            public Functionint_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++
++                return _delegate(context, callerContext.Span, arg0);
++            }
++        }
++
+         /// <summary>
+         /// Optimized custom function for: object (IEnumerable)
+         /// </summary>
+@@ -711,6 +834,28 @@ public override object Invoke(TemplateContext context, ScriptNode callerContext,
+             }
+         }
+ 
++        /// <summary>
++        /// Optimized custom function for: object (TemplateContext, SourceSpan, IEnumerable)
++        /// </summary>
++        private partial class Functionobject_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
++        {
++            private delegate object InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
++
++            private readonly InternalDelegate _delegate;
++
++            public Functionobject_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
++            {
++                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
++            }
++
++            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
++            {
++                var arg0 = (IEnumerable)arguments[0];
++
++                return _delegate(context, callerContext.Span, arg0);
++            }
++        }
++
+         /// <summary>
+         /// Optimized custom function for: object (TemplateContext, SourceSpan, IList, object = ...)
+         /// </summary>
+diff --git a/src/Scriban/Runtime/ScriptRange.cs b/src/Scriban/Runtime/ScriptRange.cs
+--- a/src/Scriban/Runtime/ScriptRange.cs
++++ b/src/Scriban/Runtime/ScriptRange.cs
+@@ -89,6 +89,11 @@ public static ScriptRange Offset(IEnumerable list, int index)
+             return list == null ? null : new ScriptRange(OffsetImpl(list, index));
+         }
+ 
++        internal static ScriptRange Offset(TemplateContext context, SourceSpan span, IEnumerable list, int index)
++        {
++            return list == null ? null : new ScriptRange(OffsetImpl(context, span, list, index));
++        }
++
+         private static IEnumerable OffsetImpl(IEnumerable list, int index)
+         {
+             foreach (var item in list)
+@@ -104,12 +109,35 @@ private static IEnumerable OffsetImpl(IEnumerable list, int index)
+             }
+         }
+ 
++        private static IEnumerable OffsetImpl(TemplateContext context, SourceSpan span, IEnumerable list, int index)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (index <= 0)
++                {
++                    yield return item;
++                }
++                else
++                {
++                    index--;
++                }
++            }
++        }
++
+ 
+         public static ScriptRange Limit(IEnumerable list, int count)
+         {
+             return list == null ? null : new ScriptRange(LimitImpl(list, count));
+         }
+ 
++        internal static ScriptRange Limit(TemplateContext context, SourceSpan span, IEnumerable list, int count)
++        {
++            return list == null ? null : new ScriptRange(LimitImpl(context, span, list, count));
++        }
++
+         private static IEnumerable LimitImpl(IEnumerable list, int count)
+         {
+             foreach (var item in list)
+@@ -123,16 +151,42 @@ private static IEnumerable LimitImpl(IEnumerable list, int count)
+             }
+         }
+ 
++        private static IEnumerable LimitImpl(TemplateContext context, SourceSpan span, IEnumerable list, int count)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (count <= 0)
++                {
++                    break;
++                }
++                count--;
++                yield return item;
++            }
++        }
++
+         public static ScriptRange Compact(IEnumerable list)
+         {
+             return list == null ? null : new ScriptRange(CompactImpl(list));
+         }
+ 
++        internal static ScriptRange Compact(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            return list == null ? null : new ScriptRange(CompactImpl(context, span, list));
++        }
++
+         public static ScriptRange Uniq(IEnumerable list)
+         {
+             return list == null ? null : new ScriptRange(list.Cast<object>().Distinct());
+         }
+ 
++        internal static ScriptRange Uniq(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            return list == null ? null : new ScriptRange(UniqImpl(context, span, list));
++        }
++
+         public static ScriptRange Reverse(IEnumerable list)
+         {
+             if (list == null)
+@@ -143,6 +197,16 @@ public static ScriptRange Reverse(IEnumerable list)
+             return new ScriptRange(list.Cast<object>().Reverse());
+         }
+ 
++        internal static ScriptRange Reverse(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            if (list == null)
++            {
++                return new ScriptRange(Enumerable.Empty<object>());
++            }
++
++            return new ScriptRange(ReverseImpl(context, span, list));
++        }
++
+ 
+         private static IEnumerable CompactImpl(IEnumerable list)
+         {
+@@ -157,44 +221,142 @@ private static IEnumerable CompactImpl(IEnumerable list)
+             }
+         }
+ 
++        private static IEnumerable CompactImpl(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            if (list == null) yield break;
++
++            int loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (item != null)
++                {
++                    yield return item;
++                }
++            }
++        }
++
++        private static IEnumerable UniqImpl(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(list);
++            var distinct = new HashSet<object>();
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (distinct.Add(item))
++                {
++                    yield return item;
++                }
++            }
++        }
++
++        private static IEnumerable ReverseImpl(TemplateContext context, SourceSpan span, IEnumerable list)
++        {
++            var items = new List<object>();
++            int loopStep = 0;
++            var loopType = GetLoopType(list);
++            foreach (var item in list)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                items.Add(item);
++            }
++
++            for (var i = items.Count - 1; i >= 0; i--)
++            {
++                yield return items[i];
++            }
++        }
++
+ 
+         public static ScriptRange BinaryOr(IEnumerable<object> left, IEnumerable<object> right)
+         {
+             return new ScriptRange(left.Union(right));
+         }
+ 
++        private static ScriptRange BinaryOr(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
++        {
++            return new ScriptRange(BinaryOrImpl(context, span, left, right));
++        }
++
+         public static ScriptRange BinaryAnd(IEnumerable<object> left, IEnumerable<object> right)
+         {
+             return new ScriptRange(left.Intersect(right));
+         }
+ 
++        private static ScriptRange BinaryAnd(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
++        {
++            return new ScriptRange(BinaryAndImpl(context, span, left, right));
++        }
++
+         public static ScriptRange ShiftLeft(IEnumerable left, object value)
+         {
+             return new ScriptRange(ShiftLeftImpl(left, value));
+         }
+ 
++        private static ScriptRange ShiftLeft(TemplateContext context, SourceSpan span, IEnumerable left, object value)
++        {
++            return new ScriptRange(ShiftLeftImpl(context, span, left, value));
++        }
++
+         private static IEnumerable ShiftLeftImpl(IEnumerable left, object value)
+         {
+             foreach (var o in left) yield return o;
+             yield return value;
+         }
+ 
++        private static IEnumerable ShiftLeftImpl(TemplateContext context, SourceSpan span, IEnumerable left, object value)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(left);
++            foreach (var o in left)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                yield return o;
++            }
++            yield return value;
++        }
++
+         public static ScriptRange ShiftRight(object value, IEnumerable right)
+         {
+             return new ScriptRange(ShiftRightImpl(value, right));
+         }
+ 
++        private static ScriptRange ShiftRight(TemplateContext context, SourceSpan span, object value, IEnumerable right)
++        {
++            return new ScriptRange(ShiftRightImpl(context, span, value, right));
++        }
++
+         private static IEnumerable ShiftRightImpl(object value, IEnumerable right)
+         {
+             yield return value;
+             foreach (var o in right) yield return o;
+         }
+ 
++        private static IEnumerable ShiftRightImpl(TemplateContext context, SourceSpan span, object value, IEnumerable right)
++        {
++            yield return value;
++
++            int loopStep = 0;
++            var loopType = GetLoopType(right);
++            foreach (var o in right)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                yield return o;
++            }
++        }
++
+         public static ScriptRange Multiply(IEnumerable left, int count)
+         {
+             return new ScriptRange(MultiplyImpl(left, count));
+         }
+ 
++        private static ScriptRange Multiply(TemplateContext context, SourceSpan span, IEnumerable left, int count)
++        {
++            return new ScriptRange(MultiplyImpl(context, span, left, count));
++        }
++
+         private static IEnumerable MultiplyImpl(IEnumerable left, int count)
+         {
+             for (int i = 0; i < count; i++)
+@@ -203,16 +365,40 @@ private static IEnumerable MultiplyImpl(IEnumerable left, int count)
+             }
+         }
+ 
++        private static IEnumerable MultiplyImpl(TemplateContext context, SourceSpan span, IEnumerable left, int count)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(left);
++            for (int i = 0; i < count; i++)
++            {
++                foreach (var value in left)
++                {
++                    context.StepLoop(span, ref loopStep, loopType);
++                    yield return value;
++                }
++            }
++        }
++
+         public static ScriptRange Divide(IEnumerable left, int count)
+         {
+             return new ScriptRange(DivideImpl(left, count));
+         }
+ 
++        private static ScriptRange Divide(TemplateContext context, SourceSpan span, IEnumerable left, int count)
++        {
++            return new ScriptRange(DivideImpl(context, span, left, count));
++        }
++
+         public static ScriptRange Modulus(IEnumerable left, int count)
+         {
+             return new ScriptRange(ModulusImpl(left, count));
+         }
+ 
++        private static ScriptRange Modulus(TemplateContext context, SourceSpan span, IEnumerable left, int count)
++        {
++            return new ScriptRange(ModulusImpl(context, span, left, count));
++        }
++
+         private static IEnumerable DivideImpl(IEnumerable left, int count)
+         {
+             foreach (var value in left)
+@@ -223,6 +409,19 @@ private static IEnumerable DivideImpl(IEnumerable left, int count)
+             }
+         }
+ 
++        private static IEnumerable DivideImpl(TemplateContext context, SourceSpan span, IEnumerable left, int count)
++        {
++            int loopStep = 0;
++            var loopType = GetLoopType(left);
++            foreach (var value in left)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if (count < 0) break;
++                yield return value;
++                count--;
++            }
++        }
++
+         private static IEnumerable ModulusImpl(IEnumerable left, int modulus)
+         {
+             int index = 0;
+@@ -233,6 +432,19 @@ private static IEnumerable ModulusImpl(IEnumerable left, int modulus)
+             }
+         }
+ 
++        private static IEnumerable ModulusImpl(TemplateContext context, SourceSpan span, IEnumerable left, int modulus)
++        {
++            int index = 0;
++            int loopStep = 0;
++            var loopType = GetLoopType(left);
++            foreach (var value in left)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                if ((index % modulus) == 0) yield return value;
++                index++;
++            }
++        }
++
+         public static ScriptRange Concat(IEnumerable left, IEnumerable right)
+         {
+             if (right == null && left == null)
+@@ -253,12 +465,50 @@ public static ScriptRange Concat(IEnumerable left, IEnumerable right)
+             return new ScriptRange(ConcatImpl(left, right));
+         }
+ 
++        internal static ScriptRange Concat(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
++        {
++            if (right == null && left == null)
++            {
++                return null;
++            }
++
++            if (right == null)
++            {
++                return new ScriptRange(left);
++            }
++
++            if (left == null)
++            {
++                return new ScriptRange(right);
++            }
++
++            return new ScriptRange(ConcatImpl(context, span, left, right));
++        }
++
+         private static IEnumerable ConcatImpl(IEnumerable left, IEnumerable right)
+         {
+             foreach (var value in left) yield return value;
+             foreach (var value in right) yield return value;
+         }
+ 
++        private static IEnumerable ConcatImpl(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
++        {
++            int loopStep = 0;
++            var leftLoopType = GetLoopType(left);
++            foreach (var value in left)
++            {
++                context.StepLoop(span, ref loopStep, leftLoopType);
++                yield return value;
++            }
++
++            var rightLoopType = GetLoopType(right);
++            foreach (var value in right)
++            {
++                context.StepLoop(span, ref loopStep, rightLoopType);
++                yield return value;
++            }
++        }
++
+         public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, SourceSpan leftSpan, object leftValue, SourceSpan rightSpan, object rightValue, out object result)
+         {
+             result = null;
+@@ -349,15 +599,15 @@ public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOp
+             switch (op)
+             {
+                 case ScriptBinaryOperator.BinaryOr:
+-                    result = BinaryOr(leftArray, rightArray);
++                    result = BinaryOr(context, span, leftArray, rightArray);
+                     return true;
+ 
+                 case ScriptBinaryOperator.BinaryAnd:
+-                    result = BinaryAnd(leftArray, rightArray);
++                    result = BinaryAnd(context, span, leftArray, rightArray);
+                     return true;
+ 
+                 case ScriptBinaryOperator.Add:
+-                    result = Concat(leftArray, rightArray);
++                    result = Concat(context, span, leftArray, rightArray);
+                     return true;
+ 
+                 case ScriptBinaryOperator.CompareEqual:
+@@ -379,7 +629,7 @@ public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOp
+                         return true;
+                     }
+ 
+-                    result = Multiply(array, intModifier);
++                    result = Multiply(context, span, array, intModifier);
+                     return true;
+                 }
+ 
+@@ -390,7 +640,7 @@ public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOp
+                     var array = leftArray ?? rightArray;
+                     if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
+ 
+-                    result = Divide(array, intModifier);
++                    result = Divide(context, span, array, intModifier);
+                     return true;
+                 }
+ 
+@@ -400,16 +650,16 @@ public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOp
+                     var array = leftArray ?? rightArray;
+                     if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
+ 
+-                    result = Modulus(array, intModifier);
++                    result = Modulus(context, span, array, intModifier);
+                     return true;
+                 }
+ 
+                 case ScriptBinaryOperator.ShiftLeft:
+-                    result = ShiftLeft(leftArray, rightValue);
++                    result = ShiftLeft(context, span, leftArray, rightValue);
+                     return true;
+ 
+                 case ScriptBinaryOperator.ShiftRight:
+-                    result = ShiftRight(leftValue, rightArray);
++                    result = ShiftRight(context, span, leftValue, rightArray);
+                     return true;
+             }
+ 
+@@ -423,9 +673,12 @@ private static IEnumerable<object> TryGetRange(object rightValue)
+ 
+         private static bool CompareTo(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, IEnumerable<object> left, IEnumerable<object> right)
+         {
++            var leftItems = MaterializeValues(context, span, left);
++            var rightItems = MaterializeValues(context, span, right);
++
+             // Compare the length first
+-            var leftCount = left.Count();
+-            var rightCount = right.Count();
++            var leftCount = leftItems.Count;
++            var rightCount = rightItems.Count;
+             var compare = leftCount.CompareTo(rightCount);
+             switch (op)
+             {
+@@ -453,14 +706,10 @@ private static bool CompareTo(TemplateContext context, SourceSpan span, ScriptBi
+             }
+ 
+             // Otherwise we need to compare each element
+-
+-            var leftIterator = left.GetEnumerator();
+-            var rightIterator = right.GetEnumerator();
+-
+-            while (leftIterator.MoveNext() && rightIterator.MoveNext())
++            for (var i = 0; i < leftItems.Count; i++)
+             {
+-                var leftValue = leftIterator.Current;
+-                var rightValue = rightIterator.Current;
++                var leftValue = leftItems[i];
++                var rightValue = rightItems[i];
+                 var result = (bool) ScriptBinaryExpression.Evaluate(context, span, op, leftValue, rightValue);
+                 if (!result)
+                 {
+@@ -471,6 +720,73 @@ private static bool CompareTo(TemplateContext context, SourceSpan span, ScriptBi
+             return true;
+         }
+ 
++        private static IEnumerable<object> BinaryOrImpl(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
++        {
++            var seen = new HashSet<object>();
++            int loopStep = 0;
++            var leftLoopType = GetLoopType(left);
++            foreach (var item in left)
++            {
++                context.StepLoop(span, ref loopStep, leftLoopType);
++                if (seen.Add(item))
++                {
++                    yield return item;
++                }
++            }
++
++            var rightLoopType = GetLoopType(right);
++            foreach (var item in right)
++            {
++                context.StepLoop(span, ref loopStep, rightLoopType);
++                if (seen.Add(item))
++                {
++                    yield return item;
++                }
++            }
++        }
++
++        private static IEnumerable<object> BinaryAndImpl(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
++        {
++            var rightValues = new HashSet<object>();
++            var yielded = new HashSet<object>();
++            int loopStep = 0;
++            var rightLoopType = GetLoopType(right);
++            foreach (var item in right)
++            {
++                context.StepLoop(span, ref loopStep, rightLoopType);
++                rightValues.Add(item);
++            }
++
++            var leftLoopType = GetLoopType(left);
++            foreach (var item in left)
++            {
++                context.StepLoop(span, ref loopStep, leftLoopType);
++                if (rightValues.Contains(item) && yielded.Add(item))
++                {
++                    yield return item;
++                }
++            }
++        }
++
++        private static List<object> MaterializeValues(TemplateContext context, SourceSpan span, IEnumerable<object> values)
++        {
++            var items = new List<object>();
++            int loopStep = 0;
++            var loopType = GetLoopType(values);
++            foreach (var value in values)
++            {
++                context.StepLoop(span, ref loopStep, loopType);
++                items.Add(value);
++            }
++
++            return items;
++        }
++
++        private static TemplateContext.LoopType GetLoopType(IEnumerable values)
++        {
++            return values is IQueryable ? TemplateContext.LoopType.Queryable : TemplateContext.LoopType.Default;
++        }
++
+         public void Add(object item)
+         {
+             AddImpl(item);
+@@ -611,4 +927,4 @@ public void RemoveAt(int index)
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/Scriban/TemplateContext.cs b/src/Scriban/TemplateContext.cs
+--- a/src/Scriban/TemplateContext.cs
++++ b/src/Scriban/TemplateContext.cs
+@@ -1121,6 +1121,21 @@ internal enum LoopType
+             Queryable
+         }
+ 
++        internal void StepLoop(SourceSpan span, ref int loopStep, LoopType loopType = LoopType.Default)
++        {
++            CheckAbort();
++
++            loopStep++;
++            var loopLimit = loopType == LoopType.Queryable
++                ? LoopLimitQueryable.GetValueOrDefault(LoopLimit)
++                : LoopLimit;
++
++            if (loopLimit != 0 && loopStep > loopLimit)
++            {
++                throw new ScriptRuntimeException(span, $"Exceeding number of iteration limit `{loopLimit}` for internal iteration.");
++            }
++        }
++
+         internal bool StepLoop(ScriptLoopStatementBase loop, LoopType loopType = LoopType.Default)
+         {
+             Debug.Assert(_loops.Count > 0);
+
+===== src/Scriban.Tests/TestQueryable.cs:234-274 =====
+        [Test]
+        public void TestQueryableLoopLimitQueryableDisable()
+        {
+            var context = new TemplateContext
+            {
+                LoopLimit = 5,
+                LoopLimitQueryable = 0,
+            };
+            context.CurrentGlobal.Import("data", new Func<IQueryable<int>>(() => Enumerable.Range(0, 10).AsQueryable()));
+
+            var template = Template.Parse(@"{{
+for item in data
+item
+end
+}}");
+            var result = template.Render(context);
+
+            TextAssert.AreEqual("0123456789", result);
+        }
+
+        [Test]
+        public void TestQueryableArraySizeUsesQueryableLoopLimit()
+        {
+            var context = new TemplateContext
+            {
+                LoopLimit = 5,
+                LoopLimitQueryable = 6,
+            };
+            context.PushGlobal(new ScriptObject
+            {
+                { "data", Enumerable.Range(0, 10).AsQueryable() }
+            });
+
+            var template = Template.Parse("{{ data | array.size }}");
+
+            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
+
+            TextAssert.AreEqual("<input>(1,11) : error : Exceeding number of iteration limit `6` for internal iteration.", exception.Message);
+        }
+    }
+}
+
+===== src/Scriban.Tests/TestRuntime.cs:1-19 =====
+// Copyright (c) Alexandre Mutel. All rights reserved.
+// Licensed under the BSD-Clause 2 license. See license.txt file in the project root for full license information.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Data;
+using System.Diagnostics;
+using System.Globalization;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using NUnit.Framework;
+using Scriban.Parsing;
+using Scriban.Runtime;
+using Scriban.Syntax;
+
+===== src/Scriban.Tests/TestRuntime.cs:163-256 =====
+        [Test]
+        public void ArrayJoinShouldRespectLimitToString()
+        {
+            var context = new TemplateContext
+            {
+                LimitToString = 3
+            };
+            var template = Template.Parse("{{ ['ab', 'cd'] | array.join '' }}");
+
+            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
+
+            StringAssert.Contains("LimitToString", exception!.Message);
+        }
+
+        [Test]
+        public void ArraySizeShouldRespectLoopLimitForInternalIteration()
+        {
+            var context = new TemplateContext
+            {
+                LoopLimit = 5
+            };
+            context.PushGlobal(new ScriptObject
+            {
+                { "numbers", Enumerable.Range(0, 10) }
+            });
+
+            var template = Template.Parse("{{ numbers | array.size }}");
+
+            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
+
+            StringAssert.Contains("iteration limit `5`", exception!.Message);
+        }
+
+        [Test]
+        public void ArrayJoinShouldRespectLoopLimitForInternalIteration()
+        {
+            var context = new TemplateContext
+            {
+                LoopLimit = 5
+            };
+            context.PushGlobal(new ScriptObject
+            {
+                { "numbers", Enumerable.Range(0, 10) }
+            });
+
+            var template = Template.Parse("{{ numbers | array.join '' }}");
+
+            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
+
+            StringAssert.Contains("iteration limit `5`", exception!.Message);
+        }
+
+        [Test]
+        public void ArrayOffsetShouldRespectLoopLimitForInternalIteration()
+        {
+            var context = new TemplateContext
+            {
+                LoopLimit = 5
+            };
+            context.PushGlobal(new ScriptObject
+            {
+                { "numbers", Enumerable.Range(0, 10) }
+            });
+
+            var template = Template.Parse("{{ numbers | array.offset 8 | array.first }}");
+
+            var exception = Assert.Throws<ScriptRuntimeException>(() => template.Render(context));
+
+            StringAssert.Contains("iteration limit `5`", exception!.Message);
+        }
+
+        [Test]
+        public void InternalArrayEnumerationShouldCheckCancellation()
+        {
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+
+            var context = new TemplateContext
+            {
+                CancellationToken = cancellation.Token
+            };
+            context.PushGlobal(new ScriptObject
+            {
+                { "numbers", Enumerable.Range(0, 10) }
+            });
+
+            var template = Template.Parse("{{ numbers | array.size }}");
+
+            Assert.Throws<ScriptAbortException>(() => template.Render(context));
+        }
+
+        [Test]
+        public void TestAssignValToDictionary()
+        {
+
+===== src/Scriban/Functions/ArrayFunctions.cs:54-151 =====
+        /// <summary>
+        /// Concatenates two lists.
+        /// </summary>
+        /// <param name="list1">The 1st input list</param>
+        /// <param name="list2">The 2nd input list</param>
+        /// <returns>The concatenation of the two input lists</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, 2, 3] | array.add_range [4, 5] }}
+        /// ```
+        /// ```html
+        /// [1, 2, 3, 4, 5]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable AddRange(IEnumerable list1, IEnumerable list2)
+        {
+            return Concat(list1, list2);
+        }
+
+        public static IEnumerable AddRange(TemplateContext context, SourceSpan span, IEnumerable list1, IEnumerable list2)
+        {
+            return Concat(context, span, list1, list2);
+        }
+
+        /// <summary>
+        /// Removes any null values from the input list.
+        /// </summary>
+        /// <param name="list">An input list</param>
+        /// <returns>Returns a list with null value removed</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, null, 3] | array.compact }}
+        /// ```
+        /// ```html
+        /// [1, 3]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Compact(IEnumerable list)
+        {
+            return ScriptRange.Compact(list);
+        }
+
+        public static IEnumerable Compact(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            return ScriptRange.Compact(context, span, list);
+        }
+
+        /// <summary>
+        /// Concatenates two lists.
+        /// </summary>
+        /// <param name="list1">The 1st input list</param>
+        /// <param name="list2">The 2nd input list</param>
+        /// <returns>The concatenation of the two input lists</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, 2, 3] | array.concat [4, 5] }}
+        /// ```
+        /// ```html
+        /// [1, 2, 3, 4, 5]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Concat(IEnumerable list1, IEnumerable list2)
+        {
+            return ScriptRange.Concat(list1, list2);
+        }
+
+        public static IEnumerable Concat(TemplateContext context, SourceSpan span, IEnumerable list1, IEnumerable list2)
+        {
+            return ScriptRange.Concat(context, span, list1, list2);
+        }
+
+        /// <summary>
+        /// Loops through a group of strings and outputs them in the order that they were passed as parameters. Each time cycle is called, the next string that was passed as a parameter is output.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">An input list</param>
+        /// <param name="group">The group used. Default is `null`</param>
+        /// <returns>Returns a list with null value removed</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ array.cycle ['one', 'two', 'three'] }}
+        /// {{ array.cycle ['one', 'two', 'three'] }}
+        /// {{ array.cycle ['one', 'two', 'three'] }}
+        /// {{ array.cycle ['one', 'two', 'three'] }}
+        /// ```
+        /// ```html
+        /// one
+        /// two
+        /// three
+        /// one
+        /// ```
+        /// `cycle` accepts a parameter called cycle group in cases where you need multiple cycle blocks in one template.
+        /// If no name is supplied for the cycle group, then it is assumed that multiple calls with the same parameters are one group.
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:184-251 =====
+        /// <summary>
+        /// Returns the distinct elements of the input `list`.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">An input list</param>
+        /// <param name="function">The function to apply to each item in the list that returns a boolean.</param>
+        /// <param name="args">The arguments to pass to the function</param>
+        /// <returns>A boolean indicating if one of the item in the list satisfied the function.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [" hello", " world", "20"] | array.any @string.contains "20"}}
+        /// {{ [" hello", " world", "20"] | array.any @string.contains "30"}}
+        /// ```
+        /// ```html
+        /// true
+        /// false
+        /// ```
+        /// </remarks>
+        public static bool Any(TemplateContext context, SourceSpan span, IEnumerable list, object function, params object[] args)
+        {
+            if (list == null)
+            {
+                return false;
+            }
+            if (function == null)
+            {
+                return false;
+            }
+            var scriptFunction = function as IScriptCustomFunction;
+            if (scriptFunction == null)
+            {
+                return false;
+            }
+
+            var arguments = new ScriptArray { null };
+            arguments.AddRange(args);
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                arguments[0] = item;
+                var result = ScriptFunctionCall.Call(context, context.CurrentNode, scriptFunction, arguments);
+                if (result is bool b && b)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Applies the specified function to each element of the input.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">An input list</param>
+        /// <param name="function">The function to apply to each item in the list</param>
+        /// <returns>Returns a list with each item being transformed by the function.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [" a", " 5", "6 "] | array.each @string.strip }}
+        /// ```
+        /// ```html
+        /// ["a", "5", "6"]
+        /// ```
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:253-288 =====
+        {
+            return ApplyFunction(context, span, list, function, EachProcessor);
+        }
+        private static IEnumerable EachInternal(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType)
+        {
+            var arg = new ScriptArray(1);
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                var itemToTransform = context.ToObject(span, item, destType);
+                arg[0] = itemToTransform;
+                var itemTransformed = ScriptFunctionCall.Call(context, callerContext, function, arg);
+                yield return itemTransformed;
+            }
+        }
+
+        private static readonly ListProcessor EachProcessor = EachInternal;
+
+        /// <summary>
+        /// Filters the input list according the supplied filter function.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">An input list</param>
+        /// <param name="function">The function used to test each elemement of the list</param>
+        /// <returns>Returns a new list which contains only those elements which match the filter function.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{["", "200", "","400"] | array.filter @string.empty}}
+        /// ```
+        /// ```html
+        /// ["", ""]
+        /// ```
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:295-325 =====
+        static IEnumerable FilterInternal(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType)
+        {
+            var arg = new ScriptArray(1);
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                var itemToTransform = context.ToObject(span, item, destType);
+                arg[0] = itemToTransform;
+                var itemTransformed = ScriptFunctionCall.Call(context, callerContext, function, arg);
+                if (context.ToBool(span, itemTransformed))
+                    yield return itemToTransform;
+            }
+        }
+
+        private static readonly ListProcessor FilterProcessor = FilterInternal;
+
+        /// <summary>
+        /// Returns the first element of the input `list`.
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <returns>The first element of the input `list`.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6] | array.first }}
+        /// ```
+        /// ```html
+        /// 4
+        /// ```
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:382-439 =====
+        /// <summary>
+        /// Joins the element of a list separated by a delimiter string and return the concatenated string.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">The input list</param>
+        /// <param name="delimiter">The delimiter string to use to separate elements in the output string</param>
+        /// <param name="function">An optional function that will receive the string representation of the item to join and can transform the text before joining.</param>
+        /// <returns>A new list with the element inserted.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, 2, 3] | array.join "|" }}
+        /// ```
+        /// ```html
+        /// 1|2|3
+        /// ```
+        /// </remarks>
+        public static string Join(TemplateContext context, SourceSpan span, IEnumerable list, string delimiter, object function = null)
+        {
+            if (list == null)
+            {
+                return string.Empty;
+            }
+
+            var scriptingFunction = function as IScriptCustomFunction;
+            if (function != null && scriptingFunction == null)
+            {
+                throw new ArgumentException($"The parameter `{function}` is not a function. Maybe prefix it with @?", nameof(function));
+            }
+
+            var text = new StringBuilder();
+            bool afterFirst = false;
+            var arg = new ScriptArray(1);
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var obj in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (afterFirst)
+                {
+                    ValidateJoinedTextLength(context, span, text.Length, delimiter?.Length ?? 0);
+                    text.Append(delimiter);
+                }
+
+                var item = context.ObjectToString(obj);
+                if (scriptingFunction != null)
+                {
+                    arg[0] = item;
+                    var result = ScriptFunctionCall.Call(context, context.CurrentNode, scriptingFunction, arg);
+                    item = context.ObjectToString(result);
+                }
+
+                ValidateJoinedTextLength(context, span, text.Length, item?.Length ?? 0);
+                text.Append(item);
+                afterFirst = true;
+            }
+            return text.ToString();
+        }
+
+===== src/Scriban/Functions/ArrayFunctions.cs:449-547 =====
+        /// <summary>
+        /// Returns the last element of the input `list`.
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <returns>The last element of the input `list`.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6] | array.last }}
+        /// ```
+        /// ```html
+        /// 6
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static object Last(IEnumerable list)
+        {
+            if (list == null)
+            {
+                return null;
+            }
+
+            var readList = list as IList;
+            if (readList != null)
+            {
+                return readList.Count > 0 ? readList[readList.Count - 1] : null;
+            }
+
+            // Slow path, go through the whole list
+            return list.Cast<object>().LastOrDefault();
+        }
+
+        public static object Last(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            if (list == null)
+            {
+                return null;
+            }
+
+            var readList = list as IList;
+            if (readList != null)
+            {
+                return readList.Count > 0 ? readList[readList.Count - 1] : null;
+            }
+
+            object last = null;
+            var hasValue = false;
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                last = item;
+                hasValue = true;
+            }
+
+            return hasValue ? last : null;
+        }
+
+        /// <summary>
+        /// Returns a limited number of elments from the input list
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <param name="count">The number of elements to return from the input list</param>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6] | array.limit 2 }}
+        /// ```
+        /// ```html
+        /// [4, 5]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Limit(IEnumerable list, int count)
+        {
+            return ScriptRange.Limit(list, count);
+        }
+
+        public static IEnumerable Limit(TemplateContext context, SourceSpan span, IEnumerable list, int count)
+        {
+            return ScriptRange.Limit(context, span, list, count);
+        }
+
+        /// <summary>
+        /// Accepts an array element's attribute as a parameter and creates an array out of each array element's value.
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">The input list</param>
+        /// <param name="member">The member to extract the value from</param>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{
+        /// products = [{title: "orange", type: "fruit"}, {title: "computer", type: "electronics"}, {title: "sofa", type: "furniture"}]
+        /// products | array.map "type" | array.uniq | array.sort }}
+        /// ```
+        /// ```html
+        /// ["electronics", "fruit", "furniture"]
+        /// ```
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:553-630 =====
+        private static IEnumerable MapImpl(TemplateContext context, SourceSpan span, object list, string member)
+        {
+            if (list == null || member == null)
+            {
+                yield break;
+            }
+
+            var enumerable = list as IEnumerable;
+            if (enumerable == null)
+            {
+                var itemAccessor = context.GetMemberAccessor(list);
+                if (itemAccessor.HasMember(context, span, list, member))
+                {
+                    itemAccessor.TryGetValue(context, span, list, member, out object value);
+                    yield return value;
+                }
+                yield break;
+            }
+
+            var loopStep = 0;
+            var loopType = GetLoopType(enumerable);
+            foreach (var item in enumerable)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                var itemAccessor = context.GetMemberAccessor(item);
+                if (itemAccessor.HasMember(context, span, item, member))
+                {
+                    itemAccessor.TryGetValue(context, span, item, member, out object value);
+                    yield return value;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Returns the remaining of the list after the specified offset
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <param name="index">The index of a list to return elements</param>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6, 7, 8] | array.offset 2 }}
+        /// ```
+        /// ```html
+        /// [6, 7, 8]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Offset(IEnumerable list, int index)
+        {
+            return ScriptRange.Offset(list, index);
+        }
+
+        public static IEnumerable Offset(TemplateContext context, SourceSpan span, IEnumerable list, int index)
+        {
+            return ScriptRange.Offset(context, span, list, index);
+        }
+
+        /// <summary>
+        /// Removes an element at the specified `index` from the input `list`
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <param name="index">The index of a list to return elements</param>
+        /// <returns>A new list with the element removed. If index is negative, remove at the end of the list.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6, 7, 8] | array.remove_at 2 }}
+        /// ```
+        /// ```html
+        /// [4, 5, 7, 8]
+        /// ```
+        /// If the `index` is negative, removes at the end of the list (notice that we need to put -1 in parenthesis to avoid confusing the parser with a binary `-` operation):
+        /// ```scriban-html
+        /// {{ [4, 5, 6, 7, 8] | array.remove_at (-1) }}
+        /// ```
+        /// ```html
+        /// [4, 5, 6, 7]
+        /// ```
+        /// </remarks>
+
+===== src/Scriban/Functions/ArrayFunctions.cs:653-931 =====
+        /// <summary>
+        /// Reverses the input `list`
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <returns>A new list in reversed order.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6, 7] | array.reverse }}
+        /// ```
+        /// ```html
+        /// [7, 6, 5, 4]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Reverse(IEnumerable list)
+        {
+            return ScriptRange.Reverse(list);
+        }
+
+        public static IEnumerable Reverse(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            return ScriptRange.Reverse(context, span, list);
+        }
+
+        /// <summary>
+        /// Returns the number of elements in the input `list`
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <returns>A number of elements in the input `list`.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [4, 5, 6] | array.size }}
+        /// ```
+        /// ```html
+        /// 3
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static int Size(IEnumerable list)
+        {
+            if (list == null)
+            {
+                return 0;
+            }
+            var collection = list as ICollection;
+            if (collection != null)
+            {
+                return collection.Count;
+            }
+
+            // Slow path, go through the whole list
+            return list.Cast<object>().Count();
+        }
+
+        public static int Size(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            if (list == null)
+            {
+                return 0;
+            }
+
+            var collection = list as ICollection;
+            if (collection != null)
+            {
+                context.CheckAbort();
+                return collection.Count;
+            }
+
+            var count = 0;
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var _ in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                count++;
+            }
+
+            return count;
+        }
+
+        /// <summary>
+        /// Sorts the elements of the input `list` according to the value of each element or the value of the specified `member` of each element
+        /// </summary>
+        /// <param name="context">The template context</param>
+        /// <param name="span">The source span</param>
+        /// <param name="list">The input list</param>
+        /// <param name="member">The member name to sort according to its value. Null by default, meaning that the element's value are used instead.</param>
+        /// <returns>A list sorted according to the value of each element or the value of the specified `member` of each element.</returns>
+        /// <remarks>
+        /// Sorts by element's value:
+        /// ```scriban-html
+        /// {{ [10, 2, 6] | array.sort }}
+        /// ```
+        /// ```html
+        /// [2, 6, 10]
+        /// ```
+        /// Sorts by elements member's value:
+        /// ```scriban-html
+        /// {{
+        /// products = [{title: "orange", type: "fruit"}, {title: "computer", type: "electronics"}, {title: "sofa", type: "furniture"}]
+        /// products | array.sort "title" | array.map "title"
+        /// }}
+        /// ```
+        /// ```html
+        /// ["computer", "orange", "sofa"]
+        /// ```
+        /// </remarks>
+        public static IEnumerable Sort(TemplateContext context, SourceSpan span, object list, string member = null)
+        {
+            if (list == null)
+            {
+                return new ScriptRange();
+            }
+
+            var enumerable = list as IEnumerable;
+            if (enumerable == null)
+            {
+                return new ScriptArray(1) { list };
+            }
+
+            var realList = new List<object>();
+            var loopStep = 0;
+            var loopType = GetLoopType(enumerable);
+            foreach (var item in enumerable)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                realList.Add(item);
+            }
+            if (realList.Count == 0)
+                return new ScriptArray();
+
+            if (string.IsNullOrEmpty(member))
+            {
+                realList.Sort();
+            }
+            else
+            {
+                realList.Sort((a, b) =>
+                {
+                    var leftAccessor = context.GetMemberAccessor(a);
+                    var rightAccessor = context.GetMemberAccessor(b);
+
+                    object leftValue = null;
+                    object rightValue = null;
+                    if (!leftAccessor.TryGetValue(context, span, a, member, out leftValue))
+                    {
+                        context.TryGetMember?.Invoke(context, span, a, member, out leftValue);
+                    }
+
+                    if (!rightAccessor.TryGetValue(context, span, b, member, out rightValue))
+                    {
+                        context.TryGetMember?.Invoke(context, span, b, member, out rightValue);
+                    }
+
+                    return Comparer<object>.Default.Compare(leftValue, rightValue);
+                });
+            }
+
+            return new ScriptArray(realList);
+        }
+
+        /// <summary>
+        /// Returns the unique elements of the input `list`.
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <returns>A list of unique elements of the input `list`.</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, 1, 4, 5, 8, 8] | array.uniq }}
+        /// ```
+        /// ```html
+        /// [1, 4, 5, 8]
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static IEnumerable Uniq(IEnumerable list)
+        {
+            return ScriptRange.Uniq(list);
+        }
+
+        public static IEnumerable Uniq(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            return ScriptRange.Uniq(context, span, list);
+        }
+
+        /// <summary>
+        /// Returns if a `list` contains a specific `item`.
+        /// </summary>
+        /// <param name="list">The input list</param>
+        /// <param name="item">The input item</param>
+        /// <returns>**true** if `item` is in `list`; otherwise **false**</returns>
+        /// <remarks>
+        /// ```scriban-html
+        /// {{ [1, 2, 3, 4] | array.contains 4 }}
+        /// ```
+        /// ```html
+        /// true
+        /// ```
+        /// </remarks>
+        [ScriptMemberIgnore]
+        public static bool Contains(IEnumerable list, object item)
+        {
+            if (list == null)
+            {
+                return false;
+            }
+
+            foreach (var element in list)
+            {
+                if (element == item || (element != null && element.Equals(item))) return true;
+                if (element is Enum e && CompareEnum(e, item)) return true;
+            }
+
+            return false;
+        }
+
+        public static bool Contains(TemplateContext context, SourceSpan span, IEnumerable list, object item)
+        {
+            if (list == null)
+            {
+                return false;
+            }
+
+            var loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var element in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (element == item || (element != null && element.Equals(item))) return true;
+                if (element is Enum e && CompareEnum(e, item)) return true;
+            }
+
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool CompareEnum(Enum e, object item)
+        {
+            try
+            {
+                if (item is string s) return Enum.Parse(e.GetType(), s)?.Equals(e) ?? false;
+                return Enum.ToObject(e.GetType(), item)?.Equals(e) ?? false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Delegate type for function used to process a list
+        /// </summary>
+        private delegate IEnumerable ListProcessor(TemplateContext context, ScriptNode callerContext, SourceSpan span, IEnumerable list, IScriptCustomFunction function, Type destType);
+
+        private static TemplateContext.LoopType GetLoopType(IEnumerable list)
+        {
+            return list is IQueryable ? TemplateContext.LoopType.Queryable : TemplateContext.LoopType.Default;
+        }
+
+
+        /// <summary>
+        /// Attempts to apply a Scriban function to a list and returns the results as a ScriptRange
+        /// </summary>
+        /// <remarks>
+        /// Encapsulates a common approach to parameter checking for any method that will take a Scriban function and apply it to a list
+        /// </remarks>
+        private static ScriptRange ApplyFunction(TemplateContext context, SourceSpan span, IEnumerable list, object function,
+            ListProcessor impl)
+        {
+            if (list == null) return null;
+            if (function == null) return new ScriptRange(list);
+
+            var scriptingFunction = function as IScriptCustomFunction;
+            if (scriptingFunction == null)
+            {
+                throw new ArgumentException($"The parameter `{function}` is not a function. Maybe prefix it with @?", nameof(function));
+            }
+
+            var callerContext = context.CurrentNode;
+
+            return new ScriptRange(impl(context, callerContext, span, list, scriptingFunction, scriptingFunction.GetParameterInfo(0).ParameterType));
+        }
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:1-11 =====
+// ----------------------------------------------------------------------------------
+// This file was automatically generated - 03/21/2026 07:41:46 by Scriban.DelegateCodeGen
+// DOT NOT EDIT THIS FILE MANUALLY
+// ----------------------------------------------------------------------------------
+
+using System;
+using System.Collections;
+using System.Reflection;
+using Scriban.Helpers;
+using Scriban.Parsing;
+using Scriban.Syntax;
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:24-159 =====
+        static DynamicCustomFunction()
+        {
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Contains), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(object) }, null), method => new Functionbool_IEnumerable_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.IsNumber), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object) }, null), method => new Functionbool_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Contains), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionbool_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.EndsWith), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionbool_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.EqualsIgnoreCase), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionbool_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.StartsWith), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionbool_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Empty), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionbool_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Whitespace), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionbool_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Any), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object), typeof(Object[]) }, null), method => new Functionbool_TemplateContext_SourceSpan_IEnumerable_object_objectArray(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Contains), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object) }, null), method => new Functionbool_TemplateContext_SourceSpan_IEnumerable_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.Now), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null), method => new FunctionDateTime(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddDays), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddHours), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddMinutes), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddSeconds), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddMilliseconds), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(double) }, null), method => new FunctionDateTime_DateTime_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddMonths), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(int) }, null), method => new FunctionDateTime_DateTime_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.AddYears), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(DateTime), typeof(int) }, null), method => new FunctionDateTime_DateTime_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Round), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double), typeof(int) }, null), method => new Functiondouble_double_int___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Ceil), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new Functiondouble_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Floor), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new Functiondouble_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.AddRange), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Concat), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.InsertAt), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(int), typeof(object) }, null), method => new FunctionIEnumerable_IEnumerable_int_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Limit), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_IEnumerable_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Offset), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_IEnumerable_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Add), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable), typeof(object) }, null), method => new FunctionIEnumerable_IEnumerable_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Compact), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Reverse), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Uniq), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new FunctionIEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Split), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new FunctionIEnumerable_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.AddRange), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Concat), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Limit), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Offset), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(int) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Compact), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Reverse), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Uniq), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Sort), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_object_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Map), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string) }, null), method => new FunctionIEnumerable_TemplateContext_SourceSpan_object_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.RemoveAt), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IList), typeof(int) }, null), method => new FunctionIList_IList_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionint_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object) }, null), method => new Functionint_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionint_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Size), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new Functionint_TemplateContext_SourceSpan_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.First), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionobject_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Last), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(IEnumerable) }, null), method => new Functionobject_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Default), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object), typeof(object) }, null), method => new Functionobject_object_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.DividedBy), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(double), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_double_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Last), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable) }, null), method => new Functionobject_TemplateContext_SourceSpan_IEnumerable(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Cycle), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IList), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_IList_object___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Random), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(int), typeof(int) }, null), method => new Functionobject_TemplateContext_SourceSpan_int_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Minus), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Modulo), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Plus), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Times), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Abs), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Eval), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.EvalTemplate), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object) }, null), method => new Functionobject_TemplateContext_SourceSpan_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.FromJson), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionobject_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.ToInt), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionobject_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.ToLong), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionobject_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.ToFloat), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionobject_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.ToDouble), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionobject_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Keys), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(object) }, null), method => new FunctionScriptArray_TemplateContext_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Values), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(object) }, null), method => new FunctionScriptArray_TemplateContext_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Match), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(string), typeof(string) }, null), method => new FunctionScriptArray_TemplateContext_string_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Matches), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(string), typeof(string) }, null), method => new FunctionScriptArray_TemplateContext_string_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Split), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(string), typeof(string) }, null), method => new FunctionScriptArray_TemplateContext_string_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Each), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object) }, null), method => new FunctionScriptRange_TemplateContext_SourceSpan_IEnumerable_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Filter), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(object) }, null), method => new FunctionScriptRange_TemplateContext_SourceSpan_IEnumerable_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Uuid), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null), method => new Functionstring(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Pluralize), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(int), typeof(string), typeof(string) }, null), method => new Functionstring_int_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Typeof), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(object) }, null), method => new Functionstring_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Slice1), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(int), typeof(int) }, null), method => new Functionstring_string_int_int___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Truncate), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(int), typeof(string) }, null), method => new Functionstring_string_int_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Truncatewords), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(int), typeof(string) }, null), method => new Functionstring_string_int_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.PadLeft), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(int) }, null), method => new Functionstring_string_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.PadRight), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(int) }, null), method => new Functionstring_string_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.ReplaceFirst), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string), typeof(string), typeof(bool) }, null), method => new Functionstring_string_string_string_bool___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Replace), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string), typeof(string) }, null), method => new Functionstring_string_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Append), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Prepend), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Remove), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.RemoveFirst), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.RemoveLast), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.HmacSha1), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.HmacSha256), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.HmacSha512), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string), typeof(string) }, null), method => new Functionstring_string_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.HtmlFunctions).GetMethod(nameof(Scriban.Functions.HtmlFunctions.Escape), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.HtmlFunctions).GetMethod(nameof(Scriban.Functions.HtmlFunctions.NewlineToBr), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.HtmlFunctions).GetMethod(nameof(Scriban.Functions.HtmlFunctions.UrlEncode), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.HtmlFunctions).GetMethod(nameof(Scriban.Functions.HtmlFunctions.UrlEscape), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Escape), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Unescape), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Escape), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Capitalize), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Capitalizewords), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Downcase), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Handleize), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Literal), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.LStrip), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.RStrip), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Strip), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.StripNewlines), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Upcase), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Md5), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Sha1), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Sha256), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Sha512), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Base64Encode), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.Base64Decode), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new Functionstring_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Kind), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(object) }, null), method => new Functionstring_TemplateContext_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.ToJson), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(object) }, null), method => new Functionstring_TemplateContext_object(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ArrayFunctions).GetMethod(nameof(Scriban.Functions.ArrayFunctions.Join), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(IEnumerable), typeof(string), typeof(object) }, null), method => new Functionstring_TemplateContext_SourceSpan_IEnumerable_string_object___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.MathFunctions).GetMethod(nameof(Scriban.Functions.MathFunctions.Format), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string), typeof(string) }, null), method => new Functionstring_TemplateContext_SourceSpan_object_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.ObjectFunctions).GetMethod(nameof(Scriban.Functions.ObjectFunctions.Format), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(SourceSpan), typeof(object), typeof(string), typeof(string) }, null), method => new Functionstring_TemplateContext_SourceSpan_object_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.PadLeft), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(int) }, null), method => new Functionstring_TemplateContext_string_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.StringFunctions).GetMethod(nameof(Scriban.Functions.StringFunctions.PadRight), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(int) }, null), method => new Functionstring_TemplateContext_string_int(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.DateTimeFunctions).GetMethod(nameof(Scriban.Functions.DateTimeFunctions.ParseToString), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(string), typeof(string), typeof(string), typeof(string) }, null), method => new Functionstring_TemplateContext_string_string___Opt_string___Opt_string___Opt_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.RegexFunctions).GetMethod(nameof(Scriban.Functions.RegexFunctions.Replace), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string), typeof(string), typeof(string), typeof(string) }, null), method => new Functionstring_TemplateContext_string_string_string_string___Opt(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.HtmlFunctions).GetMethod(nameof(Scriban.Functions.HtmlFunctions.Strip), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(TemplateContext), typeof(string) }, null), method => new Functionstring_TemplateContext_string(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.FromDays), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new FunctionTimeSpan_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.FromHours), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new FunctionTimeSpan_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.FromMinutes), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new FunctionTimeSpan_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.FromSeconds), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new FunctionTimeSpan_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.FromMilliseconds), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(double) }, null), method => new FunctionTimeSpan_double(method));
+            BuiltinFunctionDelegates.Add(typeof(Scriban.Functions.TimeSpanFunctions).GetMethod(nameof(Scriban.Functions.TimeSpanFunctions.Parse), BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, new[] { typeof(string) }, null), method => new FunctionTimeSpan_string(method));
+
+        }
+
+        /// <summary>
+        /// Optimized custom function for: bool (IEnumerable, object)
+        /// </summary>
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:261-296 =====
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+                var arg1 = (object)arguments[1];
+                var arg2 = ((ScriptArray)arguments[2]).ToArray();
+
+                return _delegate(context, callerContext.Span, arg0, arg1, arg2);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: bool (TemplateContext, SourceSpan, IEnumerable, object)
+        /// </summary>
+        private partial class Functionbool_TemplateContext_SourceSpan_IEnumerable_object : DynamicCustomFunction
+        {
+            private delegate bool InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, object arg3);
+
+            private readonly InternalDelegate _delegate;
+
+            public Functionbool_TemplateContext_SourceSpan_IEnumerable_object(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+                var arg1 = (object)arguments[1];
+
+                return _delegate(context, callerContext.Span, arg0, arg1);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: DateTime ()
+        /// </summary>
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:535-614 =====
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (string)arguments[0];
+                var arg1 = (string)arguments[1];
+
+                return _delegate(arg0, arg1);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable, IEnumerable)
+        /// </summary>
+        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable : DynamicCustomFunction
+        {
+            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, IEnumerable arg3);
+
+            private readonly InternalDelegate _delegate;
+
+            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_IEnumerable(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+                var arg1 = (IEnumerable)arguments[1];
+
+                return _delegate(context, callerContext.Span, arg0, arg1);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable, int)
+        /// </summary>
+        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int : DynamicCustomFunction
+        {
+            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2, int arg3);
+
+            private readonly InternalDelegate _delegate;
+
+            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable_int(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+                var arg1 = (int)arguments[1];
+
+                return _delegate(context, callerContext.Span, arg0, arg1);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, IEnumerable)
+        /// </summary>
+        private partial class FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
+        {
+            private delegate IEnumerable InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
+
+            private readonly InternalDelegate _delegate;
+
+            public FunctionIEnumerable_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+
+                return _delegate(context, callerContext.Span, arg0);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: IEnumerable (TemplateContext, SourceSpan, object, string = ...)
+        /// </summary>
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:739-771 =====
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (string)arguments[0];
+
+                return _delegate(arg0);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: int (TemplateContext, SourceSpan, IEnumerable)
+        /// </summary>
+        private partial class Functionint_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
+        {
+            private delegate int InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
+
+            private readonly InternalDelegate _delegate;
+
+            public Functionint_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+
+                return _delegate(context, callerContext.Span, arg0);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: object (IEnumerable)
+        /// </summary>
+
+===== src/Scriban/Runtime/CustomFunction.Generated.cs:828-861 =====
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (double)arguments[0];
+                var arg1 = (object)arguments[1];
+
+                return _delegate(context, callerContext.Span, arg0, arg1);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: object (TemplateContext, SourceSpan, IEnumerable)
+        /// </summary>
+        private partial class Functionobject_TemplateContext_SourceSpan_IEnumerable : DynamicCustomFunction
+        {
+            private delegate object InternalDelegate(TemplateContext arg0, SourceSpan arg1, IEnumerable arg2);
+
+            private readonly InternalDelegate _delegate;
+
+            public Functionobject_TemplateContext_SourceSpan_IEnumerable(MethodInfo method) : base(method)
+            {
+                _delegate = (InternalDelegate)method.CreateDelegate(typeof(InternalDelegate));
+            }
+
+            public override object Invoke(TemplateContext context, ScriptNode callerContext, ScriptArray arguments, ScriptBlockStatement blockStatement)
+            {
+                var arg0 = (IEnumerable)arguments[0];
+
+                return _delegate(context, callerContext.Span, arg0);
+            }
+        }
+
+        /// <summary>
+        /// Optimized custom function for: object (TemplateContext, SourceSpan, IList, object = ...)
+        /// </summary>
+
+===== src/Scriban/Runtime/ScriptArray.cs:32-56 =====
+    class ScriptArray<T> : IList<T>, IList, IScriptObject, IScriptCustomBinaryOperation, IScriptTransformable
+    {
+        private List<T> _values;
+        private bool _isReadOnly;
+
+        // Attached ScriptObject is only created if needed
+        private ScriptObject _script;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="ScriptArray"/> class.
+        /// </summary>
+        public ScriptArray()
+        {
+            _values = new List<T>();
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="ScriptArray"/> class.
+        /// </summary>
+        /// <param name="capacity">The capacity.</param>
+        public ScriptArray(int capacity)
+        {
+            _values = new List<T>(capacity);
+        }
+
+
+===== src/Scriban/Runtime/ScriptArray.cs:372-500 =====
+        public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, SourceSpan leftSpan, object leftValue, SourceSpan rightSpan, object rightValue, out object result)
+        {
+            result = null;
+            var leftArray = TryGetArray(leftValue);
+            var rightArray = TryGetArray(rightValue);
+            int intModifier = 0;
+            var intSpan = leftSpan;
+
+            var errorSpan = span;
+            string reason = null;
+            switch (op)
+            {
+                case ScriptBinaryOperator.BinaryOr:
+                case ScriptBinaryOperator.BinaryAnd:
+                case ScriptBinaryOperator.CompareEqual:
+                case ScriptBinaryOperator.CompareNotEqual:
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareLess:
+                case ScriptBinaryOperator.CompareGreater:
+                case ScriptBinaryOperator.Add:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    if (rightArray == null)
+                    {
+                        errorSpan = rightSpan;
+                        reason = " Expecting an array for the right argument.";
+                    }
+                    break;
+                case ScriptBinaryOperator.Multiply:
+                    if (leftArray == null && rightArray == null || leftArray != null && rightArray != null)
+                    {
+                        reason = " Expecting only one array for the left or right argument.";
+                    }
+                    else
+                    {
+                        intModifier = context.ToInt(span, leftArray == null ? leftValue : rightValue);
+                        if (rightArray == null) intSpan = rightSpan;
+                    }
+                    break;
+                case ScriptBinaryOperator.Divide:
+                case ScriptBinaryOperator.DivideRound:
+                case ScriptBinaryOperator.Modulus:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    else
+                    {
+                        intModifier = context.ToInt(span, rightValue);
+                        intSpan = rightSpan;
+                    }
+                    break;
+                case ScriptBinaryOperator.ShiftLeft:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    break;
+                case ScriptBinaryOperator.ShiftRight:
+                    if (rightArray == null)
+                    {
+                        errorSpan = rightSpan;
+                        reason = " Expecting an array for the right argument.";
+                    }
+                    break;
+                default:
+                    reason = string.Empty;
+                    break;
+            }
+
+            if (intModifier < 0)
+            {
+                errorSpan = intSpan;
+                reason = $" Integer {intModifier} cannot be negative when multiplying";
+            }
+
+            if (reason != null)
+            {
+                throw new ScriptRuntimeException(errorSpan, $"The operator `{op.ToText()}` is not supported between {context.GetTypeName(leftValue)} and {context.GetTypeName(rightValue)}.{reason}");
+            }
+
+            switch (op)
+            {
+                case ScriptBinaryOperator.BinaryOr:
+                    result = new ScriptArray<T>(leftArray.Union(rightArray));
+                    return true;
+
+                case ScriptBinaryOperator.BinaryAnd:
+                    result = new ScriptArray<T>(leftArray.Intersect(rightArray));
+                    return true;
+
+                case ScriptBinaryOperator.Add:
+                    result = ArrayFunctions.Concat(leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.CompareEqual:
+                case ScriptBinaryOperator.CompareNotEqual:
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareLess:
+                case ScriptBinaryOperator.CompareGreater:
+                    result = CompareTo(context, span, op, leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.Multiply:
+                {
+                    // array with integer
+                    var array = leftArray ?? rightArray;
+                    if (intModifier == 0)
+                    {
+                        result = new ScriptArray<T>();
+                        return true;
+                    }
+
+                    var newArray = new ScriptArray<T>(intModifier * array.Count);
+                    for (int i = 0; i < intModifier; i++)
+                    {
+                        newArray.AddRange(array);
+                    }
+
+                    result = newArray;
+                    return true;
+                }
+
+===== src/Scriban/Runtime/ScriptArray.cs:555-571 =====
+        private static ScriptArray<T> TryGetArray(object rightValue)
+        {
+            var rightArray = rightValue as ScriptArray<T>;
+            if (rightArray == null)
+            {
+                var list = rightValue as IList;
+                if (list != null)
+                {
+                    rightArray = new ScriptArray<T>(list);
+                }
+                else if (rightValue is IEnumerable enumerable && !(rightValue is string))
+                {
+                    rightArray = new ScriptArray<T>(enumerable);
+                }
+            }
+            return rightArray;
+        }
+
+===== src/Scriban/Runtime/ScriptArray.cs:673-676 =====
+    class ScriptArray : ScriptArray<object>
+    {
+        public ScriptArray()
+        {
+
+===== src/Scriban/Runtime/ScriptRange.cs:89-143 =====
+            return list == null ? null : new ScriptRange(OffsetImpl(list, index));
+        }
+
+        internal static ScriptRange Offset(TemplateContext context, SourceSpan span, IEnumerable list, int index)
+        {
+            return list == null ? null : new ScriptRange(OffsetImpl(context, span, list, index));
+        }
+
+        private static IEnumerable OffsetImpl(IEnumerable list, int index)
+        {
+            foreach (var item in list)
+            {
+                if (index <= 0)
+                {
+                    yield return item;
+                }
+                else
+                {
+                    index--;
+                }
+            }
+        }
+
+        private static IEnumerable OffsetImpl(TemplateContext context, SourceSpan span, IEnumerable list, int index)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (index <= 0)
+                {
+                    yield return item;
+                }
+                else
+                {
+                    index--;
+                }
+            }
+        }
+
+
+        public static ScriptRange Limit(IEnumerable list, int count)
+        {
+            return list == null ? null : new ScriptRange(LimitImpl(list, count));
+        }
+
+        internal static ScriptRange Limit(TemplateContext context, SourceSpan span, IEnumerable list, int count)
+        {
+            return list == null ? null : new ScriptRange(LimitImpl(context, span, list, count));
+        }
+
+        private static IEnumerable LimitImpl(IEnumerable list, int count)
+        {
+            foreach (var item in list)
+
+===== src/Scriban/Runtime/ScriptRange.cs:151-362 =====
+            }
+        }
+
+        private static IEnumerable LimitImpl(TemplateContext context, SourceSpan span, IEnumerable list, int count)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (count <= 0)
+                {
+                    break;
+                }
+                count--;
+                yield return item;
+            }
+        }
+
+        public static ScriptRange Compact(IEnumerable list)
+        {
+            return list == null ? null : new ScriptRange(CompactImpl(list));
+        }
+
+        internal static ScriptRange Compact(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            return list == null ? null : new ScriptRange(CompactImpl(context, span, list));
+        }
+
+        public static ScriptRange Uniq(IEnumerable list)
+        {
+            return list == null ? null : new ScriptRange(list.Cast<object>().Distinct());
+        }
+
+        internal static ScriptRange Uniq(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            return list == null ? null : new ScriptRange(UniqImpl(context, span, list));
+        }
+
+        public static ScriptRange Reverse(IEnumerable list)
+        {
+            if (list == null)
+            {
+                return new ScriptRange(Enumerable.Empty<object>());
+            }
+
+            return new ScriptRange(list.Cast<object>().Reverse());
+        }
+
+        internal static ScriptRange Reverse(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            if (list == null)
+            {
+                return new ScriptRange(Enumerable.Empty<object>());
+            }
+
+            return new ScriptRange(ReverseImpl(context, span, list));
+        }
+
+
+        private static IEnumerable CompactImpl(IEnumerable list)
+        {
+            if (list == null) yield break;
+
+            foreach (var item in list)
+            {
+                if (item != null)
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        private static IEnumerable CompactImpl(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            if (list == null) yield break;
+
+            int loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (item != null)
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        private static IEnumerable UniqImpl(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(list);
+            var distinct = new HashSet<object>();
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (distinct.Add(item))
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        private static IEnumerable ReverseImpl(TemplateContext context, SourceSpan span, IEnumerable list)
+        {
+            var items = new List<object>();
+            int loopStep = 0;
+            var loopType = GetLoopType(list);
+            foreach (var item in list)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                items.Add(item);
+            }
+
+            for (var i = items.Count - 1; i >= 0; i--)
+            {
+                yield return items[i];
+            }
+        }
+
+
+        public static ScriptRange BinaryOr(IEnumerable<object> left, IEnumerable<object> right)
+        {
+            return new ScriptRange(left.Union(right));
+        }
+
+        private static ScriptRange BinaryOr(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
+        {
+            return new ScriptRange(BinaryOrImpl(context, span, left, right));
+        }
+
+        public static ScriptRange BinaryAnd(IEnumerable<object> left, IEnumerable<object> right)
+        {
+            return new ScriptRange(left.Intersect(right));
+        }
+
+        private static ScriptRange BinaryAnd(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
+        {
+            return new ScriptRange(BinaryAndImpl(context, span, left, right));
+        }
+
+        public static ScriptRange ShiftLeft(IEnumerable left, object value)
+        {
+            return new ScriptRange(ShiftLeftImpl(left, value));
+        }
+
+        private static ScriptRange ShiftLeft(TemplateContext context, SourceSpan span, IEnumerable left, object value)
+        {
+            return new ScriptRange(ShiftLeftImpl(context, span, left, value));
+        }
+
+        private static IEnumerable ShiftLeftImpl(IEnumerable left, object value)
+        {
+            foreach (var o in left) yield return o;
+            yield return value;
+        }
+
+        private static IEnumerable ShiftLeftImpl(TemplateContext context, SourceSpan span, IEnumerable left, object value)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(left);
+            foreach (var o in left)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                yield return o;
+            }
+            yield return value;
+        }
+
+        public static ScriptRange ShiftRight(object value, IEnumerable right)
+        {
+            return new ScriptRange(ShiftRightImpl(value, right));
+        }
+
+        private static ScriptRange ShiftRight(TemplateContext context, SourceSpan span, object value, IEnumerable right)
+        {
+            return new ScriptRange(ShiftRightImpl(context, span, value, right));
+        }
+
+        private static IEnumerable ShiftRightImpl(object value, IEnumerable right)
+        {
+            yield return value;
+            foreach (var o in right) yield return o;
+        }
+
+        private static IEnumerable ShiftRightImpl(TemplateContext context, SourceSpan span, object value, IEnumerable right)
+        {
+            yield return value;
+
+            int loopStep = 0;
+            var loopType = GetLoopType(right);
+            foreach (var o in right)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                yield return o;
+            }
+        }
+
+        public static ScriptRange Multiply(IEnumerable left, int count)
+        {
+            return new ScriptRange(MultiplyImpl(left, count));
+        }
+
+        private static ScriptRange Multiply(TemplateContext context, SourceSpan span, IEnumerable left, int count)
+        {
+            return new ScriptRange(MultiplyImpl(context, span, left, count));
+        }
+
+        private static IEnumerable MultiplyImpl(IEnumerable left, int count)
+        {
+            for (int i = 0; i < count; i++)
+
+===== src/Scriban/Runtime/ScriptRange.cs:365-404 =====
+            }
+        }
+
+        private static IEnumerable MultiplyImpl(TemplateContext context, SourceSpan span, IEnumerable left, int count)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(left);
+            for (int i = 0; i < count; i++)
+            {
+                foreach (var value in left)
+                {
+                    context.StepLoop(span, ref loopStep, loopType);
+                    yield return value;
+                }
+            }
+        }
+
+        public static ScriptRange Divide(IEnumerable left, int count)
+        {
+            return new ScriptRange(DivideImpl(left, count));
+        }
+
+        private static ScriptRange Divide(TemplateContext context, SourceSpan span, IEnumerable left, int count)
+        {
+            return new ScriptRange(DivideImpl(context, span, left, count));
+        }
+
+        public static ScriptRange Modulus(IEnumerable left, int count)
+        {
+            return new ScriptRange(ModulusImpl(left, count));
+        }
+
+        private static ScriptRange Modulus(TemplateContext context, SourceSpan span, IEnumerable left, int count)
+        {
+            return new ScriptRange(ModulusImpl(context, span, left, count));
+        }
+
+        private static IEnumerable DivideImpl(IEnumerable left, int count)
+        {
+            foreach (var value in left)
+
+===== src/Scriban/Runtime/ScriptRange.cs:409-427 =====
+            }
+        }
+
+        private static IEnumerable DivideImpl(TemplateContext context, SourceSpan span, IEnumerable left, int count)
+        {
+            int loopStep = 0;
+            var loopType = GetLoopType(left);
+            foreach (var value in left)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if (count < 0) break;
+                yield return value;
+                count--;
+            }
+        }
+
+        private static IEnumerable ModulusImpl(IEnumerable left, int modulus)
+        {
+            int index = 0;
+
+===== src/Scriban/Runtime/ScriptRange.cs:432-450 =====
+            }
+        }
+
+        private static IEnumerable ModulusImpl(TemplateContext context, SourceSpan span, IEnumerable left, int modulus)
+        {
+            int index = 0;
+            int loopStep = 0;
+            var loopType = GetLoopType(left);
+            foreach (var value in left)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                if ((index % modulus) == 0) yield return value;
+                index++;
+            }
+        }
+
+        public static ScriptRange Concat(IEnumerable left, IEnumerable right)
+        {
+            if (right == null && left == null)
+
+===== src/Scriban/Runtime/ScriptRange.cs:465-667 =====
+            return new ScriptRange(ConcatImpl(left, right));
+        }
+
+        internal static ScriptRange Concat(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
+        {
+            if (right == null && left == null)
+            {
+                return null;
+            }
+
+            if (right == null)
+            {
+                return new ScriptRange(left);
+            }
+
+            if (left == null)
+            {
+                return new ScriptRange(right);
+            }
+
+            return new ScriptRange(ConcatImpl(context, span, left, right));
+        }
+
+        private static IEnumerable ConcatImpl(IEnumerable left, IEnumerable right)
+        {
+            foreach (var value in left) yield return value;
+            foreach (var value in right) yield return value;
+        }
+
+        private static IEnumerable ConcatImpl(TemplateContext context, SourceSpan span, IEnumerable left, IEnumerable right)
+        {
+            int loopStep = 0;
+            var leftLoopType = GetLoopType(left);
+            foreach (var value in left)
+            {
+                context.StepLoop(span, ref loopStep, leftLoopType);
+                yield return value;
+            }
+
+            var rightLoopType = GetLoopType(right);
+            foreach (var value in right)
+            {
+                context.StepLoop(span, ref loopStep, rightLoopType);
+                yield return value;
+            }
+        }
+
+        public bool TryEvaluate(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, SourceSpan leftSpan, object leftValue, SourceSpan rightSpan, object rightValue, out object result)
+        {
+            result = null;
+            var leftArray = TryGetRange(leftValue);
+            var rightArray = TryGetRange(rightValue);
+            int intModifier = 0;
+            var intSpan = leftSpan;
+
+            var errorSpan = span;
+            string reason = null;
+            switch (op)
+            {
+                case ScriptBinaryOperator.BinaryOr:
+                case ScriptBinaryOperator.BinaryAnd:
+                case ScriptBinaryOperator.CompareEqual:
+                case ScriptBinaryOperator.CompareNotEqual:
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareLess:
+                case ScriptBinaryOperator.CompareGreater:
+                case ScriptBinaryOperator.Add:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    if (rightArray == null)
+                    {
+                        errorSpan = rightSpan;
+                        reason = " Expecting an array for the right argument.";
+                    }
+                    break;
+                case ScriptBinaryOperator.Multiply:
+                    if (leftArray == null && rightArray == null || leftArray != null && rightArray != null)
+                    {
+                        reason = " Expecting only one array for the left or right argument.";
+                    }
+                    else
+                    {
+                        intModifier = context.ToInt(span, leftArray == null ? leftValue : rightValue);
+                        if (rightArray == null) intSpan = rightSpan;
+                    }
+                    break;
+                case ScriptBinaryOperator.Divide:
+                case ScriptBinaryOperator.DivideRound:
+                case ScriptBinaryOperator.Modulus:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    else
+                    {
+                        intModifier = context.ToInt(span, rightValue);
+                        intSpan = rightSpan;
+                    }
+                    break;
+                case ScriptBinaryOperator.ShiftLeft:
+                    if (leftArray == null)
+                    {
+                        errorSpan = leftSpan;
+                        reason = " Expecting an array for the left argument.";
+                    }
+                    break;
+                case ScriptBinaryOperator.ShiftRight:
+                    if (rightArray == null)
+                    {
+                        errorSpan = rightSpan;
+                        reason = " Expecting an array for the right argument.";
+                    }
+                    break;
+                default:
+                    reason = string.Empty;
+                    break;
+            }
+
+            if (intModifier < 0)
+            {
+                errorSpan = intSpan;
+                reason = $" Integer {intModifier} cannot be negative when multiplying";
+            }
+
+            if (reason != null)
+            {
+                throw new ScriptRuntimeException(errorSpan, $"The operator `{op.ToText()}` is not supported between {context.GetTypeName(leftValue)} and {context.GetTypeName(rightValue)}.{reason}");
+            }
+
+            switch (op)
+            {
+                case ScriptBinaryOperator.BinaryOr:
+                    result = BinaryOr(context, span, leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.BinaryAnd:
+                    result = BinaryAnd(context, span, leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.Add:
+                    result = Concat(context, span, leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.CompareEqual:
+                case ScriptBinaryOperator.CompareNotEqual:
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareLess:
+                case ScriptBinaryOperator.CompareGreater:
+                    result = CompareTo(context, span, op, leftArray, rightArray);
+                    return true;
+
+                case ScriptBinaryOperator.Multiply:
+                {
+                    // array with integer
+                    var array = leftArray ?? rightArray;
+                    if (intModifier == 0)
+                    {
+                        result = new ScriptRange();
+                        return true;
+                    }
+
+                    result = Multiply(context, span, array, intModifier);
+                    return true;
+                }
+
+                case ScriptBinaryOperator.Divide:
+                case ScriptBinaryOperator.DivideRound:
+                {
+                    // array with integer
+                    var array = leftArray ?? rightArray;
+                    if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
+
+                    result = Divide(context, span, array, intModifier);
+                    return true;
+                }
+
+                case ScriptBinaryOperator.Modulus:
+                {
+                    // array with integer
+                    var array = leftArray ?? rightArray;
+                    if (intModifier == 0) throw new ScriptRuntimeException(intSpan, "Cannot divide by 0");
+
+                    result = Modulus(context, span, array, intModifier);
+                    return true;
+                }
+
+                case ScriptBinaryOperator.ShiftLeft:
+                    result = ShiftLeft(context, span, leftArray, rightValue);
+                    return true;
+
+                case ScriptBinaryOperator.ShiftRight:
+                    result = ShiftRight(context, span, leftValue, rightArray);
+                    return true;
+            }
+
+            return false;
+        }
+
+===== src/Scriban/Runtime/ScriptRange.cs:673-792 =====
+
+        private static bool CompareTo(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, IEnumerable<object> left, IEnumerable<object> right)
+        {
+            var leftItems = MaterializeValues(context, span, left);
+            var rightItems = MaterializeValues(context, span, right);
+
+            // Compare the length first
+            var leftCount = leftItems.Count;
+            var rightCount = rightItems.Count;
+            var compare = leftCount.CompareTo(rightCount);
+            switch (op)
+            {
+                case ScriptBinaryOperator.CompareEqual:
+                    if (compare != 0) return false;
+                    break;
+                case ScriptBinaryOperator.CompareNotEqual:
+                    if (compare != 0) return true;
+                    if (leftCount == 0) return false;
+                    break;
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.CompareLess:
+                    if (compare < 0) return true;
+                    if (compare > 0) return false;
+                    if (leftCount == 0 && op == ScriptBinaryOperator.CompareLess) return false;
+                    break;
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareGreater:
+                    if (compare < 0) return false;
+                    if (compare > 0) return true;
+                    if (leftCount == 0 && op == ScriptBinaryOperator.CompareGreater) return false;
+                    break;
+                default:
+                    throw new ScriptRuntimeException(span, $"The operator `{op.ToText()}` is not supported between {context.GetTypeName(left)} and {context.GetTypeName(right)}.");
+            }
+
+            // Otherwise we need to compare each element
+            for (var i = 0; i < leftItems.Count; i++)
+            {
+                var leftValue = leftItems[i];
+                var rightValue = rightItems[i];
+                var result = (bool) ScriptBinaryExpression.Evaluate(context, span, op, leftValue, rightValue);
+                if (!result)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static IEnumerable<object> BinaryOrImpl(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
+        {
+            var seen = new HashSet<object>();
+            int loopStep = 0;
+            var leftLoopType = GetLoopType(left);
+            foreach (var item in left)
+            {
+                context.StepLoop(span, ref loopStep, leftLoopType);
+                if (seen.Add(item))
+                {
+                    yield return item;
+                }
+            }
+
+            var rightLoopType = GetLoopType(right);
+            foreach (var item in right)
+            {
+                context.StepLoop(span, ref loopStep, rightLoopType);
+                if (seen.Add(item))
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        private static IEnumerable<object> BinaryAndImpl(TemplateContext context, SourceSpan span, IEnumerable<object> left, IEnumerable<object> right)
+        {
+            var rightValues = new HashSet<object>();
+            var yielded = new HashSet<object>();
+            int loopStep = 0;
+            var rightLoopType = GetLoopType(right);
+            foreach (var item in right)
+            {
+                context.StepLoop(span, ref loopStep, rightLoopType);
+                rightValues.Add(item);
+            }
+
+            var leftLoopType = GetLoopType(left);
+            foreach (var item in left)
+            {
+                context.StepLoop(span, ref loopStep, leftLoopType);
+                if (rightValues.Contains(item) && yielded.Add(item))
+                {
+                    yield return item;
+                }
+            }
+        }
+
+        private static List<object> MaterializeValues(TemplateContext context, SourceSpan span, IEnumerable<object> values)
+        {
+            var items = new List<object>();
+            int loopStep = 0;
+            var loopType = GetLoopType(values);
+            foreach (var value in values)
+            {
+                context.StepLoop(span, ref loopStep, loopType);
+                items.Add(value);
+            }
+
+            return items;
+        }
+
+        private static TemplateContext.LoopType GetLoopType(IEnumerable values)
+        {
+            return values is IQueryable ? TemplateContext.LoopType.Queryable : TemplateContext.LoopType.Default;
+        }
+
+        public void Add(object item)
+        {
+            AddImpl(item);
+
+===== src/Scriban/Runtime/ScriptRange.cs:898-930 =====
+        public void RemoveAt(int index)
+        {
+            var list = _values as IList;
+            if (list == null)
+            {
+                _values = list = new ScriptArray(_values);
+            }
+            list.RemoveAt(index);
+        }
+
+        bool IList.IsFixedSize => false;
+
+        public object this[int index]
+        {
+            get
+            {
+                if (_values is IList list) return list[index];
+                return _values.Cast<object>().ElementAtOrDefault(index);
+            }
+
+            set
+            {
+                var list = _values as IList;
+                if (list == null)
+                {
+                    _values = list = new ScriptArray(_values);
+                }
+
+                list[index] = value;
+            }
+        }
+    }
+}
+
+===== src/Scriban/Syntax/Expressions/ScriptArrayInitializerExpression.cs:49-60 =====
+        public override object Evaluate(TemplateContext context)
+        {
+            var scriptArray = new ScriptArray();
+            foreach (var value in Values)
+            {
+                var valueEval = context.Evaluate(value);
+                scriptArray.Add(valueEval);
+            }
+            return scriptArray;
+        }
+
+        public override void PrintTo(ScriptPrinter printer)
+
+===== src/Scriban/Syntax/Expressions/ScriptBinaryExpression.cs:56-96 =====
+        public override object Evaluate(TemplateContext context)
+        {
+            // If we are in scientific mode and we have a function which takes arguments, and is not an explicit call (e.g sin(x) rather then sin * x)
+            // Then we need to rewrite the call to a proper expression.
+            if (context.UseScientific)
+            {
+                var newExpression = ScientificFunctionCallRewriter.Rewrite(context, this);
+                if (!ReferenceEquals(newExpression, this))
+                {
+                    return context.Evaluate(newExpression);
+                }
+            }
+
+            var leftValue = context.Evaluate(Left);
+
+            switch (Operator)
+            {
+                case ScriptBinaryOperator.And:
+                {
+                    var leftBoolValue = context.ToBool(Left.Span, leftValue);
+                    if (!leftBoolValue) return false;
+                    var rightValue = context.Evaluate(Right);
+                    var rightBoolValue = context.ToBool(Right.Span, rightValue);
+                    return leftBoolValue && rightBoolValue;
+                }
+
+                case ScriptBinaryOperator.Or:
+                {
+                    var leftBoolValue = context.ToBool(Left.Span, leftValue);
+                    if (leftBoolValue) return true;
+                    var rightValue = context.Evaluate(Right);
+                    return context.ToBool(Right.Span, rightValue);
+                }
+
+                default:
+                {
+                    var rightValue = context.Evaluate(Right);
+                    return Evaluate(context, OperatorToken?.Span ?? Span , Operator, Left.Span, leftValue, Right.Span, rightValue);
+                }
+            }
+        }
+
+===== src/Scriban/Syntax/Expressions/ScriptBinaryExpression.cs:134-230 =====
+        public static object Evaluate(TemplateContext context, SourceSpan span, ScriptBinaryOperator op, SourceSpan leftSpan, object leftValue, SourceSpan rightSpan, object rightValue)
+        {
+            if (op == ScriptBinaryOperator.EmptyCoalescing)
+            {
+                return leftValue ?? rightValue;
+            }
+
+            if (op == ScriptBinaryOperator.NotEmptyCoalescing)
+            {
+                return leftValue != null ? rightValue : leftValue;
+            }
+
+            switch (op)
+            {
+                case ScriptBinaryOperator.LiquidHasKey:
+                {
+                    var leftDict = leftValue as IDictionary<string, object>;
+                    if (leftDict != null)
+                    {
+                        return ObjectFunctions.HasKey(leftDict, context.ObjectToString(rightValue));
+                    }
+                }
+                    break;
+
+                case ScriptBinaryOperator.LiquidHasValue:
+                {
+                    var leftDict = leftValue as IDictionary<string, object>;
+                    if (leftDict != null)
+                    {
+                        return ObjectFunctions.HasValue(leftDict, context.ObjectToString(rightValue));
+                    }
+                }
+                    break;
+
+                case ScriptBinaryOperator.CompareEqual:
+                case ScriptBinaryOperator.CompareNotEqual:
+                case ScriptBinaryOperator.CompareGreater:
+                case ScriptBinaryOperator.CompareLess:
+                case ScriptBinaryOperator.CompareGreaterOrEqual:
+                case ScriptBinaryOperator.CompareLessOrEqual:
+                case ScriptBinaryOperator.Add:
+                case ScriptBinaryOperator.Subtract:
+                case ScriptBinaryOperator.Multiply:
+                case ScriptBinaryOperator.Divide:
+                case ScriptBinaryOperator.DivideRound:
+                case ScriptBinaryOperator.Modulus:
+                case ScriptBinaryOperator.Power:
+                case ScriptBinaryOperator.BinaryAnd:
+                case ScriptBinaryOperator.BinaryOr:
+                case ScriptBinaryOperator.ShiftLeft:
+                case ScriptBinaryOperator.ShiftRight:
+                case ScriptBinaryOperator.RangeInclude:
+                case ScriptBinaryOperator.RangeExclude:
+                case ScriptBinaryOperator.LiquidContains:
+                case ScriptBinaryOperator.LiquidStartsWith:
+                case ScriptBinaryOperator.LiquidEndsWith:
+                    try
+                    {
+                        if (leftValue is string || rightValue is string || leftValue is char || rightValue is char)
+                        {
+                            if (leftValue is char leftChar) leftValue = leftChar.ToString(context.CurrentCulture);
+                            if (rightValue is char rightChar) rightValue = rightChar.ToString(CultureInfo.InvariantCulture);
+
+                            return CalculateToString(context, span, op, leftSpan, leftValue, rightSpan, rightValue);
+                        }
+                        else if (leftValue == null || rightValue == null)
+                        {
+                            return CalculateOthers(context, span, op, leftSpan, leftValue, rightSpan, rightValue);
+                        }
+                        else if (leftValue == EmptyScriptObject.Default || rightValue == EmptyScriptObject.Default)
+                        {
+                            return CalculateEmpty(context, span, op, leftSpan, leftValue, rightSpan, rightValue);
+                        }
+                        // Allow custom binary operation
+                        else if (leftValue is IScriptCustomBinaryOperation leftBinaryOp)
+                        {
+                            if (leftBinaryOp.TryEvaluate(context, span, op, leftSpan, leftValue, rightSpan, rightValue, out var result))
+                            {
+                                return result;
+                            }
+                            break;
+                        }
+                        else if (rightValue is IScriptCustomBinaryOperation rightBinaryOp)
+                        {
+                            if (rightBinaryOp.TryEvaluate(context, span, op, leftSpan, leftValue, rightSpan, rightValue, out var result))
+                            {
+                                return result;
+                            }
+                            break;
+                        }
+                        else
+                        {
+                            return CalculateOthers(context, span, op, leftSpan, leftValue, rightSpan, rightValue);
+                        }
+                    }
+                    catch (Exception ex) when(!(ex is ScriptRuntimeException))
+                    {
+
+===== src/Scriban/TemplateContext.cs:139-147 =====
+            EnableRelaxedTargetAccess = false;
+            EnableRelaxedMemberAccess = true;
+            EnableRelaxedFunctionAccess = false;
+            EnableRelaxedIndexerAccess = true;
+            AutoIndent = true;
+            IndentOnEmptyLines = true;
+            LoopLimit = 1000;
+            RecursiveLimit = 100;
+            LimitToString = 1048576;
+
+===== src/Scriban/TemplateContext.cs:285-290 =====
+        /// <summary>
+        /// A loop limit that can be used at runtime to limit the number of loops. Default is 1000.
+        /// Set to 0 to disable checking loop limit.
+        /// </summary>
+        public int LoopLimit { get; set; }
+
+
+===== src/Scriban/TemplateContext.cs:1118-1141 =====
+        internal enum LoopType
+        {
+            Default,
+            Queryable
+        }
+
+        internal void StepLoop(SourceSpan span, ref int loopStep, LoopType loopType = LoopType.Default)
+        {
+            CheckAbort();
+
+            loopStep++;
+            var loopLimit = loopType == LoopType.Queryable
+                ? LoopLimitQueryable.GetValueOrDefault(LoopLimit)
+                : LoopLimit;
+
+            if (loopLimit != 0 && loopStep > loopLimit)
+            {
+                throw new ScriptRuntimeException(span, $"Exceeding number of iteration limit `{loopLimit}` for internal iteration.");
+            }
+        }
+
+        internal bool StepLoop(ScriptLoopStatementBase loop, LoopType loopType = LoopType.Default)
+        {
+            Debug.Assert(_loops.Count > 0);

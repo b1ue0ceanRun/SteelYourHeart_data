@@ -1,0 +1,1503 @@
+The following is a fix for an open redirect vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable open redirect vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/internal/graphql/forgot_password.go b/internal/graphql/forgot_password.go
+--- a/internal/graphql/forgot_password.go
++++ b/internal/graphql/forgot_password.go
+@@ -16,6 +16,7 @@
+ 	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+ 	"github.com/authorizerdev/authorizer/internal/token"
+ 	"github.com/authorizerdev/authorizer/internal/utils"
++	"github.com/authorizerdev/authorizer/internal/validators"
+ )
+ 
+ // ForgotPassword is a  for forgot password mutation
+@@ -75,6 +76,10 @@ func (g *graphqlProvider) ForgotPassword(ctx context.Context, params *model.Forg
+ 		// give higher preference to params redirect uri
+ 		if strings.TrimSpace(refs.StringValue(params.RedirectURI)) != "" {
+ 			redirectURI = refs.StringValue(params.RedirectURI)
++			if !validators.IsValidOrigin(redirectURI, g.Config.AllowedOrigins) {
++				log.Debug().Msg("Invalid redirect URI")
++				return nil, fmt.Errorf("invalid redirect URI")
++			}
+ 		} else {
+ 			redirectURI = g.Config.ResetPasswordURL
+ 			if redirectURI == "" {
+diff --git a/internal/graphql/invite_members.go b/internal/graphql/invite_members.go
+--- a/internal/graphql/invite_members.go
++++ b/internal/graphql/invite_members.go
+@@ -89,6 +89,10 @@ func (g *graphqlProvider) InviteMembers(ctx context.Context, params *model.Invit
+ 		redirectURL := appURL
+ 		if params.RedirectURI != nil {
+ 			redirectURL = *params.RedirectURI
++			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
++				log.Debug().Msg("Invalid redirect URI")
++				return nil, fmt.Errorf("invalid redirect URI")
++			}
+ 		}
+ 
+ 		_, nonceHash, err := utils.GenerateNonce()
+diff --git a/internal/graphql/magic_link_login.go b/internal/graphql/magic_link_login.go
+--- a/internal/graphql/magic_link_login.go
++++ b/internal/graphql/magic_link_login.go
+@@ -149,6 +149,10 @@ func (g *graphqlProvider) MagicLinkLogin(ctx context.Context, params *model.Magi
+ 		redirectURL := parsers.GetAppURL(gc)
+ 		if params.RedirectURI != nil {
+ 			redirectURL = *params.RedirectURI
++			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
++				log.Debug().Msg("Invalid redirect URI")
++				return nil, fmt.Errorf("invalid redirect URI")
++			}
+ 		}
+ 
+ 		if strings.Contains(redirectURL, "?") {
+diff --git a/internal/graphql/signup.go b/internal/graphql/signup.go
+--- a/internal/graphql/signup.go
++++ b/internal/graphql/signup.go
+@@ -210,6 +210,10 @@ func (g *graphqlProvider) SignUp(ctx context.Context, params *model.SignUpReques
+ 		redirectURL := parsers.GetAppURL(gc)
+ 		if params.RedirectURI != nil {
+ 			redirectURL = *params.RedirectURI
++			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
++				log.Debug().Msg("Invalid redirect URI")
++				return nil, fmt.Errorf("invalid redirect URI")
++			}
+ 		}
+ 		verificationToken, err := g.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
+ 			Nonce:       nonceHash,
+diff --git a/internal/http_handlers/oauth_login.go b/internal/http_handlers/oauth_login.go
+--- a/internal/http_handlers/oauth_login.go
++++ b/internal/http_handlers/oauth_login.go
+@@ -31,6 +31,14 @@ func (h *httpProvider) OAuthLoginHandler() gin.HandlerFunc {
+ 			return
+ 		}
+ 
++		if !validators.IsValidOrigin(redirectURI, h.Config.AllowedOrigins) {
++			log.Debug().Msg("Invalid redirect URI")
++			c.JSON(400, gin.H{
++				"error": "invalid redirect uri",
++			})
++			return
++		}
++
+ 		if state == "" {
+ 			log.Debug().Msg("state is missing, creating new state")
+ 			state = uuid.New().String()
+diff --git a/internal/http_handlers/verify_email.go b/internal/http_handlers/verify_email.go
+--- a/internal/http_handlers/verify_email.go
++++ b/internal/http_handlers/verify_email.go
+@@ -25,6 +25,11 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
+ 	log := h.Log.With().Str("func", "VerifyEmailHandler").Logger()
+ 	return func(c *gin.Context) {
+ 		redirectURL := strings.TrimSpace(c.Query("redirect_uri"))
++		if redirectURL != "" && !validators.IsValidOrigin(redirectURL, h.Config.AllowedOrigins) {
++			log.Debug().Msg("Invalid redirect URI")
++			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid redirect uri"})
++			return
++		}
+ 		errorRes := gin.H{
+ 			"error": "token is required",
+ 		}
+@@ -194,6 +199,11 @@ func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
+ 		if redirectURL == "" {
+ 			redirectURL = claim["redirect_uri"].(string)
+ 		}
++		if !validators.IsValidOrigin(redirectURL, h.Config.AllowedOrigins) {
++			log.Debug().Msg("Invalid redirect URI in token claim")
++			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid redirect uri"})
++			return
++		}
+ 
+ 		if strings.Contains(redirectURL, "?") {
+ 			redirectURL = redirectURL + "&" + params
+diff --git a/internal/validators/url.go b/internal/validators/url.go
+--- a/internal/validators/url.go
++++ b/internal/validators/url.go
+@@ -1,14 +1,33 @@
+ package validators
+ 
+ import (
++	"net/url"
+ 	"regexp"
+ 	"strings"
+-
+-	"github.com/authorizerdev/authorizer/internal/parsers"
+ )
+ 
++// normalizeOrigin extracts hostname:port from a URL or origin string.
++// Standard ports (80/443) and absent ports are omitted so that
++// "https://example.com" and "https://example.com:443" both normalise to "example.com".
++func normalizeOrigin(raw string) string {
++	raw = strings.TrimSpace(raw)
++	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
++		raw = "https://" + raw
++	}
++	u, err := url.Parse(raw)
++	if err != nil {
++		return raw
++	}
++	host := u.Hostname()
++	port := u.Port()
++	if port == "" || port == "443" || port == "80" {
++		return host
++	}
++	return host + ":" + port
++}
++
+ // IsValidOrigin validates origin based on ALLOWED_ORIGINS
+-func IsValidOrigin(url string, allowedOriginsConfig []string) bool {
++func IsValidOrigin(inputURL string, allowedOriginsConfig []string) bool {
+ 	allowedOrigins := allowedOriginsConfig
+ 	if len(allowedOrigins) == 0 {
+ 		allowedOrigins = []string{"*"}
+@@ -17,31 +36,30 @@ func IsValidOrigin(url string, allowedOriginsConfig []string) bool {
+ 		return true
+ 	}
+ 
+-	hasValidURL := false
+-	hostName, port := parsers.GetHostParts(url)
+-	currentOrigin := hostName + ":" + port
++	currentOrigin := normalizeOrigin(inputURL)
+ 
+ 	for _, origin := range allowedOrigins {
+-		replacedString := origin
+-		// if has regex whitelisted domains
++		// Normalize the allowed origin the same way as the input URL
++		pattern := normalizeOrigin(origin)
++
++		// if has wildcard domains, convert to regex
+ 		if strings.Contains(origin, "*") {
+-			replacedString = strings.ReplaceAll(origin, ".", "\\.")
+-			replacedString = strings.ReplaceAll(replacedString, "*", ".*")
++			pattern = strings.ReplaceAll(pattern, ".", "\\.")
++			pattern = strings.ReplaceAll(pattern, "*", ".*")
+ 
+-			if strings.HasPrefix(replacedString, ".*") {
+-				replacedString += "\\b"
++			if strings.HasPrefix(pattern, ".*") {
++				pattern += "\\b"
+ 			}
+ 
+-			if strings.HasSuffix(replacedString, ".*") {
+-				replacedString = "\\b" + replacedString
++			if strings.HasSuffix(pattern, ".*") {
++				pattern = "\\b" + pattern
+ 			}
+ 		}
+ 
+-		if matched, _ := regexp.MatchString(replacedString, currentOrigin); matched {
+-			hasValidURL = true
+-			break
++		if matched, _ := regexp.MatchString("^"+pattern+"$", currentOrigin); matched {
++			return true
+ 		}
+ 	}
+ 
+-	return hasValidURL
++	return false
+ }
+
+===== internal/constants/oauth2.go:1-22 =====
+package constants
+
+const (
+	// - query: for Authorization Code grant. 302 Found triggers redirect.
+	ResponseModeQuery = "query"
+	// - fragment: for Implicit grant. 302 Found triggers redirect.
+	ResponseModeFragment = "fragment"
+	// - form_post: 200 OK with response parameters embedded in an HTML form as hidden parameters.
+	ResponseModeFormPost = "form_post"
+	// - web_message: For Silent Authentication. Uses HTML5 web messaging.
+	ResponseModeWebMessage = "web_message"
+
+	// For the Authorization Code grant, use response_type=code to include the authorization code.
+	ResponseTypeCode = "code"
+	// For the Implicit grant, use response_type=token to include an access token.
+	ResponseTypeToken = "token"
+	// For the Implicit grant of id_token, use response_type=id_token to include an identifier token.
+	ResponseTypeIDToken = "id_token"
+
+	// Constant indicating the "signup" screen hint for customizing authentication process and redirect to a signup page.
+	ScreenHintSignUp = "signup"
+)
+
+===== internal/graphql/forgot_password.go:1-156 =====
+package graphql
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/authorizerdev/authorizer/internal/constants"
+	"github.com/authorizerdev/authorizer/internal/cookie"
+	"github.com/authorizerdev/authorizer/internal/graph/model"
+	"github.com/authorizerdev/authorizer/internal/parsers"
+	"github.com/authorizerdev/authorizer/internal/refs"
+	"github.com/authorizerdev/authorizer/internal/storage/schemas"
+	"github.com/authorizerdev/authorizer/internal/token"
+	"github.com/authorizerdev/authorizer/internal/utils"
+	"github.com/authorizerdev/authorizer/internal/validators"
+)
+
+// ForgotPassword is a  for forgot password mutation
+// It sends an email or sms with a verification token
+// Permissions: none
+func (g *graphqlProvider) ForgotPassword(ctx context.Context, params *model.ForgotPasswordRequest) (*model.ForgotPasswordResponse, error) {
+	log := g.Log.With().Str("func", "ForgotPassword").Logger()
+	gc, err := utils.GinContextFromContext(ctx)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to get GinContext")
+		return nil, err
+	}
+	isBasicAuthEnabled := g.Config.EnableBasicAuthentication
+	isEmailVerificationEnabled := g.Config.EnableEmailVerification
+	isMobileBasicAuthEnabled := g.Config.EnableMobileBasicAuthentication
+	isMobileVerificationEnabled := g.Config.EnablePhoneVerification
+	email := refs.StringValue(params.Email)
+	phoneNumber := refs.StringValue(params.PhoneNumber)
+	if email == "" && phoneNumber == "" {
+		log.Debug().Msg("Email or phone number is required")
+		return nil, fmt.Errorf(`email or phone number is required`)
+	}
+	log = log.With().Str("email", email).Str("phoneNumber", phoneNumber).Logger()
+	isEmailLogin := email != ""
+	isMobileLogin := phoneNumber != ""
+	if !isBasicAuthEnabled && isEmailLogin && isEmailVerificationEnabled {
+		log.Debug().Msgf("Basic authentication is disabled.")
+		return nil, fmt.Errorf(`basic authentication is disabled for this instance`)
+	}
+	if !isMobileBasicAuthEnabled && isMobileLogin && isMobileVerificationEnabled {
+		log.Debug().Msgf("Mobile basic authentication is disabled.")
+		return nil, fmt.Errorf(`mobile basic authentication is disabled for this instance`)
+	}
+	var user *schemas.User
+	if isEmailLogin {
+		user, err = g.StorageProvider.GetUserByEmail(ctx, email)
+		log.Debug().Err(err).Msg("Failed to get user by email")
+	} else {
+		user, err = g.StorageProvider.GetUserByPhoneNumber(ctx, phoneNumber)
+		log.Debug().Err(err).Msg("Failed to get user by phone number")
+	}
+	if err != nil {
+		return nil, fmt.Errorf(`bad user credentials`)
+	}
+	hostname := parsers.GetHost(gc)
+	_, nonceHash, err := utils.GenerateNonce()
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to generate nonce")
+		return nil, err
+	}
+	if user.RevokedTimestamp != nil {
+		log.Debug().Msg("User access has been revoked")
+		return nil, fmt.Errorf(`user access has been revoked`)
+	}
+	if isEmailLogin {
+		redirectURI := ""
+		// give higher preference to params redirect uri
+		if strings.TrimSpace(refs.StringValue(params.RedirectURI)) != "" {
+			redirectURI = refs.StringValue(params.RedirectURI)
+			if !validators.IsValidOrigin(redirectURI, g.Config.AllowedOrigins) {
+				log.Debug().Msg("Invalid redirect URI")
+				return nil, fmt.Errorf("invalid redirect URI")
+			}
+		} else {
+			redirectURI = g.Config.ResetPasswordURL
+			if redirectURI == "" {
+				log.Debug().Err(err).Msg("Failed to get reset password url")
+				redirectURI = hostname + "/app/reset-password"
+			}
+		}
+
+		verificationToken, err := g.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
+			LoginMethod: constants.AuthRecipeMethodBasicAuth,
+			Nonce:       nonceHash,
+			User:        user,
+			HostName:    hostname,
+		}, redirectURI, constants.VerificationTypeForgotPassword)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to create verification token")
+			return nil, err
+		}
+		_, err = g.StorageProvider.AddVerificationRequest(ctx, &schemas.VerificationRequest{
+			Token:       verificationToken,
+			Identifier:  constants.VerificationTypeForgotPassword,
+			ExpiresAt:   time.Now().Add(time.Minute * 30).Unix(),
+			Email:       email,
+			Nonce:       nonceHash,
+			RedirectURI: redirectURI,
+		})
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to add verification request")
+			return nil, err
+		}
+		// execute it as go routine so that we can reduce the api latency
+		go g.EmailProvider.SendEmail([]string{email}, constants.VerificationTypeForgotPassword, map[string]interface{}{
+			"user":             user.ToMap(),
+			"organization":     utils.GetOrganization(g.Config),
+			"verification_url": utils.GetForgotPasswordURL(verificationToken, redirectURI),
+		})
+		return &model.ForgotPasswordResponse{
+			Message: `Please check your inbox! We have sent a password reset link.`,
+		}, nil
+	}
+	if isMobileLogin {
+		expiresAt := time.Now().Add(1 * time.Minute).Unix()
+		otp := utils.GenerateOTP()
+		otpData, err := g.StorageProvider.UpsertOTP(ctx, &schemas.OTP{
+			Email:       refs.StringValue(user.Email),
+			PhoneNumber: refs.StringValue(user.PhoneNumber),
+			Otp:         otp,
+			ExpiresAt:   expiresAt,
+		})
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to upsert otp")
+			return nil, err
+		}
+		mfaSession := uuid.NewString()
+		err = g.MemoryStoreProvider.SetMfaSession(user.ID, mfaSession, expiresAt)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to set mfa session")
+			return nil, err
+		}
+		cookie.SetMfaSession(gc, mfaSession, g.Config.AppCookieSecure)
+		smsBody := strings.Builder{}
+		smsBody.WriteString("Your verification code is: ")
+		smsBody.WriteString(otpData.Otp)
+		if err := g.SMSProvider.SendSMS(phoneNumber, smsBody.String()); err != nil {
+			log.Debug().Err(err).Msg("Failed to send sms")
+			// continue
+		}
+		return &model.ForgotPasswordResponse{
+			Message:                   "Please enter the OTP sent to your phone number and change your password.",
+			ShouldShowMobileOtpScreen: refs.NewBoolRef(true),
+		}, nil
+	}
+	return nil, fmt.Errorf(`email or phone number verification needs to be enabled`)
+}
+
+===== internal/graphql/invite_members.go:20-177 =====
+// InviteMembers is the method to invite members to the organization.
+// Permissions: authorizer:admin
+func (g *graphqlProvider) InviteMembers(ctx context.Context, params *model.InviteMemberRequest) (*model.InviteMembersResponse, error) {
+	log := g.Log.With().Str("func", "InviteMembers").Logger()
+	gc, err := utils.GinContextFromContext(ctx)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to get GinContext")
+		return nil, err
+	}
+
+	if !g.TokenProvider.IsSuperAdmin(gc) {
+		log.Debug().Msg("Not logged in as super admin")
+		return nil, fmt.Errorf("unauthorized")
+	}
+
+	// this feature is only allowed if email server is configured
+	if !g.Config.IsEmailServiceEnabled {
+		log.Debug().Msg("Email sending is disabled")
+		return nil, errors.New("email sending is disabled")
+	}
+
+	isBasicAuthEnabled := g.Config.EnableBasicAuthentication
+	isMagicLinkLoginEnabled := g.Config.EnableMagicLinkLogin
+	if !isBasicAuthEnabled && !isMagicLinkLoginEnabled {
+		log.Debug().Msg("Either basic authentication or magic link login is required")
+		return nil, errors.New("either basic authentication or magic link login is required")
+	}
+
+	// filter valid emails
+	emails := []string{}
+	for _, email := range params.Emails {
+		if validators.IsValidEmail(email) {
+			emails = append(emails, email)
+		}
+	}
+
+	if len(emails) == 0 {
+		log.Debug().Msg("No valid emails found")
+		return nil, errors.New("no valid emails found")
+	}
+
+	// TODO: optimise to use like query instead of looping through emails and getting user individually
+	// for each emails check if emails exists in db
+	newEmails := []string{}
+	for _, email := range emails {
+		_, err := g.StorageProvider.GetUserByEmail(ctx, email)
+		if err != nil {
+			log.Debug().Msgf("User with %s email does not exist", email)
+			newEmails = append(newEmails, email)
+		} else {
+			log.Debug().Msgf("User with %s email already exists", email)
+		}
+	}
+
+	if len(newEmails) == 0 {
+		log.Debug().Msg("All emails already exist")
+		return nil, errors.New("all emails already exist")
+	}
+
+	// invite new emails
+	for _, email := range newEmails {
+		user := &schemas.User{
+			Email: refs.NewStringRef(email),
+			Roles: strings.Join(g.Config.DefaultRoles, ","),
+		}
+		hostname := parsers.GetHost(gc)
+		verifyEmailURL := hostname + "/verify_email"
+		appURL := parsers.GetAppURL(gc)
+
+		redirectURL := appURL
+		if params.RedirectURI != nil {
+			redirectURL = *params.RedirectURI
+			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
+				log.Debug().Msg("Invalid redirect URI")
+				return nil, fmt.Errorf("invalid redirect URI")
+			}
+		}
+
+		_, nonceHash, err := utils.GenerateNonce()
+		if err != nil {
+			return nil, err
+		}
+		// email, constants.VerificationTypeInviteMember, hostname, nonceHash, redirectURL
+
+		verificationToken, err := g.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
+			LoginMethod: constants.AuthRecipeMethodBasicAuth,
+			Nonce:       nonceHash,
+			HostName:    hostname,
+			User:        user,
+		}, redirectURL, constants.VerificationTypeInviteMember)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to create verification token")
+			// continue to next email
+		}
+
+		verificationRequest := &schemas.VerificationRequest{
+			Token:       verificationToken,
+			ExpiresAt:   time.Now().Add(time.Minute * 30).Unix(),
+			Email:       email,
+			Nonce:       nonceHash,
+			RedirectURI: redirectURL,
+		}
+
+		// use magic link login if that option is on
+		if isMagicLinkLoginEnabled {
+			user.SignupMethods = constants.AuthRecipeMethodMagicLinkLogin
+			verificationRequest.Identifier = constants.VerificationTypeMagicLinkLogin
+		} else {
+			// use basic authentication if that option is on
+			user.SignupMethods = constants.AuthRecipeMethodBasicAuth
+			verificationRequest.Identifier = constants.VerificationTypeInviteMember
+
+			isMFAEnforced := g.Config.EnforceMFA
+			if isMFAEnforced {
+				user.IsMultiFactorAuthEnabled = refs.NewBoolRef(true)
+			}
+			verifyEmailURL = appURL + "/setup-password"
+		}
+
+		user, err = g.StorageProvider.AddUser(ctx, user)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to add user")
+			return nil, err
+		}
+
+		_, err = g.StorageProvider.AddVerificationRequest(ctx, verificationRequest)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to add verification request")
+			return nil, err
+		}
+
+		// exec it as go routine so that we can reduce the api latency
+		go g.EmailProvider.SendEmail([]string{refs.StringValue(user.Email)}, constants.VerificationTypeInviteMember, map[string]interface{}{
+			"user":             user.ToMap(),
+			"organization":     utils.GetOrganization(g.Config),
+			"verification_url": utils.GetInviteVerificationURL(verifyEmailURL, verificationToken, redirectURL),
+		})
+	}
+
+	InvitedUsers := []*model.User{}
+
+	for _, email := range newEmails {
+		user, err := g.StorageProvider.GetUserByEmail(ctx, email)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to get user by email")
+			return nil, err
+		}
+		InvitedUsers = append(InvitedUsers, &model.User{
+			Email: user.Email,
+			ID:    user.ID,
+		})
+	}
+
+	return &model.InviteMembersResponse{
+		Message: fmt.Sprintf("%d user(s) invited successfully.", len(newEmails)),
+		Users:   InvitedUsers,
+	}, nil
+}
+
+===== internal/graphql/magic_link_login.go:19-200 =====
+// MagicLinkLogin is the method to login a user using magic link.
+// Permissions: none
+func (g *graphqlProvider) MagicLinkLogin(ctx context.Context, params *model.MagicLinkLoginRequest) (*model.Response, error) {
+	log := g.Log.With().Str("func", "MagicLinkLogin").Logger()
+	gc, err := utils.GinContextFromContext(ctx)
+	if err != nil {
+		log.Debug().Err(err).Msg("Failed to get GinContext")
+		return nil, err
+	}
+
+	isMagicLinkLoginEnabled := g.Config.EnableMagicLinkLogin
+	if !isMagicLinkLoginEnabled {
+		log.Debug().Msg("Magic link login is disabled")
+		return nil, fmt.Errorf(`magic link login is disabled for this instance`)
+	}
+
+	params.Email = strings.ToLower(params.Email)
+	log = log.With().Str("email", params.Email).Logger()
+
+	if !validators.IsValidEmail(params.Email) {
+		log.Debug().Msg("Invalid email address")
+		return nil, fmt.Errorf(`invalid email address`)
+	}
+
+	inputRoles := []string{}
+	user := &schemas.User{
+		Email: refs.NewStringRef(params.Email),
+	}
+
+	// find user with email
+		existingUser, err := g.StorageProvider.GetUserByEmail(ctx, params.Email)
+		if err != nil {
+			isSignupEnabled := g.Config.EnableSignup
+			if !isSignupEnabled {
+				log.Debug().Msg("Signup is disabled")
+				return nil, fmt.Errorf(`signup is disabled for this instance`)
+			}
+
+		user.SignupMethods = constants.AuthRecipeMethodMagicLinkLogin
+		// define roles for new user
+		if len(params.Roles) > 0 {
+			// check if roles exists
+			roles := g.Config.Roles
+			if !validators.IsValidRoles(params.Roles, roles) {
+				log.Debug().Msg("Invalid roles")
+				return nil, fmt.Errorf(`invalid roles`)
+			} else {
+				inputRoles = params.Roles
+			}
+		} else {
+			inputRoles = g.Config.DefaultRoles
+		}
+
+		user.Roles = strings.Join(inputRoles, ",")
+		user, _ = g.StorageProvider.AddUser(ctx, user)
+		go g.EventsProvider.RegisterEvent(ctx, constants.UserCreatedWebhookEvent, constants.AuthRecipeMethodMagicLinkLogin, user)
+	} else {
+		user = existingUser
+		// There multiple scenarios with roles here in magic link login
+		// 1. user has access to protected roles + roles and trying to login
+		// 2. user has not signed up for one of the available role but trying to signup.
+		// 		Need to modify roles in this case
+
+		if user.RevokedTimestamp != nil {
+			log.Debug().Msg("User access has been revoked")
+			return nil, fmt.Errorf(`user access has been revoked`)
+		}
+
+		// find the unassigned roles
+		if len(params.Roles) <= 0 {
+			inputRolesString := g.Config.DefaultRoles
+			inputRoles = inputRolesString
+		}
+		existingRoles := strings.Split(existingUser.Roles, ",")
+		unasignedRoles := []string{}
+		for _, ir := range inputRoles {
+			if !utils.StringSliceContains(existingRoles, ir) {
+				unasignedRoles = append(unasignedRoles, ir)
+			}
+		}
+
+		if len(unasignedRoles) > 0 {
+			// check if it contains protected unassigned role
+			hasProtectedRole := false
+			protectedRoles := g.Config.ProtectedRoles
+			for _, ur := range unasignedRoles {
+				if utils.StringSliceContains(protectedRoles, ur) {
+					hasProtectedRole = true
+				}
+			}
+
+			if hasProtectedRole {
+				log.Debug().Msg("Protected roles cannot be assigned")
+				return nil, fmt.Errorf(`invalid roles`)
+			} else {
+				user.Roles = existingUser.Roles + "," + strings.Join(unasignedRoles, ",")
+			}
+		} else {
+			user.Roles = existingUser.Roles
+		}
+
+		signupMethod := existingUser.SignupMethods
+		if !strings.Contains(signupMethod, constants.AuthRecipeMethodMagicLinkLogin) {
+			signupMethod = signupMethod + "," + constants.AuthRecipeMethodMagicLinkLogin
+		}
+
+		user.SignupMethods = signupMethod
+		user, err = g.StorageProvider.UpdateUser(ctx, user)
+		if err != nil {
+			log.Debug().Msg("Failed to update user")
+			return nil, fmt.Errorf(`failed to update user`)
+		}
+	}
+
+	hostname := parsers.GetHost(gc)
+	isEmailVerificationEnabled := g.Config.EnableEmailVerification
+	if isEmailVerificationEnabled {
+		// insert verification request
+		_, nonceHash, err := utils.GenerateNonce()
+		if err != nil {
+			log.Debug().Msg("Failed to generate nonce")
+			return nil, err
+		}
+		redirectURLParams := "&roles=" + strings.Join(inputRoles, ",")
+		if params.State != nil {
+			redirectURLParams = redirectURLParams + "&state=" + refs.StringValue(params.State)
+		}
+		if len(params.Scope) > 0 {
+			redirectURLParams = redirectURLParams + "&scope=" + strings.Join(params.Scope, " ")
+		}
+		redirectURL := parsers.GetAppURL(gc)
+		if params.RedirectURI != nil {
+			redirectURL = *params.RedirectURI
+			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
+				log.Debug().Msg("Invalid redirect URI")
+				return nil, fmt.Errorf("invalid redirect URI")
+			}
+		}
+
+		if strings.Contains(redirectURL, "?") {
+			redirectURL = redirectURL + "&" + redirectURLParams
+		} else {
+			redirectURL = redirectURL + "?" + strings.TrimPrefix(redirectURLParams, "&")
+		}
+
+		verificationType := constants.VerificationTypeMagicLinkLogin
+		// params.Email, verificationType, hostname, nonceHash, redirectURL
+		verificationToken, err := g.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
+			User:        user,
+			HostName:    hostname,
+			Nonce:       nonceHash,
+			LoginMethod: constants.AuthRecipeMethodMagicLinkLogin,
+		}, redirectURL, verificationType)
+		if err != nil {
+			log.Debug().Msg("Failed to create verification token")
+			return nil, err
+		}
+		_, err = g.StorageProvider.AddVerificationRequest(ctx, &schemas.VerificationRequest{
+			Token:       verificationToken,
+			Identifier:  verificationType,
+			ExpiresAt:   time.Now().Add(time.Minute * 30).Unix(),
+			Email:       params.Email,
+			Nonce:       nonceHash,
+			RedirectURI: redirectURL,
+		})
+		if err != nil {
+			log.Debug().Msg("Failed to add verification request")
+			return nil, err
+		}
+
+		// exec it as go routine so that we can reduce the api latency
+		go g.EmailProvider.SendEmail([]string{params.Email}, constants.VerificationTypeMagicLinkLogin, map[string]interface{}{
+			"user":             user.ToMap(),
+			"organization":     utils.GetOrganization(g.Config),
+			"verification_url": utils.GetEmailVerificationURL(verificationToken, hostname, redirectURL),
+		})
+	}
+
+	return &model.Response{
+		Message: `Magic Link has been sent to your email. Please check your inbox!`,
+	}, nil
+}
+
+===== internal/graphql/signup.go:203-226 =====
+		// insert verification request
+		_, nonceHash, err := utils.GenerateNonce()
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to generate nonce")
+			return nil, err
+		}
+		verificationType := constants.VerificationTypeBasicAuthSignup
+		redirectURL := parsers.GetAppURL(gc)
+		if params.RedirectURI != nil {
+			redirectURL = *params.RedirectURI
+			if !validators.IsValidOrigin(redirectURL, g.Config.AllowedOrigins) {
+				log.Debug().Msg("Invalid redirect URI")
+				return nil, fmt.Errorf("invalid redirect URI")
+			}
+		}
+		verificationToken, err := g.TokenProvider.CreateVerificationToken(&token.AuthTokenConfig{
+			Nonce:       nonceHash,
+			HostName:    hostname,
+			User:        user,
+			LoginMethod: constants.AuthRecipeMethodBasicAuth,
+		}, redirectURL, verificationType)
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to create verification token")
+			return nil, err
+
+===== internal/http_handlers/authorize.go:60-417 =====
+// AuthorizeHandler is the handler for the /authorize route
+// required params
+// ?redirect_uri = redirect url
+// ?response_mode = to decide if result should be html or re-direct
+// state[recommended] = to prevent CSRF attack (for authorizer its compulsory)
+// code_challenge = to prevent CSRF attack
+// code_challenge_method = to prevent CSRF attack [only sh256 is supported]
+func (h *httpProvider) AuthorizeHandler() gin.HandlerFunc {
+	log := h.Log.With().Str("func", "AuthorizeHandler").Logger()
+	return func(gc *gin.Context) {
+		redirectURI := strings.TrimSpace(gc.Query("redirect_uri"))
+		responseType := strings.TrimSpace(gc.Query("response_type"))
+		state := strings.TrimSpace(gc.Query("state"))
+		codeChallenge := strings.TrimSpace(gc.Query("code_challenge"))
+		scopeString := strings.TrimSpace(gc.Query("scope"))
+		clientID := strings.TrimSpace(gc.Query("client_id"))
+		responseMode := strings.TrimSpace(gc.Query("response_mode"))
+		nonce := strings.TrimSpace(gc.Query("nonce"))
+		screenHint := strings.TrimSpace(gc.Query("screen_hint"))
+
+		var scope []string
+		if scopeString == "" {
+			scope = []string{"openid", "profile", "email"}
+		} else {
+			scope = strings.Split(scopeString, " ")
+		}
+
+		if responseMode == "" {
+			responseMode = h.Config.DefaultAuthorizeResponseMode
+		}
+
+		if redirectURI == "" {
+			redirectURI = "/app"
+		}
+
+		if responseType == "" {
+			responseType = h.Config.DefaultAuthorizeResponseType
+		}
+
+		codeChallengeMethod := strings.TrimSpace(gc.Query("code_challenge_method"))
+		// RFC 7636 §4.3: Default to S256 if code_challenge is present but method is not specified
+		// Note: We only support S256 as it is mandatory to implement per RFC 7636
+		if codeChallengeMethod == "" && codeChallenge != "" {
+			codeChallengeMethod = "S256"
+		}
+		if codeChallengeMethod != "" && codeChallengeMethod != "S256" {
+			gc.JSON(http.StatusBadRequest, gin.H{
+				"error":             "invalid_request",
+				"error_description": "Only S256 code_challenge_method is supported",
+			})
+			return
+		}
+
+		if err := h.validateAuthorizeRequest(responseType, responseMode, clientID, state, codeChallenge); err != nil {
+			log.Debug().Err(err).Msg("Invalid request")
+			gc.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		code := uuid.New().String()
+		if nonce == "" {
+			nonce = uuid.New().String()
+		}
+
+		log = log.With().Str("response_type", responseType).Str("response_mode", responseMode).Str("state", state).Str("code_challenge", codeChallenge).Str("scope", scopeString).Str("client_id", clientID).Str("nonce", nonce).Logger()
+
+		// TODO add state with timeout
+		// used for response mode query or fragment
+		authState := "state=" + state + "&scope=" + scopeString + "&redirect_uri=" + redirectURI
+		if responseType == constants.ResponseTypeCode {
+			authState += "&code=" + code
+			if err := h.MemoryStoreProvider.SetState(state, code+"@@"+codeChallenge); err != nil {
+				log.Debug().Err(err).Msg("Error setting temp code")
+				gc.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+				return
+			}
+		} else {
+			authState += "&nonce=" + nonce
+			if err := h.MemoryStoreProvider.SetState(state, nonce); err != nil {
+				log.Debug().Err(err).Msg("Error setting temp nonce")
+				gc.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+				return
+			}
+		}
+
+		authURL := baseAppPath + "?" + authState
+
+		if screenHint == constants.ScreenHintSignUp {
+			authURL = signupPath + "?" + authState
+		}
+
+		if responseMode == constants.ResponseModeFragment && screenHint == constants.ScreenHintSignUp {
+			authURL = signupPath + "#" + authState
+		} else if responseMode == constants.ResponseModeFragment {
+			authURL = baseAppPath + "#" + authState
+		}
+
+		if responseType == constants.ResponseTypeCode && codeChallenge == "" {
+			handleResponse(gc, responseMode, authURL, redirectURI, map[string]interface{}{
+				"type": "authorization_response",
+				"response": map[string]interface{}{
+					"error":             "code_challenge_required",
+					"error_description": "code challenge is required",
+				},
+			}, http.StatusOK)
+			return
+		}
+
+		loginError := map[string]interface{}{
+			"type": "authorization_response",
+			"response": map[string]interface{}{
+				"error":             "login_required",
+				"error_description": "Login is required",
+			},
+		}
+		sessionToken, err := cookie.GetSession(gc)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error getting session token")
+			handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+			return
+		}
+
+		// get session from cookie
+		claims, err := h.TokenProvider.ValidateBrowserSession(gc, sessionToken)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error validating session token")
+			handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+			return
+		}
+
+		userID := claims.Subject
+		user, err := h.StorageProvider.GetUserByID(gc, userID)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error getting user")
+			handleResponse(gc, responseMode, authURL, redirectURI, map[string]interface{}{
+				"type": "authorization_response",
+				"response": map[string]interface{}{
+					"error":             "signup_required",
+					"error_description": "Sign up required",
+				},
+			}, http.StatusOK)
+			return
+		}
+
+		sessionKey := user.ID
+		if claims.LoginMethod != "" {
+			sessionKey = claims.LoginMethod + ":" + user.ID
+		}
+
+		// rollover the session for security
+		go h.MemoryStoreProvider.DeleteUserSession(sessionKey, claims.Nonce)
+		if responseType == constants.ResponseTypeCode {
+			newSessionTokenData, newSessionToken, newSessionExpiresAt, err := h.TokenProvider.CreateSessionToken(&token.AuthTokenConfig{
+				User:        user,
+				Nonce:       nonce,
+				Roles:       claims.Roles,
+				Scope:       scope,
+				LoginMethod: claims.LoginMethod,
+			})
+			if err != nil {
+				log.Debug().Err(err).Msg("Error creating session token")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			// TODO: add state with timeout
+			// if err := memorystore.Provider.SetState(codeChallenge, code+"@"+newSessionToken); err != nil {
+			// 	log.Debug("SetState failed: ", err)
+			// 	handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+			// 	return
+			// }
+
+			// TODO: add state with timeout
+			if err := h.MemoryStoreProvider.SetState(code, codeChallenge+"@@"+newSessionToken); err != nil {
+				log.Debug().Err(err).Msg("Error setting temp code")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+newSessionTokenData.Nonce, newSessionToken, newSessionExpiresAt); err != nil {
+				log.Debug().Err(err).Msg("Error setting session token")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			cookie.SetSession(gc, newSessionToken, h.Config.AppCookieSecure)
+
+			// in case, response type is code and user is already logged in send the code and state
+			// and cookie session will already be rolled over and set
+			// gc.HTML(http.StatusOK, authorizeWebMessageTemplate, gin.H{
+			// 	"target_origin": redirectURI,
+			// 	"authorization_response": map[string]interface{}{
+			// 		"type": "authorization_response",
+			// 		"response": map[string]string{
+			// 			"code":  code,
+			// 			"state": state,
+			// 		},
+			// 	},
+			// })
+
+			// RFC 6749 §4.1.2: Authorization code response MUST only include code and state
+			params := "code=" + code + "&state=" + state
+			if responseMode == constants.ResponseModeQuery {
+				if strings.Contains(redirectURI, "?") {
+					redirectURI = redirectURI + "&" + params
+				} else {
+					redirectURI = redirectURI + "?" + params
+				}
+			} else if responseMode == constants.ResponseModeFragment {
+				if strings.Contains(redirectURI, "#") {
+					redirectURI = redirectURI + "&" + params
+				} else {
+					redirectURI = redirectURI + "#" + params
+				}
+			}
+
+			handleResponse(gc, responseMode, authURL, redirectURI, map[string]interface{}{
+				"type": "authorization_response",
+				"response": map[string]interface{}{
+					"code":  code,
+					"state": state,
+				},
+			}, http.StatusOK)
+
+			return
+		}
+
+		if responseType == constants.ResponseTypeToken || responseType == constants.ResponseTypeIDToken {
+			hostname := parsers.GetHost(gc)
+			// rollover the session for security
+			authToken, err := h.TokenProvider.CreateAuthToken(gc, &token.AuthTokenConfig{
+				User:        user,
+				Nonce:       nonce,
+				Roles:       claims.Roles,
+				Scope:       scope,
+				LoginMethod: claims.LoginMethod,
+				HostName:    hostname,
+			})
+			if err != nil {
+				log.Debug().Err(err).Msg("Error creating auth token")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+nonce, authToken.FingerPrintHash, authToken.SessionTokenExpiresAt); err != nil {
+				log.Debug().Err(err).Msg("Error setting session token")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+nonce, authToken.AccessToken.Token, authToken.AccessToken.ExpiresAt); err != nil {
+				log.Debug().Err(err).Msg("Error setting access token")
+				handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+				return
+			}
+
+			cookie.SetSession(gc, authToken.FingerPrintHash, h.Config.AppCookieSecure)
+
+			// used of query mode
+			params := "access_token=" + authToken.AccessToken.Token + "&token_type=bearer&expires_in=" + strconv.FormatInt(authToken.IDToken.ExpiresAt, 10) + "&state=" + state + "&id_token=" + authToken.IDToken.Token
+
+			res := map[string]interface{}{
+				"access_token": authToken.AccessToken.Token,
+				"id_token":     authToken.IDToken.Token,
+				"state":        state,
+				"scope":        strings.Join(scope, " "),
+				"token_type":   "Bearer",
+				"expires_in":   authToken.AccessToken.ExpiresAt,
+			}
+
+			if nonce != "" {
+				params += "&nonce=" + nonce
+				res["nonce"] = nonce
+			}
+
+			if authToken.RefreshToken != nil {
+				res["refresh_token"] = authToken.RefreshToken.Token
+				params += "&refresh_token=" + authToken.RefreshToken.Token
+				if err := h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, authToken.RefreshToken.Token, authToken.RefreshToken.ExpiresAt); err != nil {
+					log.Debug().Err(err).Msg("Error setting refresh token")
+					handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+					return
+				}
+			}
+
+			if responseMode == constants.ResponseModeQuery {
+				if strings.Contains(redirectURI, "?") {
+					redirectURI = redirectURI + "&" + params
+				} else {
+					redirectURI = redirectURI + "?" + params
+				}
+			} else if responseMode == constants.ResponseModeFragment {
+				if strings.Contains(redirectURI, "#") {
+					redirectURI = redirectURI + "&" + params
+				} else {
+					redirectURI = redirectURI + "#" + params
+				}
+			}
+
+			handleResponse(gc, responseMode, authURL, redirectURI, map[string]interface{}{
+				"type":     "authorization_response",
+				"response": res,
+			}, http.StatusOK)
+			return
+		}
+
+		handleResponse(gc, responseMode, authURL, redirectURI, loginError, http.StatusOK)
+	}
+}
+
+func (h *httpProvider) validateAuthorizeRequest(responseType, responseMode, clientID, state, codeChallenge string) error {
+	if strings.TrimSpace(state) == "" {
+		return fmt.Errorf("invalid state. state is required to prevent csrf attack")
+	}
+	if responseType != constants.ResponseTypeCode && responseType != constants.ResponseTypeToken && responseType != constants.ResponseTypeIDToken {
+		return fmt.Errorf("invalid response type %s. 'code' & 'token' are valid response_type", responseMode)
+	}
+
+	if responseMode != constants.ResponseModeQuery && responseMode != constants.ResponseModeWebMessage && responseMode != constants.ResponseModeFragment && responseMode != constants.ResponseModeFormPost {
+		return fmt.Errorf("invalid response mode %s. 'query', 'fragment', 'form_post' and 'web_message' are valid response_mode", responseMode)
+	}
+
+	if h.Config.ClientID != clientID {
+		return fmt.Errorf("invalid client_id %s", clientID)
+	}
+
+	return nil
+}
+
+func handleResponse(gc *gin.Context, responseMode, authURI, redirectURI string, data map[string]interface{}, httpStatusCode int) {
+	isAuthenticationRequired := false
+	if _, ok := data["response"].(map[string]interface{})["error"]; ok {
+		isAuthenticationRequired = true
+	}
+
+	if isAuthenticationRequired && responseMode != constants.ResponseModeWebMessage {
+		gc.Redirect(http.StatusFound, authURI)
+		return
+	}
+
+	switch responseMode {
+	case constants.ResponseModeQuery, constants.ResponseModeFragment:
+		gc.Redirect(http.StatusFound, redirectURI)
+		return
+	case constants.ResponseModeWebMessage:
+		gc.HTML(httpStatusCode, authorizeWebMessageTemplate, gin.H{
+			"target_origin":          redirectURI,
+			"authorization_response": data,
+		})
+		return
+	case constants.ResponseModeFormPost:
+		gc.HTML(httpStatusCode, authorizeFormPostTemplate, gin.H{
+			"target_origin":          redirectURI,
+			"authorization_response": data["response"],
+		})
+		return
+	}
+}
+
+===== internal/http_handlers/oauth_login.go:13-96 =====
+// OAuthLoginHandler set host in the oauth state that is useful for redirecting to oauth_callback
+func (h *httpProvider) OAuthLoginHandler() gin.HandlerFunc {
+	log := h.Log.With().Str("func", "OAuthLoginHandler").Logger()
+	return func(c *gin.Context) {
+		// deprecating redirectURL instead use redirect_uri
+		redirectURI := strings.TrimSpace(c.Query("redirectURL"))
+		if redirectURI == "" {
+			redirectURI = strings.TrimSpace(c.Query("redirect_uri"))
+		}
+		roles := strings.TrimSpace(c.Query("roles"))
+		state := strings.TrimSpace(c.Query("state"))
+		scopeString := strings.TrimSpace(c.Query("scope"))
+
+		if redirectURI == "" {
+			log.Debug().Msg("redirect uri is missing")
+			c.JSON(400, gin.H{
+				"error": "invalid redirect uri",
+			})
+			return
+		}
+
+		if !validators.IsValidOrigin(redirectURI, h.Config.AllowedOrigins) {
+			log.Debug().Msg("Invalid redirect URI")
+			c.JSON(400, gin.H{
+				"error": "invalid redirect uri",
+			})
+			return
+		}
+
+		if state == "" {
+			log.Debug().Msg("state is missing, creating new state")
+			state = uuid.New().String()
+		}
+
+		var scope []string
+		if scopeString == "" {
+			scope = []string{"openid", "profile", "email"}
+		} else {
+			scope = strings.Split(scopeString, " ")
+		}
+
+		if roles != "" {
+			// validate role
+			rolesSplit := strings.Split(roles, ",")
+
+			// use protected roles verification for admin login only.
+			// though if not associated with user, it will be rejected from oauth_callback
+			allowedRoles := h.Config.Roles
+			protectedRoles := h.Config.ProtectedRoles
+			if !validators.IsValidRoles(rolesSplit, append([]string{}, append(allowedRoles, protectedRoles...)...)) {
+				log.Debug().Msg("invalid role")
+				c.JSON(400, gin.H{
+					"error": "invalid role",
+				})
+				return
+			}
+		} else {
+			roles = strings.Join(h.Config.DefaultRoles, ",")
+		}
+
+		oauthStateString := state + "___" + redirectURI + "___" + roles + "___" + strings.Join(scope, " ")
+
+		provider := c.Param("oauth_provider")
+		log := log.With().Str("provider", provider).Logger()
+		cfg, err := h.OAuthProvider.GetOAuthConfig(c, provider)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error getting oauth config")
+			c.JSON(422, gin.H{
+				"error": err.Error(),
+			})
+			return
+		}
+		if err := h.MemoryStoreProvider.SetState(oauthStateString, provider); err != nil {
+			log.Debug().Err(err).Msg("Error setting state")
+			c.JSON(500, gin.H{
+				"error": "internal server error",
+			})
+			return
+		}
+		url := cfg.AuthCodeURL(oauthStateString)
+		log.Debug().Str("url", url).Msg("redirecting to oauth provider")
+		c.Redirect(http.StatusTemporaryRedirect, url)
+	}
+}
+
+===== internal/http_handlers/verify_email.go:22-233 =====
+// VerifyEmailHandler handles the verify email route.
+// It verifies email based on JWT token in query string
+func (h *httpProvider) VerifyEmailHandler() gin.HandlerFunc {
+	log := h.Log.With().Str("func", "VerifyEmailHandler").Logger()
+	return func(c *gin.Context) {
+		redirectURL := strings.TrimSpace(c.Query("redirect_uri"))
+		if redirectURL != "" && !validators.IsValidOrigin(redirectURL, h.Config.AllowedOrigins) {
+			log.Debug().Msg("Invalid redirect URI")
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid redirect uri"})
+			return
+		}
+		errorRes := gin.H{
+			"error": "token is required",
+		}
+		tokenInQuery := c.Query("token")
+		if tokenInQuery == "" {
+			log.Debug().Msg("Token is missing")
+			utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+
+		verificationRequest, err := h.StorageProvider.GetVerificationRequestByToken(c, tokenInQuery)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error getting verification request")
+			errorRes["error"] = err.Error()
+			utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+
+		// verify if token exists in db
+		hostname := parsers.GetHost(c)
+		claim, err := h.TokenProvider.ParseJWTToken(tokenInQuery)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error parsing jwt token")
+			errorRes["error"] = err.Error()
+			utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+		// // hostname, verificationRequest.Nonce, verificationRequest.Email
+		if ok, err := h.TokenProvider.ValidateJWTClaims(claim, &token.AuthTokenConfig{
+			HostName: hostname,
+			Nonce:    verificationRequest.Nonce,
+			User: &schemas.User{
+				Email: refs.NewStringRef(verificationRequest.Email),
+			},
+		}); !ok || err != nil {
+			log.Debug().Err(err).Msg("Error validating jwt token")
+			errorRes["error"] = err.Error()
+			utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+
+		user, err := h.StorageProvider.GetUserByEmail(c, verificationRequest.Email)
+		if err != nil {
+			log.Debug().Err(err).Msg("Error getting user by email")
+			errorRes["error"] = err.Error()
+			utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+
+		isSignUp := false
+		// update email_verified_at in users table
+		if user.EmailVerifiedAt == nil {
+			now := time.Now().Unix()
+			user.EmailVerifiedAt = &now
+			isSignUp = true
+			user, err = h.StorageProvider.UpdateUser(c, user)
+			if err != nil {
+				log.Debug().Err(err).Msg("Error updating user")
+				errorRes["error"] = err.Error()
+				utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+				return
+			}
+		}
+		// delete from verification table
+		if err := h.StorageProvider.DeleteVerificationRequest(c, verificationRequest); err != nil {
+			log.Debug().Err(err).Msg("Error deleting verification request")
+		}
+
+		state := strings.TrimSpace(c.Query("state"))
+		rolesString := strings.TrimSpace(c.Query("roles"))
+		var roles []string
+		if rolesString == "" {
+			roles = strings.Split(user.Roles, ",")
+		} else {
+			roles = strings.Split(rolesString, ",")
+			userRoles := strings.Split(user.Roles, ",")
+			if !validators.IsValidRoles(roles, userRoles) {
+				log.Debug().Msg("Invalid roles requested")
+				errorRes["error"] = "invalid roles"
+				utils.HandleRedirectORJsonResponse(c, http.StatusBadRequest, errorRes, generateRedirectURL(redirectURL, errorRes))
+				return
+			}
+		}
+
+		scopeString := strings.TrimSpace(c.Query("scope"))
+		var scope []string
+		if scopeString == "" {
+			scope = []string{"openid", "email", "profile"}
+		} else {
+			scope = strings.Split(scopeString, " ")
+		}
+		loginMethod := constants.AuthRecipeMethodBasicAuth
+		if verificationRequest.Identifier == constants.VerificationTypeMagicLinkLogin {
+			loginMethod = constants.AuthRecipeMethodMagicLinkLogin
+		}
+
+		code := ""
+		// Not required as /oauth/token cannot be resumed from other tab
+		// codeChallenge := ""
+		nonce := ""
+		if state != "" {
+			// Get state from store
+			authorizeState, _ := h.MemoryStoreProvider.GetState(state)
+			if authorizeState != "" {
+				authorizeStateSplit := strings.Split(authorizeState, "@@")
+				if len(authorizeStateSplit) > 1 {
+					code = authorizeStateSplit[0]
+					// Not required as /oauth/token cannot be resumed from other tab
+					// codeChallenge = authorizeStateSplit[1]
+				} else {
+					nonce = authorizeState
+				}
+				go h.MemoryStoreProvider.RemoveState(state)
+			}
+		}
+		if nonce == "" {
+			nonce = uuid.New().String()
+		}
+		authToken, err := h.TokenProvider.CreateAuthToken(c, &token.AuthTokenConfig{
+			User:        user,
+			Roles:       roles,
+			Scope:       scope,
+			LoginMethod: loginMethod,
+			Nonce:       nonce,
+			Code:        code,
+			HostName:    hostname,
+		})
+		if err != nil {
+			log.Debug().Err(err).Msg("Error creating auth token")
+			errorRes["error"] = err.Error()
+			utils.HandleRedirectORJsonResponse(c, http.StatusInternalServerError, errorRes, generateRedirectURL(redirectURL, errorRes))
+			return
+		}
+
+		// Code challenge could be optional if PKCE flow is not used
+		// Not required as /oauth/token cannot be resumed from other tab
+		// if code != "" {
+		// 	if err := memorystore.Provider.SetState(code, codeChallenge+"@@"+authToken.FingerPrintHash); err != nil {
+		// 		log.Debug("Error setting code state ", err)
+		// 		errorRes["error"] = err.Error()
+		// 		c.JSON(500, errorRes)
+		// 		return
+		// 	}
+		// }
+
+		expiresIn := authToken.AccessToken.ExpiresAt - time.Now().Unix()
+		if expiresIn <= 0 {
+			expiresIn = 1
+		}
+
+		params := "access_token=" + authToken.AccessToken.Token + "&token_type=bearer&expires_in=" + strconv.FormatInt(expiresIn, 10) + "&state=" + state + "&id_token=" + authToken.IDToken.Token + "&nonce=" + nonce
+
+		if code != "" {
+			params += "&code=" + code
+		}
+
+		sessionKey := loginMethod + ":" + user.ID
+		cookie.SetSession(c, authToken.FingerPrintHash, h.Config.AppCookieSecure)
+		h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeSessionToken+"_"+authToken.FingerPrint, authToken.FingerPrintHash, authToken.SessionTokenExpiresAt)
+		h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeAccessToken+"_"+authToken.FingerPrint, authToken.AccessToken.Token, authToken.AccessToken.ExpiresAt)
+
+		if authToken.RefreshToken != nil {
+			params = params + `&refresh_token=` + authToken.RefreshToken.Token
+			h.MemoryStoreProvider.SetUserSession(sessionKey, constants.TokenTypeRefreshToken+"_"+authToken.FingerPrint, authToken.RefreshToken.Token, authToken.RefreshToken.ExpiresAt)
+		}
+
+		if redirectURL == "" {
+			redirectURL = claim["redirect_uri"].(string)
+		}
+		if !validators.IsValidOrigin(redirectURL, h.Config.AllowedOrigins) {
+			log.Debug().Msg("Invalid redirect URI in token claim")
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid redirect uri"})
+			return
+		}
+
+		if strings.Contains(redirectURL, "?") {
+			redirectURL = redirectURL + "&" + params
+		} else {
+			redirectURL = redirectURL + "?" + strings.TrimPrefix(params, "&")
+		}
+
+		go func() {
+			if isSignUp {
+				h.EventsProvider.RegisterEvent(c, constants.UserSignUpWebhookEvent, loginMethod, user)
+				// User is also logged in with signup
+				h.EventsProvider.RegisterEvent(c, constants.UserLoginWebhookEvent, loginMethod, user)
+			} else {
+				h.EventsProvider.RegisterEvent(c, constants.UserLoginWebhookEvent, loginMethod, user)
+			}
+			if err := h.StorageProvider.AddSession(c, &schemas.Session{
+				UserID:    user.ID,
+				UserAgent: utils.GetUserAgent(c.Request),
+				IP:        utils.GetIP(c.Request),
+			}); err != nil {
+				log.Debug().Err(err).Msg("Error adding session")
+			}
+		}()
+
+		c.Redirect(http.StatusTemporaryRedirect, redirectURL)
+	}
+}
+
+===== internal/server/http_routes.go:11-35 =====
+func (s *server) NewRouter() *gin.Engine {
+	router := gin.New()
+	router.Use(gin.Recovery())
+
+	router.Use(s.Dependencies.HTTPProvider.LoggerMiddleware())
+	router.Use(s.Dependencies.HTTPProvider.ContextMiddleware())
+	router.Use(s.Dependencies.HTTPProvider.CORSMiddleware())
+	router.Use(s.Dependencies.HTTPProvider.ClientCheckMiddleware())
+
+	router.GET("/", s.Dependencies.HTTPProvider.RootHandler())
+	router.GET("/health", s.Dependencies.HTTPProvider.HealthHandler())
+	router.POST("/graphql", s.Dependencies.HTTPProvider.GraphqlHandler())
+	router.GET("/playground", s.Dependencies.HTTPProvider.PlaygroundHandler())
+	router.GET("/oauth_login/:oauth_provider", s.Dependencies.HTTPProvider.OAuthLoginHandler())
+	router.GET("/oauth_callback/:oauth_provider", s.Dependencies.HTTPProvider.OAuthCallbackHandler())
+	router.POST("/oauth_callback/:oauth_provider", s.Dependencies.HTTPProvider.OAuthCallbackHandler())
+	router.GET("/verify_email", s.Dependencies.HTTPProvider.VerifyEmailHandler())
+	// OPEN ID routes
+	router.GET("/.well-known/openid-configuration", s.Dependencies.HTTPProvider.OpenIDConfigurationHandler())
+	router.GET("/.well-known/jwks.json", s.Dependencies.HTTPProvider.JWKsHandler())
+	router.GET("/authorize", s.Dependencies.HTTPProvider.AuthorizeHandler())
+	router.GET("/userinfo", s.Dependencies.HTTPProvider.UserInfoHandler())
+	router.GET("/logout", s.Dependencies.HTTPProvider.LogoutHandler())
+	router.POST("/oauth/token", s.Dependencies.HTTPProvider.TokenHandler())
+	router.POST("/oauth/revoke", s.Dependencies.HTTPProvider.RevokeRefreshTokenHandler())
+
+===== internal/validators/url.go:1-65 =====
+package validators
+
+import (
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// normalizeOrigin extracts hostname:port from a URL or origin string.
+// Standard ports (80/443) and absent ports are omitted so that
+// "https://example.com" and "https://example.com:443" both normalise to "example.com".
+func normalizeOrigin(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" || port == "443" || port == "80" {
+		return host
+	}
+	return host + ":" + port
+}
+
+// IsValidOrigin validates origin based on ALLOWED_ORIGINS
+func IsValidOrigin(inputURL string, allowedOriginsConfig []string) bool {
+	allowedOrigins := allowedOriginsConfig
+	if len(allowedOrigins) == 0 {
+		allowedOrigins = []string{"*"}
+	}
+	if len(allowedOrigins) == 1 && allowedOrigins[0] == "*" {
+		return true
+	}
+
+	currentOrigin := normalizeOrigin(inputURL)
+
+	for _, origin := range allowedOrigins {
+		// Normalize the allowed origin the same way as the input URL
+		pattern := normalizeOrigin(origin)
+
+		// if has wildcard domains, convert to regex
+		if strings.Contains(origin, "*") {
+			pattern = strings.ReplaceAll(pattern, ".", "\\.")
+			pattern = strings.ReplaceAll(pattern, "*", ".*")
+
+			if strings.HasPrefix(pattern, ".*") {
+				pattern += "\\b"
+			}
+
+			if strings.HasSuffix(pattern, ".*") {
+				pattern = "\\b" + pattern
+			}
+		}
+
+		if matched, _ := regexp.MatchString("^"+pattern+"$", currentOrigin); matched {
+			return true
+		}
+	}
+
+	return false
+}

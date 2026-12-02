@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-3wr7-993q-jrff",
+  "summary": "The report's 3.8.1 note also mentions making the duplicate-parameter check linear. That change is not in the second patch as shown, and it is a performance fix, not a filename bypass.",
+  "bypass_reasons": [
+    {
+      "check": "internal/bodyprocessors/multipart.go, originFileName: the RFC 2231 continuation check (hasFilenameContinuation, which sets f.malformed) only runs in the branch where findFilenameStar finds no bare \"filename*\". When a bare \"filename*\" is present, the function goes straight to RFC 5987 parsing and never checks for continuations.",
+      "bypass": "A Content-Disposition with both a bare filename* and a numbered continuation, e.g. `name=\"upload\"; filename=\"safe.jpg\"; filename*=UTF-8''safe.jpg; filename*0=shell.php`. mime.ParseMediaType accepts it because filename*0 is not a duplicate of filename*. Coraza puts only safe.jpg into FILES/MULTIPART_FILENAME and does not reassemble the continuation. No malformed flag is set, so MULTIPART_STRICT_ERROR stays 0. A backend that lets the continuation win (Werkzeug/Flask) resolves shell.php, so FILES-based extension rules (e.g. CRS 933110) and the strict-validation rule 200003 both miss the upload.",
+      "fixed_by": "The second patch changes originFileName in internal/bodyprocessors/multipart.go: after a bare filename* is found, it calls hasFilenameContinuation(cd) and sets f.malformed = true if a continuation exists. ProcessRequest then raises MULTIPART_STRICT_ERROR, the same as in the continuation-only case."
+    }
+  ]
+}

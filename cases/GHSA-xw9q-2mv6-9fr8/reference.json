@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-xw9q-2mv6-9fr8",
+  "summary": "The first patch added validatePublicUrl(), which resolves the host and rejects private addresses. Its IPv4 and IPv6 classifiers block only a few ranges. The second patch replaces both with full CIDR denylists and also checks the IPv4 address embedded in NAT64 IPv6 addresses.",
+  "bypass_reasons": [
+    {
+      "check": "runtime/url.ts (later packages/fedify/src/runtime/url.ts and packages/vocab-runtime/src/url.ts), isValidPublicIPv4Address(), called from validatePublicUrl() before fetchDocumentLoader / getAuthenticatedDocumentLoader fetch. It only rejects 0/8, 10/8, 127/8, 169.254/16, 172.16/12 and 192.168/16.",
+      "bypass": "An attacker puts an object @id or media URL in an activity whose hostname is, or resolves to, a special-use IPv4 address that the function still calls public. Examples: 100.64.0.0/10 carrier-grade NAT, 198.18.0.0/15 benchmarking, 192.0.0.0/24, 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 192.88.99.0/24, 224.0.0.0/4 multicast and 240.0.0.0/4 reserved. validatePublicUrl() lets it through, and the document loader sends the HTTP request to that non-public network destination.",
+      "fixed_by": "The second patch rewrites isValidPublicIPv4Address() to parse the address strictly with parseIPv4Address() (exactly 4 decimal octets, each 0-255) and match it against the nonPublicIPv4Prefixes CIDR table. The table covers 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4 and 240/4. A malformed address now fails closed."
+    },
+    {
+      "check": "runtime/url.ts, isValidPublicIPv6Address(). It only rejects first word 0, fc00::/7, fe80::/10 and ff00::/8, and never looks at an IPv4 address embedded in the IPv6 address.",
+      "bypass": "The hostname is, or resolves to, a NAT64 address with a private IPv4 address embedded in it, such as 64:ff9b::a00:1 (10.0.0.1), 64:ff9b::7f00:1 (127.0.0.1) or 64:ff9b::a9fe:a9fe (169.254.169.254). Addresses in the local-use prefix 64:ff9b:1::/48 also pass. The first word 0x0064 is treated as public, so on a network with a NAT64 gateway the fetch is translated to the internal IPv4 target. This also bypasses the IPv4 checks.",
+      "fixed_by": "The second patch adds the ipv6WithIPv4Prefixes table with 64:ff9b::/96. When an address matches, extractIPv4() pulls out the last 32 bits and isValidPublicIPv4Address() checks them. It also adds 64:ff9b:1::/48 to nonPublicIPv6Prefixes, and expandIPv6Address() / parseIPv6Address() now accept dotted-quad IPv6 forms."
+    },
+    {
+      "check": "runtime/url.ts, isValidPublicIPv6Address(). It does not block IPv6 transition-mechanism prefixes.",
+      "bypass": "The hostname is, or resolves to, a 6to4 address (2002::/16), for example 2002:7f00:1:: or 2002:0a00:0001::, which carries a private IPv4 address. A Teredo address (2001::/32) also gets through. Both pass the first-word check, so the fetch can be tunneled or relayed to the IPv4 destination they encode.",
+      "fixed_by": "The second patch adds 2001::/32 (RFC 4380) and 2002::/16 (RFC 3056) to nonPublicIPv6Prefixes, and matchesIPv6Prefix() rejects them. It also replaces the 'first word 0' check with a proper ::/16 prefix entry."
+    }
+  ]
+}

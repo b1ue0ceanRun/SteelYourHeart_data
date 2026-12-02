@@ -1,0 +1,774 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== fileutil/fileutil.go:1-65 =====
+// TODO: this package shouldn't really exist. we can usually just attempt our normal filesystem operations
+// and handle errors atomically. eg.
+// - Safe could instead be try create file, handle error
+// - Unique could be try create file, on err create file (1), etc
+package fileutil
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var nonAlphaNumExpr = regexp.MustCompile("[^a-zA-Z0-9_.]+")
+
+const maxFilenameLength = 200
+
+func Safe(filename string) string {
+	filename = nonAlphaNumExpr.ReplaceAllString(filename, "")
+	ext := filepath.Ext(filename)
+	filename = filename[:min(maxFilenameLength, len(filename))-len(ext)]
+	return filename + ext
+}
+
+// try to find a unqiue file (or dir) name. incrementing like "example (1)"
+func Unique(base, filename string) (string, error) {
+	return unique(base, filename, 0)
+}
+
+func unique(base, filename string, count uint) (string, error) {
+	var suffix string
+	if count > 0 {
+		suffix = fmt.Sprintf(" (%d)", count)
+	}
+	path := base + suffix
+	if filename != "" {
+		noExt := strings.TrimSuffix(filename, filepath.Ext(filename))
+		path = filepath.Join(base, noExt+suffix+filepath.Ext(filename))
+	}
+	_, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return unique(base, filename, count+1)
+}
+
+func First(path ...string) (string, error) {
+	var err error
+	for _, p := range path {
+		_, err = os.Stat(p)
+		if err == nil {
+			return p, nil
+		}
+	}
+	return "", err
+}
+
+// HasPrefix checks a path has a prefix, making sure to respect path boundaries. So that /aa & /a does not match, but /a/a & /a does.
+func HasPrefix(p, prefix string) bool {
+	return p == prefix || strings.HasPrefix(p, filepath.Clean(prefix)+string(filepath.Separator))
+}
+
+===== playlist/playlist.go:1-277 =====
+package playlist
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.senan.xyz/gonic/fileutil"
+)
+
+var (
+	ErrInvalidPathFormat = errors.New("invalid path format")
+	ErrInvalidBasePath   = errors.New("invalid base path")
+	ErrNoUserPrefix      = errors.New("no user prefix")
+)
+
+const (
+	extM3U  = ".m3u"
+	extM3U8 = ".m3u8"
+)
+
+type Playlist struct {
+	UpdatedAt time.Time
+	UserID    int
+	Name      string
+	Comment   string
+	Items     []string
+	IsPublic  bool
+}
+
+type Store struct {
+	basePath string
+	mu       sync.Mutex
+}
+
+func NewStore(basePath string) (*Store, error) {
+	if basePath == "" {
+		return nil, ErrInvalidBasePath
+	}
+	if err := sanityCheck(basePath); err != nil {
+		return nil, err
+	}
+
+	return &Store{
+		basePath: basePath,
+	}, nil
+}
+
+func (s *Store) BasePath() string {
+	return s.basePath
+}
+
+// List finds playlist items in s.basePath.
+// the expected format is <base path>/<user id>/**/<playlist name>.m3u
+func (s *Store) List() ([]string, error) {
+	defer lock(&s.mu)()
+
+	if err := sanityCheck(s.basePath); err != nil {
+		return nil, err
+	}
+
+	var relPaths []string
+	return relPaths, filepath.WalkDir(s.basePath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		switch filepath.Ext(path) {
+		case extM3U, extM3U8:
+		default:
+			return nil
+		}
+		relPath, _ := filepath.Rel(s.basePath, path)
+		relPaths = append(relPaths, relPath)
+		return nil
+	})
+}
+
+func (s *Store) Read(relPath string) (*Playlist, error) {
+	defer lock(&s.mu)()
+
+	if err := sanityCheck(s.basePath); err != nil {
+		return nil, err
+	}
+
+	absPath := filepath.Join(s.basePath, relPath)
+	stat, err := os.Stat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat m3u: %w", err)
+	}
+
+	if stat.IsDir() {
+		return nil, errors.New("path is a directory")
+	}
+
+	var playlist Playlist
+	playlist.UpdatedAt = stat.ModTime()
+
+	playlist.UserID, err = userIDFromPath(relPath)
+	if err != nil {
+		playlist.UserID = 1
+	}
+
+	playlist.Name = strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath))
+
+	file, err := os.Open(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("open m3u: %w", err)
+	}
+	defer file.Close()
+
+	for sc := bufio.NewScanner(file); sc.Scan(); {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		switch name, value := decodeAttr(line); name {
+		case attrName:
+			playlist.Name = value
+		case attrCommment:
+			playlist.Comment = value
+		case attrIsPublic:
+			playlist.IsPublic, _ = strconv.ParseBool(value)
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !filepath.IsAbs(line) {
+			line = filepath.Join(filepath.Dir(absPath), line)
+		}
+		playlist.Items = append(playlist.Items, line)
+	}
+
+	return &playlist, nil
+}
+
+func (s *Store) Write(relPath string, playlist *Playlist) error {
+	defer lock(&s.mu)()
+
+	if err := sanityCheck(s.basePath); err != nil {
+		return err
+	}
+
+	absPath := filepath.Join(s.basePath, relPath)
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o777); err != nil {
+		return fmt.Errorf("make m3u base dir: %w", err)
+	}
+	file, err := os.OpenFile(absPath, os.O_RDWR|os.O_CREATE, 0o666)
+	if err != nil {
+		return fmt.Errorf("create m3u: %w", err)
+	}
+	defer file.Close()
+
+	if err := os.Chtimes(absPath, time.Time{}, playlist.UpdatedAt); err != nil {
+		return fmt.Errorf("touch m3u: %w", err)
+	}
+
+	var existingComments []string
+	for sc := bufio.NewScanner(file); sc.Scan(); {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, attrPrefix) {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			existingComments = append(existingComments, sc.Text())
+		}
+	}
+
+	if _, err := file.Seek(0, 0); err != nil {
+		return fmt.Errorf("seek m3u: %w", err)
+	}
+	if err := file.Truncate(0); err != nil {
+		return fmt.Errorf("truncate m3u: %w", err)
+	}
+
+	for _, line := range existingComments {
+		fmt.Fprintln(file, line)
+	}
+	fmt.Fprintln(file, encodeAttr(attrName, playlist.Name))
+	fmt.Fprintln(file, encodeAttr(attrCommment, playlist.Comment))
+	fmt.Fprintln(file, encodeAttr(attrIsPublic, fmt.Sprint(playlist.IsPublic)))
+	for _, line := range playlist.Items {
+		if rel, err := filepath.Rel(filepath.Dir(absPath), line); err == nil {
+			line = rel
+		}
+		fmt.Fprintln(file, line)
+	}
+
+	return nil
+}
+
+func (s *Store) Delete(relPath string) error {
+	if err := sanityCheck(s.basePath); err != nil {
+		return err
+	}
+
+	return os.Remove(filepath.Join(s.basePath, relPath))
+}
+
+func firstPathEl(path string) string {
+	path = strings.TrimPrefix(path, string(filepath.Separator))
+	parts := strings.Split(path, string(filepath.Separator))
+	if len(parts) == 0 {
+		return ""
+	}
+	return parts[0]
+}
+
+func userIDFromPath(relPath string) (int, error) {
+	return strconv.Atoi(firstPathEl(relPath))
+}
+
+func lock(mu *sync.Mutex) func() {
+	mu.Lock()
+	return mu.Unlock
+}
+
+func sanityCheck(basePath string) error {
+	// sanity check layout, just in case someone tries to use an existing folder
+	entries, err := os.ReadDir(basePath)
+	if err != nil {
+		return fmt.Errorf("sanity checking: reading dir: %w", err)
+	}
+	var found string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := userIDFromPath(entry.Name()); err != nil {
+			found = entry.Name()
+			break
+		}
+	}
+	if found != "" {
+		return fmt.Errorf("sanity checking: %w: item %q in playlists directory is not a user id. see wiki for details on layout of the playlists dir", ErrNoUserPrefix, found)
+	}
+	return nil
+}
+
+const (
+	attrPrefix   = "#GONIC-"
+	attrName     = "NAME"
+	attrCommment = "COMMENT"
+	attrIsPublic = "IS-PUBLIC"
+)
+
+func encodeAttr(name, value string) string {
+	return fmt.Sprintf("%s%s:%s", attrPrefix, name, strconv.Quote(value))
+}
+
+func decodeAttr(line string) (name, value string) {
+	if !strings.HasPrefix(line, attrPrefix) {
+		return "", ""
+	}
+	prefixAndName, rawValue, _ := strings.Cut(line, ":")
+	name = strings.TrimPrefix(prefixAndName, attrPrefix)
+	value, _ = strconv.Unquote(rawValue)
+	return name, value
+}
+
+func NewPath(userID int, playlistName string) string {
+	playlistName = fileutil.Safe(playlistName)
+	if playlistName == "" {
+		playlistName = "pl"
+	}
+	playlistName = fmt.Sprintf("%s-%d%s", playlistName, time.Now().UnixMilli(), extM3U)
+	return filepath.Join(fmt.Sprint(userID), playlistName)
+}
+
+===== server/ctrlsubsonic/handlers_playlist.go:1-269 =====
+package ctrlsubsonic
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"sort"
+	"time"
+
+	"github.com/jinzhu/gorm"
+
+	"go.senan.xyz/gonic/db"
+	playlistp "go.senan.xyz/gonic/playlist"
+	"go.senan.xyz/gonic/server/ctrlsubsonic/params"
+	"go.senan.xyz/gonic/server/ctrlsubsonic/spec"
+	"go.senan.xyz/gonic/server/ctrlsubsonic/specid"
+	"go.senan.xyz/gonic/server/ctrlsubsonic/specidpaths"
+)
+
+func (c *Controller) ServeGetPlaylists(r *http.Request) *spec.Response {
+	params := r.Context().Value(CtxParams).(params.Params)
+	user := r.Context().Value(CtxUser).(*db.User)
+	paths, err := c.playlistStore.List()
+	if err != nil {
+		return spec.NewError(0, "error listing playlists: %v", err)
+	}
+	sub := spec.NewResponse()
+	sub.Playlists = &spec.Playlists{
+		List: []*spec.Playlist{},
+	}
+	for _, path := range paths {
+		playlist, err := c.playlistStore.Read(path)
+		if err != nil {
+			return spec.NewError(0, "error reading playlist %q: %v", path, err)
+		}
+		if playlist.UserID != user.ID && !playlist.IsPublic {
+			continue
+		}
+		playlistID := playlistIDEncode(path)
+		rendered, err := playlistRender(c, params, playlist, playlistID, false)
+		if err != nil {
+			return spec.NewError(0, "error rendering playlist %q: %v", path, err)
+		}
+		sub.Playlists.List = append(sub.Playlists.List, rendered)
+	}
+	return sub
+}
+
+func (c *Controller) ServeGetPlaylist(r *http.Request) *spec.Response {
+	user := r.Context().Value(CtxUser).(*db.User)
+	params := r.Context().Value(CtxParams).(params.Params)
+	playlistID, err := params.GetFirstID("id", "playlistId")
+	if err != nil {
+		return spec.NewError(10, "please provide an `id` parameter")
+	}
+	playlist, err := c.playlistStore.Read(playlistIDDecode(playlistID))
+	if err != nil {
+		return spec.NewError(70, "playlist with id %s not found", playlistID)
+	}
+	if playlist.UserID != user.ID && !playlist.IsPublic {
+		return spec.NewError(50, "you aren't allowed to read that user's playlist")
+	}
+	sub := spec.NewResponse()
+	rendered, err := playlistRender(c, params, playlist, playlistID, true)
+	if err != nil {
+		return spec.NewError(0, "error rendering playlist: %v", err)
+	}
+	sub.Playlist = rendered
+	return sub
+}
+
+func (c *Controller) ServeCreateOrUpdatePlaylist(r *http.Request) *spec.Response {
+	user := r.Context().Value(CtxUser).(*db.User)
+	params := r.Context().Value(CtxParams).(params.Params)
+
+	playlistID, _ := params.GetFirstID("id", "playlistId")
+	playlistPath := playlistIDDecode(playlistID)
+
+	var playlist playlistp.Playlist
+	if playlistPath != "" {
+		if pl, err := c.playlistStore.Read(playlistPath); err != nil && pl != nil {
+			playlist = *pl
+		}
+	}
+
+	if playlist.UserID != 0 && playlist.UserID != user.ID {
+		return spec.NewError(50, "you aren't allowed update that user's playlist")
+	}
+
+	playlist.UserID = user.ID
+	playlist.UpdatedAt = time.Now()
+
+	if val, err := params.Get("name"); err == nil {
+		playlist.Name = val
+	}
+
+	playlist.Items = nil
+	ids := params.GetOrIDList("songId", nil)
+	for _, id := range ids {
+		r, err := specidpaths.Locate(c.dbc, id)
+		if err != nil {
+			return spec.NewError(0, "lookup id %v: %v", id, err)
+		}
+		playlist.Items = append(playlist.Items, r.AbsPath())
+	}
+
+	if playlistPath == "" {
+		playlistPath = playlistp.NewPath(user.ID, fmt.Sprint(time.Now().UnixMilli()))
+		playlistID = playlistIDEncode(playlistPath)
+	}
+
+	if err := c.playlistStore.Write(playlistPath, &playlist); err != nil {
+		return spec.NewError(0, "save playlist: %v", err)
+	}
+
+	sub := spec.NewResponse()
+	rendered, err := playlistRender(c, params, &playlist, playlistID, true)
+	if err != nil {
+		return spec.NewError(0, "error rendering playlist: %v", err)
+	}
+	sub.Playlist = rendered
+	return sub
+}
+
+func (c *Controller) ServeUpdatePlaylist(r *http.Request) *spec.Response {
+	user := r.Context().Value(CtxUser).(*db.User)
+	params := r.Context().Value(CtxParams).(params.Params)
+
+	playlistID, err := params.GetFirstID("id", "playlistId")
+	if err != nil {
+		return spec.NewError(10, "please provide an `id` or `playlistId` parameter")
+	}
+	playlistPath := playlistIDDecode(playlistID)
+	playlist, err := c.playlistStore.Read(playlistPath)
+	if err != nil {
+		return spec.NewError(0, "find playlist: %v", err)
+	}
+
+	// update meta info
+	if playlist.UserID != 0 && playlist.UserID != user.ID {
+		return spec.NewResponse()
+	}
+
+	if val, err := params.Get("name"); err == nil {
+		playlist.Name = val
+	}
+	if val, err := params.Get("comment"); err == nil {
+		playlist.Comment = val
+	}
+	if val, err := params.GetBool("public"); err == nil {
+		playlist.IsPublic = val
+	}
+
+	// delete items
+	if indexes, err := params.GetIntList("songIndexToRemove"); err == nil {
+		sort.Sort(sort.Reverse(sort.IntSlice(indexes)))
+		for _, i := range indexes {
+			playlist.Items = append(playlist.Items[:i], playlist.Items[i+1:]...)
+		}
+	}
+
+	// add items
+	if ids, err := params.GetIDList("songIdToAdd"); err == nil {
+		for _, id := range ids {
+			item, err := specidpaths.Locate(c.dbc, id)
+			if err != nil {
+				return spec.NewError(0, "locate id %q: %v", id, err)
+			}
+			playlist.Items = append(playlist.Items, item.AbsPath())
+		}
+	}
+
+	if err := c.playlistStore.Write(playlistPath, playlist); err != nil {
+		return spec.NewError(0, "save playlist: %v", err)
+	}
+	return spec.NewResponse()
+}
+
+func (c *Controller) ServeDeletePlaylist(r *http.Request) *spec.Response {
+	user := r.Context().Value(CtxUser).(*db.User)
+	params := r.Context().Value(CtxParams).(params.Params)
+	playlistID, err := params.GetFirstID("id", "playlistId")
+	if err != nil {
+		return spec.NewError(10, "please provide an `id` or `playlistId` parameter")
+	}
+	playlistPath := playlistIDDecode(playlistID)
+	playlist, err := c.playlistStore.Read(playlistPath)
+	if err != nil {
+		return spec.NewError(70, "playlist with id %s not found", playlistID)
+	}
+	if playlist.UserID != 0 && playlist.UserID != user.ID {
+		return spec.NewError(50, "you aren't allowed to delete that user's playlist")
+	}
+	if err := c.playlistStore.Delete(playlistPath); err != nil {
+		return spec.NewError(0, "delete playlist: %v", err)
+	}
+	return spec.NewResponse()
+}
+
+func playlistIDEncode(path string) specid.ID {
+	return specid.ID{
+		Type:        specid.Playlist,
+		StringValue: base64.URLEncoding.EncodeToString([]byte(path)),
+	}
+}
+
+func playlistIDDecode(id specid.ID) string {
+	path, _ := base64.URLEncoding.DecodeString(id.StringValue)
+	return string(path)
+}
+
+func playlistRender(c *Controller, params params.Params, playlist *playlistp.Playlist, playlistID specid.ID, withItems bool) (*spec.Playlist, error) {
+	user := &db.User{}
+	if err := c.dbc.Where("id=?", playlist.UserID).Find(user).Error; err != nil {
+		return nil, fmt.Errorf("find user by id: %w", err)
+	}
+
+	resp := &spec.Playlist{
+		ID:        playlistID,
+		Name:      playlist.Name,
+		Comment:   playlist.Comment,
+		Created:   playlist.UpdatedAt,
+		Changed:   playlist.UpdatedAt,
+		SongCount: len(playlist.Items),
+		Public:    playlist.IsPublic,
+		Owner:     user.Name,
+	}
+	if !withItems {
+		return resp, nil
+	}
+
+	transcodeMeta := streamGetTranscodeMeta(c.dbc, user.ID, params.GetOr("c", ""))
+
+	for _, path := range playlist.Items {
+		id, err := specidpaths.Lookup(c.dbc, MusicPaths(c.musicPaths), c.podcastsPath, path)
+		if err != nil {
+			log.Printf("error looking up path %q: %s", path, err)
+			continue
+		}
+
+		var trch *spec.TrackChild
+		switch id.Type {
+		case specid.Track:
+			var track db.Track
+			if err := c.dbc.Scopes(spec.LoadTrackByFolder(user.ID)).Where("id=?", id.Value).Find(&track).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("load track by id: %w", err)
+			}
+			trch = spec.NewTCTrackByFolder(&track, track.Album)
+			resp.Duration += track.Length
+		case specid.PodcastEpisode:
+			var pe db.PodcastEpisode
+			if err := c.dbc.Preload("Podcast").Where("id=?", id.Value).Find(&pe).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("load podcast episode by id: %w", err)
+			}
+			trch = spec.NewTCPodcastEpisode(&pe)
+			resp.Duration += pe.Length
+		default:
+			continue
+		}
+		trch.TranscodeMeta = transcodeMeta
+		resp.List = append(resp.List, trch)
+	}
+
+	resp.SongCount = len(resp.List)
+
+	return resp, nil
+}
+
+===== server/ctrlsubsonic/params/params.go:41-64 =====
+type Params url.Values
+
+func New(r *http.Request) Params {
+	// first load params from the url
+	params := r.URL.Query()
+	// also if there's any in the post body, use those too
+	if err := r.ParseForm(); err == nil {
+		maps.Copy(params, r.Form)
+	}
+	return Params(params)
+}
+
+func (p Params) get(key string) []string {
+	return p[key]
+}
+
+func (p Params) getFirst(keys []string) []string {
+	for _, k := range keys {
+		if v, ok := p[k]; ok {
+			return v
+		}
+	}
+	return nil
+}
+
+===== server/ctrlsubsonic/params/params.go:241-244 =====
+func (p Params) GetFirstID(keys ...string) (specid.ID, error) {
+	var ret specid.ID
+	return ret, parse(p.getFirst(keys), &ret)
+}
+
+===== server/ctrlsubsonic/params/params.go:374-462 =====
+// some thin wrappers
+// may be needed when cleaning up parse() below
+func parseStr(in string) (string, error)    { return in, nil }
+func parseInt(in string) (int, error)       { return strconv.Atoi(in) }
+func parseFloat(in string) (float64, error) { return strconv.ParseFloat(in, 64) }
+func parseID(in string) (specid.ID, error)  { return specid.New(in) }
+func parseBool(in string) (bool, error)     { return strconv.ParseBool(in) }
+
+func parseTime(in string) (time.Time, error) {
+	ms, err := strconv.Atoi(in)
+	if err != nil {
+		return time.Time{}, err
+	}
+	ns := int64(ms) * 1e6
+	return time.Unix(0, ns), nil
+}
+
+func parse(values []string, i any) error {
+	if len(values) == 0 {
+		return ErrNoValues
+	}
+	var err error
+	switch v := i.(type) {
+	// *T
+	case *string:
+		*v, err = parseStr(values[0])
+	case *int:
+		*v, err = parseInt(values[0])
+	case *float64:
+		*v, err = parseFloat(values[0])
+	case *specid.ID:
+		*v, err = parseID(values[0])
+	case *bool:
+		*v, err = parseBool(values[0])
+	case *time.Time:
+		*v, err = parseTime(values[0])
+
+		// *[]T
+	case *[]string:
+		for _, value := range values {
+			parsed, err := parseStr(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	case *[]int:
+		for _, value := range values {
+			parsed, err := parseInt(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	case *[]float64:
+		for _, value := range values {
+			parsed, err := parseFloat(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	case *[]specid.ID:
+		for _, value := range values {
+			parsed, err := parseID(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	case *[]bool:
+		for _, value := range values {
+			parsed, err := parseBool(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	case *[]time.Time:
+		for _, value := range values {
+			parsed, err := parseTime(value)
+			if err != nil {
+				return err
+			}
+			*v = append(*v, parsed)
+		}
+	}
+	return err
+}
+
+===== server/ctrlsubsonic/specid/ids.go:21-39 =====
+type IDT string
+
+const (
+	Artist               IDT = "ar"
+	Album                IDT = "al"
+	Track                IDT = "tr"
+	Podcast              IDT = "pd"
+	PodcastEpisode       IDT = "pe"
+	InternetRadioStation IDT = "ir"
+	Playlist             IDT = "pl"
+	separator                = "-"
+)
+
+//nolint:musttag
+type ID struct {
+	Type        IDT
+	Value       int
+	StringValue string
+}
+
+===== server/ctrlsubsonic/specid/ids.go:41-50 =====
+func New(in string) (ID, error) {
+	partType, partValue, ok := strings.Cut(in, separator)
+	if !ok {
+		return ID{}, ErrBadSeparator
+	}
+
+	switch IDT(partType) {
+	case Playlist:
+		return ID{Type: Playlist, StringValue: partValue}, nil
+	}

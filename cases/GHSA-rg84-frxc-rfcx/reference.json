@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-rg84-frxc-rfcx",
+  "summary": "",
+  "bypass_reasons": [
+    {
+      "check": "arch/arm64/kernel/ptrace.c, syscall_trace_enter(): the first patch syncs orig_x0 only after the regular syscall-entry stop and after secure_computing() has returned. Nothing syncs it between a SECCOMP_RET_TRACE ptrace stop and seccomp's re-check of the filter inside secure_computing().",
+      "bypass": "A seccomp filter returns SECCOMP_RET_TRACE. While the task is stopped for the seccomp event, the tracer changes x0 with PTRACE_SETREGS/SETREGSET (gpr_set). Seccomp then re-runs the filter, which reads the first argument through syscall_get_arguments(), i.e. from orig_x0, which still holds the old value. The filter approves the old argument, but the syscall runs with the tracer-modified x0. This gets an unchecked first argument past seccomp. The first patch's sync after secure_computing() comes too late to affect the filter.",
+      "fixed_by": "arch/arm64/kernel/ptrace.c: adds update_syscall_orig_x0_after_ptrace(target) and calls it from gpr_set(), so orig_x0 is updated to x0 as soon as the tracer writes the registers in any syscall-entry ptrace stop, including the seccomp trace stop. It skips NO_SYSCALL, compat tasks and syscall-exit stops. It is also called from system_call_set(), so orig_x0 is re-synced if the syscall number changes away from NO_SYSCALL. The seccomp re-check therefore sees the argument the syscall will actually be dispatched with."
+    }
+  ]
+}

@@ -1,0 +1,731 @@
+The following is a fix for a CRLF injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/codec-http/src/main/java/io/netty/handler/codec/http/DefaultFullHttpRequest.java b/codec-http/src/main/java/io/netty/handler/codec/http/DefaultFullHttpRequest.java
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/DefaultFullHttpRequest.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/DefaultFullHttpRequest.java
+@@ -92,7 +92,15 @@ public DefaultFullHttpRequest(HttpVersion httpVersion, HttpMethod method, String
+      */
+     public DefaultFullHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri,
+             ByteBuf content, HttpHeaders headers, HttpHeaders trailingHeader) {
+-        super(httpVersion, method, uri, headers);
++        this(httpVersion, method, uri, content, headers, trailingHeader, true);
++    }
++
++    /**
++     * Create a full HTTP response with the given HTTP version, method, URI, contents, and header and trailer objects.
++     */
++    public DefaultFullHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri,
++            ByteBuf content, HttpHeaders headers, HttpHeaders trailingHeader, boolean validateRequestLine) {
++        super(httpVersion, method, uri, headers, validateRequestLine);
+         this.content = checkNotNull(content, "content");
+         this.trailingHeader = checkNotNull(trailingHeader, "trailingHeader");
+     }
+diff --git a/codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java b/codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java
+@@ -75,9 +75,25 @@ public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri
+      * @param headers           the Headers for this Request
+      */
+     public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri, HttpHeaders headers) {
++        this(httpVersion, method, uri, headers, true);
++    }
++
++    /**
++     * Creates a new instance.
++     *
++     * @param httpVersion       the HTTP version of the request
++     * @param method            the HTTP method of the request
++     * @param uri               the URI or path of the request
++     * @param headers           the Headers for this Request
++     */
++    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri, HttpHeaders headers,
++                              boolean validateRequestLine) {
+         super(httpVersion, headers);
+         this.method = checkNotNull(method, "method");
+         this.uri = checkNotNull(uri, "uri");
++        if (validateRequestLine) {
++            HttpUtil.validateRequestLineTokens(httpVersion, method, uri);
++        }
+     }
+ 
+     @Override
+diff --git a/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java b/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java
+--- a/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java
++++ b/codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java
+@@ -40,12 +40,13 @@ public final class HttpUtil {
+     private static final AsciiString CHARSET_EQUALS = AsciiString.of(HttpHeaderValues.CHARSET + "=");
+     private static final AsciiString SEMICOLON = AsciiString.cached(";");
+     private static final String COMMA_STRING = String.valueOf(COMMA);
++    private static final long ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK = 1L << '\n' | 1L << '\r' | 1L << ' ';
+ 
+     private HttpUtil() { }
+ 
+     /**
+      * Determine if a uri is in origin-form according to
+-     * <a href="https://tools.ietf.org/html/rfc7230#section-5.3">rfc7230, 5.3</a>.
++     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.1">RFC 9112, 3.2.1</a>.
+      */
+     public static boolean isOriginForm(URI uri) {
+         return isOriginForm(uri.toString());
+@@ -53,7 +54,7 @@ public static boolean isOriginForm(URI uri) {
+ 
+     /**
+      * Determine if a string uri is in origin-form according to
+-     * <a href="https://tools.ietf.org/html/rfc7230#section-5.3">rfc7230, 5.3</a>.
++     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.1">RFC 9112, 3.2.1</a>.
+      */
+     public static boolean isOriginForm(String uri) {
+         return uri.startsWith("/");
+@@ -61,7 +62,7 @@ public static boolean isOriginForm(String uri) {
+ 
+     /**
+      * Determine if a uri is in asterisk-form according to
+-     * <a href="https://tools.ietf.org/html/rfc7230#section-5.3">rfc7230, 5.3</a>.
++     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.4">RFC 9112, 3.2.4</a>.
+      */
+     public static boolean isAsteriskForm(URI uri) {
+         return isAsteriskForm(uri.toString());
+@@ -69,12 +70,62 @@ public static boolean isAsteriskForm(URI uri) {
+ 
+     /**
+      * Determine if a string uri is in asterisk-form according to
+-     * <a href="https://tools.ietf.org/html/rfc7230#section-5.3">rfc7230, 5.3</a>.
++     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.4">RFC 9112, 3.2.4</a>.
+      */
+     public static boolean isAsteriskForm(String uri) {
+         return "*".equals(uri);
+     }
+ 
++    static void validateRequestLineTokens(HttpVersion httpVersion, HttpMethod method, String uri) {
++        // The HttpVersion class does its own validation, and it's not possible for subclasses to circumvent it.
++        // The HttpMethod class does its own validation, but subclasses might circumvent it.
++        if (method.getClass() != HttpMethod.class) {
++            if (!isEncodingSafeStartLineToken(method.asciiName())) {
++                throw new IllegalArgumentException(
++                        "The HTTP method name contain illegal characters: " + method.asciiName());
++            }
++        }
++
++        if (!isEncodingSafeStartLineToken(uri)) {
++            throw new IllegalArgumentException("The URI contain illegal characters: " + uri);
++        }
++    }
++
++    /**
++     * Validate that the given request line token is safe for verbatim encoding to the network.
++     * This does not fully check that the token – HTTP method, version, or URI – is valid and formatted correctly.
++     * Only that the token does not contain characters that would break or
++     * desynchronize HTTP message parsing of the start line wherein the token would be included.
++     * <p>
++     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-request-line">RFC 9112, 3.</a>
++     *
++     * @param token The token to check.
++     * @return {@code true} if the token is safe to encode verbatim into the HTTP message output stream,
++     * otherwise {@code false}.
++     */
++    public static boolean isEncodingSafeStartLineToken(CharSequence token) {
++        int i = 0;
++        int lenBytes = token.length();
++        int modulo = lenBytes % 4;
++        int lenInts = modulo == 0 ? lenBytes : lenBytes - modulo;
++        for (; i < lenInts; i += 4) {
++            long chars = 1L << token.charAt(i) |
++                    1L << token.charAt(i + 1) |
++                    1L << token.charAt(i + 2) |
++                    1L << token.charAt(i + 3);
++            if ((chars & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
++                return false;
++            }
++        }
++        for (; i < lenBytes; i++) {
++            long ch = 1L << token.charAt(i);
++            if ((ch & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     /**
+      * Returns {@code true} if and only if the connection can remain open and
+      * thus 'kept alive'.  This methods respects the value of the.
+@@ -759,7 +810,7 @@ private static int validateCharSequenceToken(CharSequence token) {
+     //        .bits('-', '.', '_', '~') // Unreserved characters.
+     //        .bits('!', '#', '$', '%', '&', '\'', '*', '+', '^', '`', '|'); // Token special characters.
+ 
+-    //this constants calculated by the above code
++    // This constants calculated by the above code
+     private static final long TOKEN_CHARS_HIGH = 0x57ffffffc7fffffeL;
+     private static final long TOKEN_CHARS_LOW = 0x3ff6cfa00000000L;
+ 
+@@ -772,5 +823,4 @@ private static boolean isValidTokenChar(byte bit) {
+         }
+         return 0 != (TOKEN_CHARS_HIGH & 1L << bit - 64);
+     }
+-
+ }
+diff --git a/microbench/src/main/java/io/netty/microbench/http/HttpUtilBenchmark.java b/microbench/src/main/java/io/netty/microbench/http/HttpUtilBenchmark.java
+new file mode 100644
+--- /dev/null
++++ b/microbench/src/main/java/io/netty/microbench/http/HttpUtilBenchmark.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright 2025 The Netty Project
++ *
++ * The Netty Project licenses this file to you under the Apache License,
++ * version 2.0 (the "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at:
++ *
++ *   https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++ * License for the specific language governing permissions and limitations
++ * under the License.
++ */
++package io.netty.microbench.http;
++
++import io.netty.handler.codec.http.HttpUtil;
++import io.netty.microbench.util.AbstractMicrobenchmark;
++import org.openjdk.jmh.annotations.Benchmark;
++import org.openjdk.jmh.annotations.BenchmarkMode;
++import org.openjdk.jmh.annotations.Measurement;
++import org.openjdk.jmh.annotations.Mode;
++import org.openjdk.jmh.annotations.OutputTimeUnit;
++import org.openjdk.jmh.annotations.Warmup;
++
++import java.util.concurrent.TimeUnit;
++
++@OutputTimeUnit(TimeUnit.NANOSECONDS)
++@BenchmarkMode(Mode.AverageTime)
++@Warmup(iterations = 10, time = 1)
++@Measurement(iterations = 10, time = 1)
++public class HttpUtilBenchmark extends AbstractMicrobenchmark {
++    private static final String uri = "https://github.com/netty/netty/blob/893508ce62a7f90464f8e4bf2ac28ecc73ce6608/" +
++            "handler/src/main/java/io/netty/handler/ssl/util/BouncyCastleSelfSignedCertGenerator.java";
++
++    @Benchmark
++    public boolean checkIsEncodingSafeUri() {
++        return HttpUtil.isEncodingSafeStartLineToken(uri);
++    }
++}
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/DefaultFullHttpRequest.java:90-108 =====
+    /**
+     * Create a full HTTP response with the given HTTP version, method, URI, contents, and header and trailer objects.
+     */
+    public DefaultFullHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri,
+            ByteBuf content, HttpHeaders headers, HttpHeaders trailingHeader) {
+        this(httpVersion, method, uri, content, headers, trailingHeader, true);
+    }
+
+    /**
+     * Create a full HTTP response with the given HTTP version, method, URI, contents, and header and trailer objects.
+     */
+    public DefaultFullHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri,
+            ByteBuf content, HttpHeaders headers, HttpHeaders trailingHeader, boolean validateRequestLine) {
+        super(httpVersion, method, uri, headers, validateRequestLine);
+        this.content = checkNotNull(content, "content");
+        this.trailingHeader = checkNotNull(trailingHeader, "trailingHeader");
+    }
+
+    @Override
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java:30-140 =====
+     * Creates a new instance.
+     *
+     * @param httpVersion the HTTP version of the request
+     * @param method      the HTTP method of the request
+     * @param uri         the URI or path of the request
+     */
+    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri) {
+        this(httpVersion, method, uri, headersFactory().newHeaders());
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param httpVersion       the HTTP version of the request
+     * @param method            the HTTP method of the request
+     * @param uri               the URI or path of the request
+     * @param validateHeaders   validate the header names and values when adding them to the {@link HttpHeaders}
+     * @deprecated Prefer the {@link #DefaultHttpRequest(HttpVersion, HttpMethod, String)} constructor instead,
+     * to always have header validation enabled.
+     */
+    @Deprecated
+    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri, boolean validateHeaders) {
+        this(httpVersion, method, uri, headersFactory().withValidation(validateHeaders));
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param httpVersion       the HTTP version of the request
+     * @param method            the HTTP method of the request
+     * @param uri               the URI or path of the request
+     * @param headersFactory    the {@link HttpHeadersFactory} used to create the headers for this Request.
+     * The recommended default is {@link DefaultHttpHeadersFactory#headersFactory()}.
+     */
+    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri,
+                              HttpHeadersFactory headersFactory) {
+        this(httpVersion, method, uri, headersFactory.newHeaders());
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param httpVersion       the HTTP version of the request
+     * @param method            the HTTP method of the request
+     * @param uri               the URI or path of the request
+     * @param headers           the Headers for this Request
+     */
+    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri, HttpHeaders headers) {
+        this(httpVersion, method, uri, headers, true);
+    }
+
+    /**
+     * Creates a new instance.
+     *
+     * @param httpVersion       the HTTP version of the request
+     * @param method            the HTTP method of the request
+     * @param uri               the URI or path of the request
+     * @param headers           the Headers for this Request
+     */
+    public DefaultHttpRequest(HttpVersion httpVersion, HttpMethod method, String uri, HttpHeaders headers,
+                              boolean validateRequestLine) {
+        super(httpVersion, headers);
+        this.method = checkNotNull(method, "method");
+        this.uri = checkNotNull(uri, "uri");
+        if (validateRequestLine) {
+            HttpUtil.validateRequestLineTokens(httpVersion, method, uri);
+        }
+    }
+
+    @Override
+    @Deprecated
+    public HttpMethod getMethod() {
+        return method();
+    }
+
+    @Override
+    public HttpMethod method() {
+        return method;
+    }
+
+    @Override
+    @Deprecated
+    public String getUri() {
+        return uri();
+    }
+
+    @Override
+    public String uri() {
+        return uri;
+    }
+
+    @Override
+    public HttpRequest setMethod(HttpMethod method) {
+        this.method = checkNotNull(method, "method");
+        return this;
+    }
+
+    @Override
+    public HttpRequest setUri(String uri) {
+        this.uri = checkNotNull(uri, "uri");
+        return this;
+    }
+
+    @Override
+    public HttpRequest setProtocolVersion(HttpVersion version) {
+        super.setProtocolVersion(version);
+        return this;
+    }
+
+    @Override
+    public int hashCode() {
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectEncoder.java:156-207 =====
+    @Override
+    @SuppressWarnings("ConditionCoveredByFurtherCondition")
+    protected void encode(ChannelHandlerContext ctx, Object msg, List<Object> out) throws Exception {
+        // fast-path for common idiom that doesn't require class-checks
+        if (msg == Unpooled.EMPTY_BUFFER) {
+            out.add(Unpooled.EMPTY_BUFFER);
+            return;
+        }
+        // The reason why we perform instanceof checks in this order,
+        // by duplicating some code and without relying on ReferenceCountUtil::release as a generic release
+        // mechanism, is https://bugs.openjdk.org/browse/JDK-8180450.
+        // https://github.com/netty/netty/issues/12708 contains more detail re how the previous version of this
+        // code was interacting with the JIT instanceof optimizations.
+        if (msg instanceof FullHttpMessage) {
+            encodeFullHttpMessage(ctx, msg, out);
+            return;
+        }
+        if (msg instanceof HttpMessage) {
+            final H m;
+            try {
+                m = (H) msg;
+            } catch (Exception rethrow) {
+                ReferenceCountUtil.release(msg);
+                throw rethrow;
+            }
+            if (m instanceof LastHttpContent) {
+                encodeHttpMessageLastContent(ctx, m, out);
+            } else if (m instanceof HttpContent) {
+                encodeHttpMessageNotLastContent(ctx, m, out);
+            } else {
+                encodeJustHttpMessage(ctx, m, out);
+            }
+        } else {
+            encodeNotHttpMessageContentTypes(ctx, msg, out);
+        }
+    }
+
+    private void encodeJustHttpMessage(ChannelHandlerContext ctx, H m, List<Object> out) throws Exception {
+        assert !(m instanceof HttpContent);
+        try {
+            if (state != ST_INIT) {
+                throwUnexpectedMessageTypeEx(m, state);
+            }
+            final ByteBuf buf = encodeInitHttpMessage(ctx, m);
+
+            assert checkContentState(state);
+
+            out.add(buf);
+        } finally {
+            ReferenceCountUtil.release(m);
+        }
+    }
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/HttpObjectEncoder.java:520-530 =====
+    private ByteBuf encodeInitHttpMessage(ChannelHandlerContext ctx, H m) throws Exception {
+        assert state == ST_INIT;
+
+        ByteBuf buf = ctx.alloc().buffer((int) headersEncodedSizeAccumulator);
+        // Encode the message.
+        encodeInitialLine(buf, m);
+        state = isContentAlwaysEmpty(m) ? ST_CONTENT_ALWAYS_EMPTY :
+                HttpUtil.isTransferEncodingChunked(m) ? ST_CONTENT_CHUNK : ST_CONTENT_NON_CHUNK;
+
+        sanitizeHeadersBeforeEncode(m, state == ST_CONTENT_ALWAYS_EMPTY);
+
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/HttpRequestEncoder.java:20-80 =====
+import io.netty.util.CharsetUtil;
+
+import static io.netty.handler.codec.http.HttpConstants.SP;
+
+/**
+ * Encodes an {@link HttpRequest} or an {@link HttpContent} into
+ * a {@link ByteBuf}.
+ */
+public class HttpRequestEncoder extends HttpObjectEncoder<HttpRequest> {
+    private static final char SLASH = '/';
+    private static final char QUESTION_MARK = '?';
+    private static final int SLASH_AND_SPACE_SHORT = (SLASH << 8) | SP;
+    private static final int SPACE_SLASH_AND_SPACE_MEDIUM = (SP << 16) | SLASH_AND_SPACE_SHORT;
+
+    @Override
+    public boolean acceptOutboundMessage(Object msg) throws Exception {
+        return super.acceptOutboundMessage(msg) && !(msg instanceof HttpResponse);
+    }
+
+    @Override
+    protected void encodeInitialLine(ByteBuf buf, HttpRequest request) throws Exception {
+        ByteBufUtil.copy(request.method().asciiName(), buf);
+
+        String uri = request.uri();
+
+        if (uri.isEmpty()) {
+            // Add " / " as absolute path if uri is not present.
+            // See https://tools.ietf.org/html/rfc2616#section-5.1.2
+            ByteBufUtil.writeMediumBE(buf, SPACE_SLASH_AND_SPACE_MEDIUM);
+        } else {
+            CharSequence uriCharSequence = uri;
+            boolean needSlash = false;
+            int start = uri.indexOf("://");
+            if (start != -1 && uri.charAt(0) != SLASH) {
+                start += 3;
+                // Correctly handle query params.
+                // See https://github.com/netty/netty/issues/2732
+                int index = uri.indexOf(QUESTION_MARK, start);
+                if (index == -1) {
+                    if (uri.lastIndexOf(SLASH) < start) {
+                        needSlash = true;
+                    }
+                } else {
+                    if (uri.lastIndexOf(SLASH, index) < start) {
+                        uriCharSequence = new StringBuilder(uri).insert(index, SLASH);
+                    }
+                }
+            }
+            buf.writeByte(SP).writeCharSequence(uriCharSequence, CharsetUtil.UTF_8);
+            if (needSlash) {
+                // write "/ " after uri
+                ByteBufUtil.writeShortBE(buf, SLASH_AND_SPACE_SHORT);
+            } else {
+                buf.writeByte(SP);
+            }
+        }
+
+        request.protocolVersion().encode(buf);
+        ByteBufUtil.writeShortBE(buf, CRLF_SHORT);
+    }
+}
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java:35-135 =====
+/**
+ * Utility methods useful in the HTTP context.
+ */
+public final class HttpUtil {
+
+    private static final AsciiString CHARSET_EQUALS = AsciiString.of(HttpHeaderValues.CHARSET + "=");
+    private static final AsciiString SEMICOLON = AsciiString.cached(";");
+    private static final String COMMA_STRING = String.valueOf(COMMA);
+    private static final long ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK = 1L << '\n' | 1L << '\r' | 1L << ' ';
+
+    private HttpUtil() { }
+
+    /**
+     * Determine if a uri is in origin-form according to
+     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.1">RFC 9112, 3.2.1</a>.
+     */
+    public static boolean isOriginForm(URI uri) {
+        return isOriginForm(uri.toString());
+    }
+
+    /**
+     * Determine if a string uri is in origin-form according to
+     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.1">RFC 9112, 3.2.1</a>.
+     */
+    public static boolean isOriginForm(String uri) {
+        return uri.startsWith("/");
+    }
+
+    /**
+     * Determine if a uri is in asterisk-form according to
+     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.4">RFC 9112, 3.2.4</a>.
+     */
+    public static boolean isAsteriskForm(URI uri) {
+        return isAsteriskForm(uri.toString());
+    }
+
+    /**
+     * Determine if a string uri is in asterisk-form according to
+     * <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-3.2.4">RFC 9112, 3.2.4</a>.
+     */
+    public static boolean isAsteriskForm(String uri) {
+        return "*".equals(uri);
+    }
+
+    static void validateRequestLineTokens(HttpVersion httpVersion, HttpMethod method, String uri) {
+        // The HttpVersion class does its own validation, and it's not possible for subclasses to circumvent it.
+        // The HttpMethod class does its own validation, but subclasses might circumvent it.
+        if (method.getClass() != HttpMethod.class) {
+            if (!isEncodingSafeStartLineToken(method.asciiName())) {
+                throw new IllegalArgumentException(
+                        "The HTTP method name contain illegal characters: " + method.asciiName());
+            }
+        }
+
+        if (!isEncodingSafeStartLineToken(uri)) {
+            throw new IllegalArgumentException("The URI contain illegal characters: " + uri);
+        }
+    }
+
+    /**
+     * Validate that the given request line token is safe for verbatim encoding to the network.
+     * This does not fully check that the token – HTTP method, version, or URI – is valid and formatted correctly.
+     * Only that the token does not contain characters that would break or
+     * desynchronize HTTP message parsing of the start line wherein the token would be included.
+     * <p>
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-request-line">RFC 9112, 3.</a>
+     *
+     * @param token The token to check.
+     * @return {@code true} if the token is safe to encode verbatim into the HTTP message output stream,
+     * otherwise {@code false}.
+     */
+    public static boolean isEncodingSafeStartLineToken(CharSequence token) {
+        int i = 0;
+        int lenBytes = token.length();
+        int modulo = lenBytes % 4;
+        int lenInts = modulo == 0 ? lenBytes : lenBytes - modulo;
+        for (; i < lenInts; i += 4) {
+            long chars = 1L << token.charAt(i) |
+                    1L << token.charAt(i + 1) |
+                    1L << token.charAt(i + 2) |
+                    1L << token.charAt(i + 3);
+            if ((chars & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
+                return false;
+            }
+        }
+        for (; i < lenBytes; i++) {
+            long ch = 1L << token.charAt(i);
+            if ((ch & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Returns {@code true} if and only if the connection can remain open and
+     * thus 'kept alive'.  This methods respects the value of the.
+     *
+     * {@code "Connection"} header first and then the return value of
+     * {@link HttpVersion#isKeepAliveDefault()}.
+     */
+
+===== codec-http/src/main/java/io/netty/handler/codec/http/HttpUtil.java:720-826 =====
+    /**
+     * Validate that a {@link CharSequence} contain onlu valid
+     * <a href="https://tools.ietf.org/html/rfc7230#section-3.2.6">token</a> characters.
+     *
+     * @param token the character sequence to validate.
+     */
+    private static int validateCharSequenceToken(CharSequence token) {
+        for (int i = 0, len = token.length(); i < len; i++) {
+            byte value = (byte) token.charAt(i);
+            if (!isValidTokenChar(value)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // HEADER
+    // header-field   = field-name ":" OWS field-value OWS
+    //
+    // field-name     = token
+    // token          = 1*tchar
+    //
+    // tchar          = "!" / "#" / "$" / "%" / "&" / "'" / "*"
+    //                    / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~"
+    //                    / DIGIT / ALPHA
+    //                    ; any VCHAR, except delimiters.
+    //  Delimiters are chosen
+    //   from the set of US-ASCII visual characters not allowed in a token
+    //   (DQUOTE and "(),/:;<=>?@[\]{}")
+    //
+    // COOKIE
+    // cookie-pair       = cookie-name "=" cookie-value
+    // cookie-name       = token
+    // token          = 1*<any CHAR except CTLs or separators>
+    // CTL = <any US-ASCII control character
+    //       (octets 0 - 31) and DEL (127)>
+    // separators     = "(" | ")" | "<" | ">" | "@"
+    //                      | "," | ";" | ":" | "\" | <">
+    //                      | "/" | "[" | "]" | "?" | "="
+    //                      | "{" | "}" | SP | HT
+    //
+    // field-name's token is equivalent to cookie-name's token, we can reuse the tchar mask for both:
+
+    //    private static final class BitSet128 {
+    //        private long high;
+    //        private long low;
+    //
+    //        BitSet128 range(char fromInc, char toInc) {
+    //            for (int bit = fromInc; bit <= toInc; bit++) {
+    //                if (bit < 64) {
+    //                    low |= 1L << bit;
+    //                } else {
+    //                    high |= 1L << bit - 64;
+    //                }
+    //            }
+    //            return this;
+    //        }
+    //
+    //        BitSet128 bits(char... bits) {
+    //            for (char bit : bits) {
+    //                if (bit < 64) {
+    //                    low |= 1L << bit;
+    //                } else {
+    //                    high |= 1L << bit - 64;
+    //                }
+    //            }
+    //            return this;
+    //        }
+    //
+    //        long high() {
+    //            return high;
+    //        }
+    //
+    //        long low() {
+    //            return low;
+    //        }
+    //
+    //        static boolean contains(byte bit, long high, long low) {
+    //            if (bit < 0) {
+    //                return false;
+    //            }
+    //            if (bit < 64) {
+    //                return 0 != (low & 1L << bit);
+    //            }
+    //            return 0 != (high & 1L << bit - 64);
+    //        }
+    //    }
+
+    // BitSet128 tokenChars = new BitSet128()
+    //        .range('0', '9').range('a', 'z').range('A', 'Z') // Alphanumeric.
+    //        .bits('-', '.', '_', '~') // Unreserved characters.
+    //        .bits('!', '#', '$', '%', '&', '\'', '*', '+', '^', '`', '|'); // Token special characters.
+
+    // This constants calculated by the above code
+    private static final long TOKEN_CHARS_HIGH = 0x57ffffffc7fffffeL;
+    private static final long TOKEN_CHARS_LOW = 0x3ff6cfa00000000L;
+
+    private static boolean isValidTokenChar(byte bit) {
+        if (bit < 0) {
+            return false;
+        }
+        if (bit < 64) {
+            return 0 != (TOKEN_CHARS_LOW & 1L << bit);
+        }
+        return 0 != (TOKEN_CHARS_HIGH & 1L << bit - 64);
+    }
+}
+
+===== microbench/src/main/java/io/netty/microbench/http/HttpUtilBenchmark.java:1-41 =====
+/*
+ * Copyright 2025 The Netty Project
+ *
+ * The Netty Project licenses this file to you under the Apache License,
+ * version 2.0 (the "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ */
+package io.netty.microbench.http;
+
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.microbench.util.AbstractMicrobenchmark;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Warmup;
+
+import java.util.concurrent.TimeUnit;
+
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@BenchmarkMode(Mode.AverageTime)
+@Warmup(iterations = 10, time = 1)
+@Measurement(iterations = 10, time = 1)
+public class HttpUtilBenchmark extends AbstractMicrobenchmark {
+    private static final String uri = "https://github.com/netty/netty/blob/893508ce62a7f90464f8e4bf2ac28ecc73ce6608/" +
+            "handler/src/main/java/io/netty/handler/ssl/util/BouncyCastleSelfSignedCertGenerator.java";
+
+    @Benchmark
+    public boolean checkIsEncodingSafeUri() {
+        return HttpUtil.isEncodingSafeStartLineToken(uri);
+    }
+}

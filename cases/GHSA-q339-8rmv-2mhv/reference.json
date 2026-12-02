@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-q339-8rmv-2mhv",
+  "summary": "The first patch set the @_init guard in initialize and checked it only in ERB#result (run goes through result). def_method also runs eval on @src but had no check. def_module and def_class delegate to def_method, so the second patch's single check in def_method closes all three paths.",
+  "bypass_reasons": [
+    {
+      "check": "lib/erb.rb, ERB#def_method (also reached through ERB#def_module and ERB#def_class). After the first patch it had no @_init check, which only ERB#result performs.",
+      "bypass": "An ERB object built without initialize, through Marshal.load or ERB.allocate, has an @src controlled by the attacker and an @_init that is missing or wrong. ERB#result raises 'not initialized', but def_module and def_class can be called with no arguments. A gadget that can only call zero-argument methods, such as ActiveSupport's DeprecatedInstanceVariableProxy method_missing on #hash during Hash rebuild in Marshal.load, can call either one. Both forward to def_method, which wraps @src as \"def erb\\n...\\nend\" and evals it with module_eval. If @src = \"end\\nsystem('id')\\ndef x\", the first 'end' closes the method early, so system('id') runs during the eval. This gives arbitrary code execution even though the @_init guard exists.",
+      "fixed_by": "The second patch adds `unless @_init.equal?(self.class.singleton_class); raise ArgumentError, \"not initialized\"; end` at the top of ERB#def_method in lib/erb.rb. def_module and def_class both call def_method, so all three paths now refuse objects that did not go through ERB#initialize."
+    }
+  ]
+}

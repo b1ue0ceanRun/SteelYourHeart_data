@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-fwjq-xwfj-gv75",
+  "summary": "The first patch now builds the visibility guard for every call, but after resolving the target it only checks visibility when the target came from a sessionId, or when the call is sandboxed and the key has no \"agent:\" prefix. An unsandboxed call that passes a key without the \"agent:\" prefix still skips the check. The second patch runs the visibility check on every call. The second gap below (requester identity) is inferred from the one-line diff only; the surrounding code that computes effectiveRequesterKey was not in the material.",
+  "bypass_reasons": [
+    {
+      "check": "src/agents/tools/session-status-tool.ts, createSessionStatusTool execute: the visibility check after the session entry is resolved. After the first patch it runs only when `resolvedTargetViaSessionId || (opts?.sandboxed === true && !isExplicitAgentKey)`.",
+      "bypass": "An unsandboxed caller, with tools.sessions.visibility set to e.g. \"self\" or \"tree\", passes a sessionKey that does not start with \"agent:\" (an alias, a legacy bare key or another raw store key). The key resolves straight from the requester's store through resolveSessionEntry, without going through the sessionId path. The early check only covers \"agent:\" keys, and the post-resolution check is skipped because the call is not sandboxed and resolvedTargetViaSessionId is false. The call then reaches the status card for a session the policy hides, including its model, usage, queue and token data. Passing the `model` parameter also writes a model override to that session's store entry.",
+      "fixed_by": "The second patch removes the condition so visibilityGuard.check always runs on the resolved target. The only special case is a lookup that was not resolved through a sessionId and either is \"current\" or resolves to exactly the key typed in; that is checked as the requester's own key. Every other target goes through normalizeVisibilityTargetSessionKey(resolved.key, agentId) and is denied if the guard does not allow it."
+    },
+    {
+      "check": "src/agents/tools/session-status-tool.ts, createSessionStatusTool: the requester identity given to the visibility guard. The first patch sets `visibilityRequesterKey = effectiveRequesterKey.trim()`.",
+      "bypass": "Inferred from the diff only. The guard measures \"self\" and \"tree\" from effectiveRequesterKey, which may be a derived or internal requester key rather than the calling agent's actual session key (opts.agentSessionKey). If they differ, the visibility tree is anchored on the wrong session, for example the main session instead of the caller's own session. Status lookups on sessions outside the caller's real tree could then pass the guard in the unsandboxed path that the first patch added.",
+      "fixed_by": "The second patch computes visibilityRequesterKey from `(opts?.agentSessionKey ?? effectiveRequesterKey).trim()`, so visibility is evaluated against the calling session's own key."
+    }
+  ]
+}

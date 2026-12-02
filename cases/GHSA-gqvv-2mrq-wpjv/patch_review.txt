@@ -1,0 +1,515 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/helper/ssg/ssg.ts b/src/helper/ssg/ssg.ts
+--- a/src/helper/ssg/ssg.ts
++++ b/src/helper/ssg/ssg.ts
+@@ -6,7 +6,13 @@
+ import type { AddedSSGDataRequest, SSGParams } from './middleware'
+ import { SSG_CONTEXT, X_HONO_DISABLE_SSG_HEADER_KEY } from './middleware'
+ import { defaultPlugin } from './plugins'
+-import { dirname, filterStaticGenerateRoutes, isDynamicRoute, joinPaths } from './utils'
++import {
++  dirname,
++  ensureWithinOutDir,
++  filterStaticGenerateRoutes,
++  isDynamicRoute,
++  joinPaths,
++} from './utils'
+ 
+ const DEFAULT_CONCURRENCY = 2 // default concurrency for ssg
+ 
+@@ -49,17 +55,20 @@ const generateFilePath = (
+ ): string => {
+   const extension = determineExtension(mimeType, extensionMap)
+ 
++  let filePath: string
+   if (routePath.endsWith(`.${extension}`)) {
+-    return joinPaths(outDir, routePath)
++    filePath = joinPaths(outDir, routePath)
++  } else if (routePath === '/') {
++    filePath = joinPaths(outDir, `index.${extension}`)
++  } else if (routePath.endsWith('/')) {
++    filePath = joinPaths(outDir, routePath, `index.${extension}`)
++  } else {
++    filePath = joinPaths(outDir, `${routePath}.${extension}`)
+   }
+ 
+-  if (routePath === '/') {
+-    return joinPaths(outDir, `index.${extension}`)
+-  }
+-  if (routePath.endsWith('/')) {
+-    return joinPaths(outDir, routePath, `index.${extension}`)
+-  }
+-  return joinPaths(outDir, `${routePath}.${extension}`)
++  ensureWithinOutDir(outDir, filePath)
++
++  return filePath
+ }
+ 
+ const parseResponseContent = async (response: Response): Promise<string | ArrayBuffer> => {
+diff --git a/src/helper/ssg/utils.ts b/src/helper/ssg/utils.ts
+--- a/src/helper/ssg/utils.ts
++++ b/src/helper/ssg/utils.ts
+@@ -73,3 +73,15 @@ interface FilterStaticGenerateRouteData {
+ export const isDynamicRoute = (path: string): boolean => {
+   return path.split('/').some((segment) => segment.startsWith(':') || segment.includes('*'))
+ }
++
++export const ensureWithinOutDir = (outDir: string, filePath: string): void => {
++  const normalizedOutDir = joinPaths('/', outDir)
++  const normalizedFilePath = joinPaths('/', filePath)
++
++  if (
++    normalizedFilePath !== normalizedOutDir &&
++    !normalizedFilePath.startsWith(`${normalizedOutDir}/`)
++  ) {
++    throw new Error(`Path traversal detected: "${filePath}" is outside the output directory`)
++  }
++}
+
+===== src/client/utils.ts:18-24 =====
+export const replaceUrlParam = (urlString: string, params: Record<string, string | undefined>) => {
+  for (const [k, v] of Object.entries(params)) {
+    const reg = new RegExp('/:' + k + '(?:{[^/]+})?\\??')
+    urlString = urlString.replace(reg, v ? `/${v}` : '')
+  }
+  return urlString
+}
+
+===== src/helper/ssg/ssg.ts:1-33 =====
+import { replaceUrlParam } from '../../client/utils'
+import type { Hono } from '../../hono'
+import type { Env, Schema } from '../../types'
+import { createPool } from '../../utils/concurrent'
+import { getExtension } from '../../utils/mime'
+import type { AddedSSGDataRequest, SSGParams } from './middleware'
+import { SSG_CONTEXT, X_HONO_DISABLE_SSG_HEADER_KEY } from './middleware'
+import { defaultPlugin } from './plugins'
+import {
+  dirname,
+  ensureWithinOutDir,
+  filterStaticGenerateRoutes,
+  isDynamicRoute,
+  joinPaths,
+} from './utils'
+
+const DEFAULT_CONCURRENCY = 2 // default concurrency for ssg
+
+// 'default_content_type' is designed according to Bun's performance optimization,
+//  which omits Content-Type by default for text responses.
+//  This is based on benchmarks showing performance gains without Content-Type.
+//  In Hono, using `c.text()` without a Content-Type implicitly assumes 'text/plain; charset=UTF-8'.
+//  This approach maintains performance consistency across different environments.
+//  For details, see GitHub issues: oven-sh/bun#8530 and https://github.com/honojs/hono/issues/2284.
+const DEFAULT_CONTENT_TYPE = 'text/plain'
+
+export const DEFAULT_OUTPUT_DIR = './static'
+
+/**
+ * @experimental
+ * `FileSystemModule` is an experimental feature.
+ * The API might be changed.
+ */
+
+===== src/helper/ssg/ssg.ts:50-74 =====
+const generateFilePath = (
+  routePath: string,
+  outDir: string,
+  mimeType: string,
+  extensionMap?: Record<string, string>
+): string => {
+  const extension = determineExtension(mimeType, extensionMap)
+
+  let filePath: string
+  if (routePath.endsWith(`.${extension}`)) {
+    filePath = joinPaths(outDir, routePath)
+  } else if (routePath === '/') {
+    filePath = joinPaths(outDir, `index.${extension}`)
+  } else if (routePath.endsWith('/')) {
+    filePath = joinPaths(outDir, routePath, `index.${extension}`)
+  } else {
+    filePath = joinPaths(outDir, `${routePath}.${extension}`)
+  }
+
+  ensureWithinOutDir(outDir, filePath)
+
+  return filePath
+}
+
+const parseResponseContent = async (response: Response): Promise<string | ArrayBuffer> => {
+
+===== src/helper/ssg/ssg.ts:116-156 =====
+export const combineBeforeRequestHooks = (
+  hooks: BeforeRequestHook | BeforeRequestHook[]
+): BeforeRequestHook => {
+  if (!Array.isArray(hooks)) {
+    return hooks
+  }
+  return async (req: Request): Promise<Request | false> => {
+    let currentReq = req
+    for (const hook of hooks) {
+      const result = await hook(currentReq)
+      if (result === false) {
+        return false
+      }
+      if (result instanceof Request) {
+        currentReq = result
+      }
+    }
+    return currentReq
+  }
+}
+
+export const combineAfterResponseHooks = (
+  hooks: AfterResponseHook | AfterResponseHook[]
+): AfterResponseHook => {
+  if (!Array.isArray(hooks)) {
+    return hooks
+  }
+  return async (res: Response): Promise<Response | false> => {
+    let currentRes = res
+    for (const hook of hooks) {
+      const result = await hook(currentRes)
+      if (result === false) {
+        return false
+      }
+      if (result instanceof Response) {
+        currentRes = result
+      }
+    }
+    return currentRes
+  }
+}
+
+===== src/helper/ssg/ssg.ts:203-305 =====
+export const fetchRoutesContent = function* <
+  E extends Env = Env,
+  S extends Schema = {},
+  BasePath extends string = '/',
+>(
+  app: Hono<E, S, BasePath>,
+  beforeRequestHook?: BeforeRequestHook,
+  afterResponseHook?: AfterResponseHook,
+  concurrency?: number
+): Generator<
+  Promise<
+    | Generator<
+        Promise<{ routePath: string; mimeType: string; content: string | ArrayBuffer } | undefined>
+      >
+    | undefined
+  >
+> {
+  const baseURL = 'http://localhost'
+  const pool = createPool({ concurrency })
+
+  for (const route of filterStaticGenerateRoutes(app)) {
+    // GET Route Info
+    const thisRouteBaseURL = new URL(route.path, baseURL).toString()
+
+    let forGetInfoURLRequest = new Request(thisRouteBaseURL) as AddedSSGDataRequest
+
+    // eslint-disable-next-line no-async-promise-executor
+    yield new Promise(async (resolveGetInfo, rejectGetInfo) => {
+      try {
+        if (beforeRequestHook) {
+          const maybeRequest = await beforeRequestHook(forGetInfoURLRequest)
+          if (!maybeRequest) {
+            resolveGetInfo(undefined)
+            return
+          }
+          forGetInfoURLRequest = maybeRequest as unknown as AddedSSGDataRequest
+        }
+
+        await pool.run(() => app.fetch(forGetInfoURLRequest, { [SSG_CONTEXT]: true }))
+
+        if (!forGetInfoURLRequest.ssgParams) {
+          if (isDynamicRoute(route.path)) {
+            resolveGetInfo(undefined)
+            return
+          }
+          forGetInfoURLRequest.ssgParams = [{}]
+        }
+
+        const requestInit = {
+          method: forGetInfoURLRequest.method,
+          headers: forGetInfoURLRequest.headers,
+        }
+
+        resolveGetInfo(
+          (function* () {
+            for (const param of forGetInfoURLRequest.ssgParams as SSGParams) {
+              // eslint-disable-next-line no-async-promise-executor
+              yield new Promise(async (resolveReq, rejectReq) => {
+                try {
+                  const replacedUrlParam = replaceUrlParam(route.path, param)
+                  let response = await pool.run(() =>
+                    app.request(replacedUrlParam, requestInit, {
+                      [SSG_CONTEXT]: true,
+                    })
+                  )
+                  if (response.headers.get(X_HONO_DISABLE_SSG_HEADER_KEY)) {
+                    resolveReq(undefined)
+                    return
+                  }
+                  if (afterResponseHook) {
+                    const maybeResponse = await afterResponseHook(response)
+                    if (!maybeResponse) {
+                      resolveReq(undefined)
+                      return
+                    }
+                    response = maybeResponse
+                  }
+                  const mimeType =
+                    response.headers.get('Content-Type')?.split(';')[0] || DEFAULT_CONTENT_TYPE
+                  const content = await parseResponseContent(response)
+                  resolveReq({
+                    routePath: replacedUrlParam,
+                    mimeType,
+                    content,
+                  })
+                } catch (error) {
+                  rejectReq(error)
+                }
+              })
+            }
+          })()
+        )
+      } catch (error) {
+        rejectGetInfo(error)
+      }
+    })
+  }
+}
+
+/**
+ * @experimental
+ * `saveContentToFile` is an experimental feature.
+ * The API might be changed.
+
+===== src/helper/ssg/ssg.ts:308-331 =====
+export const saveContentToFile = async (
+  data: Promise<{ routePath: string; content: string | ArrayBuffer; mimeType: string } | undefined>,
+  fsModule: FileSystemModule,
+  outDir: string,
+  extensionMap?: Record<string, string>
+): Promise<string | undefined> => {
+  const awaitedData = await data
+  if (!awaitedData) {
+    return
+  }
+  const { routePath, content, mimeType } = awaitedData
+  const filePath = generateFilePath(routePath, outDir, mimeType, extensionMap)
+  const dirPath = dirname(filePath)
+
+  if (!createdDirs.has(dirPath)) {
+    await fsModule.mkdir(dirPath, { recursive: true })
+    createdDirs.add(dirPath)
+  }
+  if (typeof content === 'string') {
+    await fsModule.writeFile(filePath, content)
+  } else if (content instanceof ArrayBuffer) {
+    await fsModule.writeFile(filePath, new Uint8Array(content))
+  }
+  return filePath
+
+===== src/helper/ssg/ssg.ts:366-447 =====
+export const toSSG: ToSSGInterface = async (app, fs, options) => {
+  let result: ToSSGResult | undefined
+  const getInfoPromises: Promise<unknown>[] = []
+  const savePromises: Promise<string | undefined>[] = []
+  const plugins = options?.plugins || [defaultPlugin()]
+  const beforeRequestHooks: BeforeRequestHook[] = []
+  const afterResponseHooks: AfterResponseHook[] = []
+  const afterGenerateHooks: AfterGenerateHook[] = []
+  if (options?.beforeRequestHook) {
+    beforeRequestHooks.push(
+      ...(Array.isArray(options.beforeRequestHook)
+        ? options.beforeRequestHook
+        : [options.beforeRequestHook])
+    )
+  }
+  if (options?.afterResponseHook) {
+    afterResponseHooks.push(
+      ...(Array.isArray(options.afterResponseHook)
+        ? options.afterResponseHook
+        : [options.afterResponseHook])
+    )
+  }
+  if (options?.afterGenerateHook) {
+    afterGenerateHooks.push(
+      ...(Array.isArray(options.afterGenerateHook)
+        ? options.afterGenerateHook
+        : [options.afterGenerateHook])
+    )
+  }
+  for (const plugin of plugins) {
+    if (plugin.beforeRequestHook) {
+      beforeRequestHooks.push(
+        ...(Array.isArray(plugin.beforeRequestHook)
+          ? plugin.beforeRequestHook
+          : [plugin.beforeRequestHook])
+      )
+    }
+    if (plugin.afterResponseHook) {
+      afterResponseHooks.push(
+        ...(Array.isArray(plugin.afterResponseHook)
+          ? plugin.afterResponseHook
+          : [plugin.afterResponseHook])
+      )
+    }
+    if (plugin.afterGenerateHook) {
+      afterGenerateHooks.push(
+        ...(Array.isArray(plugin.afterGenerateHook)
+          ? plugin.afterGenerateHook
+          : [plugin.afterGenerateHook])
+      )
+    }
+  }
+  try {
+    const outputDir = options?.dir ?? DEFAULT_OUTPUT_DIR
+    const concurrency = options?.concurrency ?? DEFAULT_CONCURRENCY
+
+    const combinedBeforeRequestHook = combineBeforeRequestHooks(
+      beforeRequestHooks.length > 0 ? beforeRequestHooks : [(req) => req]
+    )
+    const combinedAfterResponseHook = combineAfterResponseHooks(
+      afterResponseHooks.length > 0 ? afterResponseHooks : [(req) => req]
+    )
+    const getInfoGen = fetchRoutesContent(
+      app,
+      combinedBeforeRequestHook,
+      combinedAfterResponseHook,
+      concurrency
+    )
+    for (const getInfo of getInfoGen) {
+      getInfoPromises.push(
+        getInfo.then((getContentGen) => {
+          if (!getContentGen) {
+            return
+          }
+          for (const content of getContentGen) {
+            savePromises.push(
+              saveContentToFile(content, fs, outputDir, options?.extensionMap).catch((e) => e)
+            )
+          }
+        })
+      )
+    }
+
+===== src/helper/ssg/utils.ts:11-14 =====
+export const dirname = (path: string): string => {
+  const separatedPath = path.split(/[\/\\]/)
+  return separatedPath.slice(0, -1).join('/') // Windows supports slash path
+}
+
+===== src/helper/ssg/utils.ts:16-55 =====
+const normalizePath = (path: string): string => {
+  return path.replace(/(\\)/g, '/').replace(/\/$/g, '')
+}
+
+const handleParent = (resultPaths: string[], beforeParentFlag: boolean): void => {
+  if (resultPaths.length === 0 || beforeParentFlag) {
+    resultPaths.push('..')
+  } else {
+    resultPaths.pop()
+  }
+}
+
+const handleNonDot = (path: string, resultPaths: string[]): void => {
+  path = path.replace(/^\.(?!.)/, '')
+  if (path !== '') {
+    resultPaths.push(path)
+  }
+}
+
+const handleSegments = (paths: string[], resultPaths: string[]): void => {
+  let beforeParentFlag = false
+  for (const path of paths) {
+    // Handle `..`
+    if (path === '..') {
+      handleParent(resultPaths, beforeParentFlag)
+      beforeParentFlag = true
+    } else {
+      // Handle `.` or `abc`
+      handleNonDot(path, resultPaths)
+      beforeParentFlag = false
+    }
+  }
+}
+
+export const joinPaths = (...paths: string[]): string => {
+  paths = paths.map(normalizePath)
+  const resultPaths: string[] = []
+  handleSegments(paths.join('/').split('/'), resultPaths)
+  return (paths[0][0] === '/' ? '/' : '') + resultPaths.join('/')
+}
+
+===== src/helper/ssg/utils.ts:57-87 =====
+interface FilterStaticGenerateRouteData {
+  path: string
+}
+
+export const filterStaticGenerateRoutes = <E extends Env>(
+  hono: Hono<E>
+): FilterStaticGenerateRouteData[] => {
+  return hono.routes.reduce((acc, { method, handler, path }: RouterRoute) => {
+    const targetHandler = findTargetHandler(handler)
+    if (['GET', METHOD_NAME_ALL].includes(method) && !isMiddleware(targetHandler)) {
+      acc.push({ path })
+    }
+    return acc
+  }, [] as FilterStaticGenerateRouteData[])
+}
+
+export const isDynamicRoute = (path: string): boolean => {
+  return path.split('/').some((segment) => segment.startsWith(':') || segment.includes('*'))
+}
+
+export const ensureWithinOutDir = (outDir: string, filePath: string): void => {
+  const normalizedOutDir = joinPaths('/', outDir)
+  const normalizedFilePath = joinPaths('/', filePath)
+
+  if (
+    normalizedFilePath !== normalizedOutDir &&
+    !normalizedFilePath.startsWith(`${normalizedOutDir}/`)
+  ) {
+    throw new Error(`Path traversal detected: "${filePath}" is outside the output directory`)
+  }
+}
+
+===== src/hono-base.ts:126-141 =====
+  constructor(options: HonoOptions<E> = {}) {
+    // Implementation of app.get(...handlers[]) or app.get(path, ...handlers[])
+    const allMethods = [...METHODS, METHOD_NAME_ALL_LOWERCASE]
+    allMethods.forEach((method) => {
+      this[method] = (args1: string | H, ...args: H[]) => {
+        if (typeof args1 === 'string') {
+          this.#path = args1
+        } else {
+          this.#addRoute(method, this.#path, args1)
+        }
+        args.forEach((handler) => {
+          this.#addRoute(method, this.#path, handler)
+        })
+        return this as any
+      }
+    })
+
+===== src/hono-base.ts:385-391 =====
+  #addRoute(method: string, path: string, handler: H): void {
+    method = method.toUpperCase()
+    path = mergePath(this._basePath, path)
+    const r: RouterRoute = { basePath: this._basePath, path, method, handler }
+    this.router.add(method, path, [handler, r])
+    this.routes.push(r)
+  }
+
+===== src/utils/handler.ts:8-15 =====
+export const isMiddleware = (handler: Function) => handler.length > 1
+export const findTargetHandler = (handler: Function): Function => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (handler as any)[COMPOSED_HANDLER]
+    ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      findTargetHandler((handler as any)[COMPOSED_HANDLER])
+    : handler
+}

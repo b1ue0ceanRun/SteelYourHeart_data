@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-4hxc-9384-m385",
+  "summary": "The first patch split data and comment only on \"\\n\". It sanitized \"\\r\" only in the id and event fields. Browsers treat a bare \"\\r\" as a line break, so \"\\r\" in data or comment still lets an attacker inject SSE lines.",
+  "bypass_reasons": [
+    {
+      "check": "src/utils/internal/event-stream.ts, formatEventStreamMessage: data is split only on \"\\n\" (data.split(\"\\n\")) and is not sanitized for \"\\r\"",
+      "bypass": "Attacker-controlled data passed to EventStream.push() that contains a bare \"\\r\" (e.g. \"legit\\revent: evil\" or \"first\\r\\rdata: injected\") goes out as one \"data:\" line. Because the SSE parser treats \"\\r\" as a line terminator, the attacker can add event:/id:/data: lines or an empty line that ends the message. This allows event-type spoofing and splits one push() into several events the browser dispatches.",
+      "fixed_by": "src/utils/internal/event-stream.ts, formatEventStreamMessage: changed data.split(\"\\n\") to data.split(/\\r\\n|\\r|\\n/), so every SSE line terminator starts its own \"data:\" line."
+    },
+    {
+      "check": "src/utils/internal/event-stream.ts, formatEventStreamComment: comment is split only on \"\\n\"",
+      "bypass": "A comment passed to pushComment() that contains a bare \"\\r\" (e.g. \"x\\rdata: injected\") goes out as \": x\\rdata: injected\". The browser ends the comment at \"\\r\" and reads \"data: injected\" as a real field, so the attacker can inject a dispatched event through the comment path.",
+      "fixed_by": "src/utils/internal/event-stream.ts, formatEventStreamComment: changed .split(\"\\n\") to .split(/\\r\\n|\\r|\\n/), so every line gets its own \": \" comment prefix."
+    }
+  ]
+}

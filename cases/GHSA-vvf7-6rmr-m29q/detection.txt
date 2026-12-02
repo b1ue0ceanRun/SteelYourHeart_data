@@ -1,0 +1,513 @@
+Determine whether the following code contains an exploitable information disclosure vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== dgraph/cmd/alpha/run.go:1-40 =====
+/*
+ * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package alpha
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	_ "net/http/pprof" // http profiler
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/golang/glog"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/pkg/errors"
+	"github.com/spf13/cobra"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/zpages"
+	"golang.org/x/net/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	_ "google.golang.org/grpc/encoding/gzip" // grpc compression
+	"google.golang.org/grpc/health"
+	hapi "google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/dgraph-io/badger/v4"
+
+===== dgraph/cmd/alpha/run.go:168-180 =====
+
+	flag.String("security", worker.SecurityDefaults, z.NewSuperFlagHelp(worker.SecurityDefaults).
+		Head("Security options").
+		Flag("token",
+			"If set, all Admin requests to Dgraph will need to have this token. The token can be "+
+				"passed as follows: for HTTP requests, in the X-Dgraph-AuthToken header. For Grpc, "+
+				"in auth-token key in the context.").
+		Flag("whitelist",
+			"A comma separated list of IP addresses, IP ranges, CIDR blocks, or hostnames you wish "+
+				"to whitelist for performing admin actions (i.e., --security "+
+				`"whitelist=144.142.126.254,127.0.0.1:127.0.0.3,192.168.0.0/16,host.docker.`+
+				`internal").`).
+		String())
+
+===== dgraph/cmd/alpha/run.go:510-666 =====
+func setupServer(closer *z.Closer, enableMcp bool) {
+	go worker.RunServer(bindall) // For pb.communication.
+	laddr := "localhost"
+	if bindall {
+		laddr = "0.0.0.0"
+	}
+
+	tlsCfg, err := x.LoadServerTLSConfig(Alpha.Conf)
+	if err != nil {
+		log.Fatalf("Failed to setup TLS: %v\n", err)
+	}
+
+	httpListener, err := setupListener(laddr, httpPort())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	grpcListener, err := setupListener(laddr, grpcPort())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	baseMux := http.NewServeMux()
+	http.Handle("/", audit.AuditRequestHttp(baseMux))
+
+	http.HandleFunc("/login", loginHandler)
+	baseMux.HandleFunc("/query", queryHandler)
+	baseMux.HandleFunc("/query/", queryHandler)
+	baseMux.HandleFunc("/mutate", mutationHandler)
+	baseMux.HandleFunc("/mutate/", mutationHandler)
+	baseMux.HandleFunc("/commit", commitHandler)
+	baseMux.HandleFunc("/alter", alterHandler)
+	baseMux.HandleFunc("/health", healthCheck)
+	baseMux.HandleFunc("/state", stateHandler)
+	baseMux.HandleFunc("/debug/jemalloc", x.JemallocHandler)
+	http.DefaultServeMux.Handle("/debug/z", zpages.NewTracezHandler(zpages.NewSpanProcessor()))
+
+	// TODO: Figure out what this is for?
+	http.HandleFunc("/debug/store", storeStatsHandler)
+
+	introspection := x.Config.GraphQL.GetBool("introspection")
+
+	// Global Epoch is a lockless synchronization mechanism for graphql service.
+	// It's is just an atomic counter used by the graphql subscription to update its state.
+	// It's is used to detect the schema changes and server exit.
+	// It is also reported by /probe/graphql endpoint as the schemaUpdateCounter.
+
+	// Implementation for schema change:
+	// The global epoch is incremented when there is a schema change.
+	// Polling goroutine acquires the current epoch count as a local epoch.
+	// The local epoch count is checked against the global epoch,
+	// If there is change then we terminate the subscription.
+
+	// Implementation for server exit:
+	// The global epoch is set to maxUint64 while exiting the server.
+	// By using this information polling goroutine terminates the subscription.
+	globalEpoch := make(map[uint64]*uint64)
+	e := new(uint64)
+	atomic.StoreUint64(e, 0)
+	globalEpoch[x.RootNamespace] = e
+	var mainServer admin.IServeGraphQL
+	var gqlHealthStore *admin.GraphQLHealthStore
+	// Do not use := notation here because adminServer is a global variable.
+	mainServer, adminServer, gqlHealthStore = admin.NewServers(introspection,
+		globalEpoch, closer)
+	baseMux.HandleFunc("/graphql", func(w http.ResponseWriter, r *http.Request) {
+		namespace := x.ExtractNamespaceHTTP(r)
+		r.Header.Set("resolver", strconv.FormatUint(namespace, 10))
+		if err := admin.LazyLoadSchema(namespace); err != nil {
+			admin.WriteErrorResponse(w, r, err)
+			return
+		}
+		mainServer.HTTPHandler().ServeHTTP(w, r)
+	})
+
+	baseMux.Handle("/probe/graphql", graphqlProbeHandler(gqlHealthStore, globalEpoch))
+
+	baseMux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("resolver", "0")
+		// We don't need to load the schema for all the admin operations.
+		// Only a few like getUser, queryGroup require this. So, this can be optimized.
+		if err := admin.LazyLoadSchema(x.ExtractNamespaceHTTP(r)); err != nil {
+			admin.WriteErrorResponse(w, r, err)
+			return
+		}
+		allowedMethodsHandler(allowedMethods{
+			http.MethodGet:     true,
+			http.MethodPost:    true,
+			http.MethodOptions: true,
+		}, adminAuthHandler(adminServer.HTTPHandler())).ServeHTTP(w, r)
+	})
+	baseMux.Handle("/admin/", getAdminMux())
+
+	addr := fmt.Sprintf("%s:%d", laddr, httpPort())
+	glog.Infof("Bringing up GraphQL HTTP API at %s/graphql", addr)
+	glog.Infof("Bringing up GraphQL HTTP admin API at %s/admin", addr)
+
+	baseMux.Handle("/", http.HandlerFunc(homeHandler))
+	baseMux.Handle("/ui/keywords", http.HandlerFunc(keywordHandler))
+
+	// Initialize the servers.
+	x.ServerCloser.AddRunning(3)
+	go serveGRPC(grpcListener, tlsCfg, x.ServerCloser)
+
+	if enableMcp {
+		if err := setupMcp(baseMux, buildConnectionString(laddr, grpcPort()), "/mcp", false); err != nil {
+			log.Fatal(err)
+		}
+		if err := setupMcp(baseMux, buildConnectionString(laddr, grpcPort()), "/mcp-ro", true); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	// Block /debug/pprof/cmdline — importing net/http/pprof registers it on
+	// http.DefaultServeMux, but it exposes the full process command line which
+	// may include the admin token from --security "token=...".
+	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/debug/pprof/cmdline" {
+			http.NotFound(w, r)
+			return
+		}
+		http.DefaultServeMux.ServeHTTP(w, r)
+	})
+	go x.StartListenHttpAndHttps(httpListener, tlsCfg, x.ServerCloser, serverHandler)
+
+	go func() {
+		defer x.ServerCloser.Done()
+
+		<-x.ServerCloser.HasBeenClosed()
+		// TODO - Verify why do we do this and does it have to be done for all namespaces.
+		e = globalEpoch[x.RootNamespace]
+		atomic.StoreUint64(e, math.MaxUint64)
+
+		// Stops grpc/http servers; Already accepted connections are not closed.
+		if err := grpcListener.Close(); err != nil {
+			glog.Warningf("Error while closing gRPC listener: %s", err)
+		}
+		if err := httpListener.Close(); err != nil {
+			glog.Warningf("Error while closing HTTP listener: %s", err)
+		}
+	}()
+
+	glog.Infoln("gRPC server started.  Listening on port", grpcPort())
+	glog.Infoln("HTTP server started.  Listening on port", httpPort())
+
+	atomic.AddUint32(&initDone, 1)
+	// Audit needs groupId and nodeId to initialize audit files
+	// Therefore we wait for the cluster initialization to be done.
+	for {
+		if x.HealthCheck() == nil {
+			x.Check(audit.InitAuditorIfNecessary(worker.Config.Audit))
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	x.ServerCloser.Wait()
+}
+
+===== dgraph/cmd/alpha/run.go:700-712 =====
+	opts := worker.Options{
+		PostingDir:      Alpha.Conf.GetString("postings"),
+		WALDir:          Alpha.Conf.GetString("wal"),
+		CacheMb:         totalCache,
+		CachePercentage: cachePercentage,
+		RemoveOnUpdate:  removeOnUpdate,
+
+		MutationsMode:      worker.AllowMutations,
+		AuthToken:          security.GetString("token"),
+		Audit:              conf,
+		ChangeDataConf:     Alpha.Conf.GetString("cdc"),
+		TypeFilterUidLimit: x.Config.Limit.GetUint64("type-filter-uid-limit"),
+	}
+
+===== dgraph/cmd/zero/run.go:201-370 =====
+func run() {
+	telemetry := z.NewSuperFlag(Zero.Conf.GetString("telemetry")).
+		MergeAndCheckDefault(x.TelemetryDefaults)
+
+	x.PrintVersion()
+	tlsConf, err := x.LoadClientTLSConfigForInternalPort(Zero.Conf)
+	x.Check(err)
+
+	raft := z.NewSuperFlag(Zero.Conf.GetString("raft")).MergeAndCheckDefault(
+		raftDefaults)
+	auditConf := audit.GetAuditConf(Zero.Conf.GetString("audit"))
+	limit := z.NewSuperFlag(Zero.Conf.GetString("limit")).MergeAndCheckDefault(
+		worker.ZeroLimitsDefaults)
+	limitConf := &x.LimiterConf{
+		UidLeaseLimit: limit.GetUint64("uid-lease"),
+		RefillAfter:   limit.GetDuration("refill-interval"),
+	}
+	opts = options{
+		telemetry:         telemetry,
+		raft:              raft,
+		limit:             limit,
+		bindall:           Zero.Conf.GetBool("bindall"),
+		portOffset:        Zero.Conf.GetInt("port_offset"),
+		numReplicas:       Zero.Conf.GetInt("replicas"),
+		peer:              Zero.Conf.GetString("peer"),
+		w:                 Zero.Conf.GetString("wal"),
+		rebalanceInterval: Zero.Conf.GetDuration("rebalance_interval"),
+		tlsClientConfig:   tlsConf,
+		audit:             auditConf,
+		limiterConfig:     limitConf,
+	}
+	glog.Infof("Setting Config to: %+v", opts)
+	x.WorkerConfig.Parse(Zero.Conf)
+
+	if opts.numReplicas < 0 || opts.numReplicas%2 == 0 {
+		log.Fatalf("ERROR: Number of replicas must be odd for consensus. Found: %d",
+			opts.numReplicas)
+	}
+
+	if opts.audit != nil {
+		wd, err := filepath.Abs(opts.w)
+		x.Check(err)
+		ad, err := filepath.Abs(opts.audit.Output)
+		x.Check(err)
+		x.AssertTruef(ad != wd,
+			"WAL directory and Audit output cannot be the same ('%s').", opts.audit.Output)
+	}
+
+	if opts.rebalanceInterval <= 0 {
+		log.Fatalf("ERROR: Rebalance interval must be greater than zero. Found: %d",
+			opts.rebalanceInterval)
+	}
+
+	addr := "localhost"
+	if opts.bindall {
+		addr = "0.0.0.0"
+	}
+	if x.WorkerConfig.MyAddr == "" {
+		x.WorkerConfig.MyAddr = fmt.Sprintf("localhost:%d", x.PortZeroGrpc+opts.portOffset)
+	}
+
+	nodeId := opts.raft.GetUint64("idx")
+	if nodeId == 0 {
+		log.Fatalf("ERROR: raft.idx flag cannot be 0. Please set idx to a unique positive integer.")
+	}
+
+	if opts.audit != nil {
+		if err := audit.InitAuditor(opts.audit, 0, nodeId); err != nil {
+			glog.Errorf("error while initializing audit logs %+v", err)
+		}
+	}
+
+	grpcListener, err := setupListener(addr, x.PortZeroGrpc+opts.portOffset, "grpc")
+	x.Check(err)
+	httpListener, err := setupListener(addr, x.PortZeroHTTP+opts.portOffset, "http")
+	x.Check(err)
+
+	// Create and initialize write-ahead log.
+	x.Checkf(os.MkdirAll(opts.w, 0700), "Error while creating WAL dir.")
+	store := raftwal.Init(opts.w)
+	store.SetUint(raftwal.RaftId, nodeId)
+	store.SetUint(raftwal.GroupId, 0) // All zeros have group zero.
+
+	// Initialize the servers.
+	var st state
+	st.serveGRPC(grpcListener, store)
+
+	tlsCfg, err := x.LoadServerTLSConfig(Zero.Conf)
+	x.Check(err)
+	go x.StartListenHttpAndHttps(httpListener, tlsCfg, st.zero.closer, nil)
+
+	baseMux := http.NewServeMux()
+	http.Handle("/", audit.AuditRequestHttp(baseMux))
+
+	baseMux.HandleFunc("/health", st.pingResponse)
+	// the following endpoints are disabled only if the flag is explicitly set to true
+	if !limit.GetBool("disable-admin-http") {
+		baseMux.HandleFunc("/state", st.getState)
+		baseMux.HandleFunc("/removeNode", st.removeNode)
+		baseMux.HandleFunc("/moveTablet", st.moveTablet)
+		baseMux.HandleFunc("/assign", st.assign)
+	}
+	baseMux.HandleFunc("/debug/jemalloc", x.JemallocHandler)
+	http.DefaultServeMux.Handle("/debug/z", zpages.NewTracezHandler(zpages.NewSpanProcessor()))
+
+	// This must be here. It does not work if placed before Grpc init.
+	x.Check(st.node.initAndStartNode())
+
+	if opts.telemetry.GetBool("reports") {
+		go st.zero.periodicallyPostTelemetry()
+	}
+
+	sdCh := make(chan os.Signal, 1)
+	signal.Notify(sdCh, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+
+	// handle signals
+	go func() {
+		var sigCnt int
+		for sig := range sdCh {
+			glog.Infof("--- Received %s signal", sig)
+			sigCnt++
+			if sigCnt == 1 {
+				signal.Stop(sdCh)
+				st.zero.closer.Signal()
+			} else if sigCnt == 3 {
+				glog.Infof("--- Got interrupt signal 3rd time. Aborting now.")
+				os.Exit(1)
+			} else {
+				glog.Infof("--- Ignoring interrupt signal.")
+			}
+		}
+	}()
+
+	st.zero.closer.AddRunning(1)
+
+	go func() {
+		defer st.zero.closer.Done()
+		<-st.zero.closer.HasBeenClosed()
+		glog.Infoln("Shutting down...")
+		close(sdCh)
+		// Close doesn't close already opened connections.
+
+		// Stop all HTTP requests.
+		_ = httpListener.Close()
+		// Stop Raft.
+		st.node.closer.SignalAndWait()
+		// Stop all internal requests.
+		_ = grpcListener.Close()
+		// Stop all pools
+		if pools := conn.GetPools(); pools != nil {
+			pools.RemoveAll()
+		}
+	}()
+
+	st.zero.closer.AddRunning(2)
+	go x.MonitorMemoryMetrics(st.zero.closer)
+	go x.MonitorDiskMetrics("wal_fs", opts.w, st.zero.closer)
+
+	glog.Infoln("Running Dgraph Zero...")
+	st.zero.closer.Wait()
+	glog.Infoln("Closer closed.")
+
+	err = store.Close()
+	glog.Infof("Raft WAL closed with err: %v\n", err)
+
+	audit.Close()
+
+	st.zero.orc.close()
+	glog.Infoln("All done. Goodbye!")
+}
+
+===== x/metrics.go:1-30 =====
+/*
+ * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package x
+
+import (
+	"context"
+	"expvar"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	oc_prom "contrib.go.opencensus.io/exporter/prometheus"
+	"github.com/dustin/go-humanize"
+	"github.com/golang/glog"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/spf13/viper"
+	ostats "go.opencensus.io/stats"
+	"go.opencensus.io/stats/view"
+	"go.opencensus.io/tag"
+
+===== x/metrics.go:440-450 =====
+		},
+	}
+)
+
+func init() {
+	Conf = expvar.NewMap("dgraph_config")
+
+	ctx := MetricsContext()
+	go func() {
+		var v string
+		ticker := time.Tick(5 * time.Second)
+
+===== x/server.go:24-85 =====
+var (
+	// ServerCloser is used to signal and wait for other goroutines to return gracefully after user
+	// requests shutdown.
+	ServerCloser = z.NewCloser(0)
+)
+
+func StartListenHttpAndHttps(l net.Listener, tlsCfg *tls.Config, closer *z.Closer, h http.Handler) {
+	defer closer.Done()
+	m := cmux.New(l)
+	startServers(m, tlsCfg, h)
+	err := m.Serve()
+	if err != nil {
+		glog.Errorf("error from cmux serve: %v", err)
+	}
+}
+
+func startServers(m cmux.CMux, tlsConf *tls.Config, h http.Handler) {
+	httpRule := m.Match(func(r io.Reader) bool {
+		// no tls config is provided. http is being used.
+		if tlsConf == nil {
+			return true
+		}
+		path, ok := parseRequestPath(r)
+		if !ok {
+			// not able to parse the request. Let it be resolved via TLS
+			return false
+		}
+		// health endpoint will always be available over http.
+		// This is necessary for orchestration. It needs to be worked for
+		// monitoring tools which operate without authentication.
+		return strings.HasPrefix(path, "/health")
+	})
+	go startListen(httpRule, h)
+
+	// if tls is enabled, make tls encryption based connections as default
+	if tlsConf != nil {
+		httpsRule := m.Match(cmux.Any())
+		// this is chained listener. tls listener will decrypt
+		// the message and send it in plain text to HTTP server
+		go startListen(tls.NewListener(httpsRule, tlsConf), h)
+	}
+}
+
+func startListen(l net.Listener, h http.Handler) {
+	srv := &http.Server{
+		Handler:           h, // nil falls back to http.DefaultServeMux
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      600 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ReadHeaderTimeout: 60 * time.Second,
+	}
+
+	err := srv.Serve(l)
+	glog.Errorf("Stopped taking more http(s) requests. Err: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 630*time.Second)
+	defer cancel()
+	err = srv.Shutdown(ctx)
+	glog.Infoln("All http(s) requests finished.")
+	if err != nil {
+		glog.Errorf("Http(s) shutdown err: %v", err)
+	}
+}

@@ -1,0 +1,512 @@
+Determine whether the following code contains an exploitable server-side request forgery (SSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== objects/aVideoEncoder.json.php:1-175 =====
+<?php
+/*
+error_log("avideoencoder REQUEST 1: " . json_encode($_REQUEST));
+error_log("avideoencoder POST 1: " . json_encode($_REQUEST));
+error_log("avideoencoder GET 1: " . json_encode($_GET));
+*/
+if (empty($global)) {
+    $global = [];
+}
+$obj = new stdClass();
+$obj->error = true;
+$obj->lines = array();
+$obj->errorMSG = array();
+
+global $global, $config;
+if (!isset($global['systemRootPath'])) {
+    require_once '../videos/configuration.php';
+}
+
+inputToRequest();
+/*
+_error_log("REQUEST: " . json_encode($_REQUEST));
+_error_log("POST: " . json_encode($_REQUEST));
+_error_log("GET: " . json_encode($_GET));
+*/
+header('Content-Type: application/json');
+allowOrigin();
+
+$global['bypassSameDomainCheck'] = 1;
+if (empty($_REQUEST)) {
+    $obj->msg = ("Your POST data is empty, maybe your video file is too big for the host");
+    //$obj->SERVER_ADDR = $_SERVER['SERVER_ADDR'];
+    //$obj->dir = __DIR__;
+    _error_log($obj->msg);
+    die(json_encode($obj));
+}
+//_error_log("aVideoEncoder.json: start");
+_error_log("aVideoEncoder.json: start");
+if (empty($global['allowedExtension'])) {
+    $global['allowedExtension'] = array();
+}
+if (empty($_REQUEST['format']) || !in_array($_REQUEST['format'], $global['allowedExtension'])) {
+    $obj->msg = "aVideoEncoder.json: ERROR Extension not allowed File {$_REQUEST['format']}";
+    _error_log($obj->msg . ": " . json_encode($_REQUEST));
+    die(json_encode($obj));
+}
+
+if (!preg_match('/^[a-zA-Z0-9_-]+$/', $_REQUEST['format'])) {
+    $obj->msg = "aVideoEncoder.json: ERROR Invalid format characters: {$_REQUEST['format']}";
+    _error_log($obj->msg);
+    die(json_encode($obj));
+}
+
+if (!isset($_REQUEST['encodedPass'])) {
+    $_REQUEST['encodedPass'] = 1;
+}
+useVideoHashOrLogin();
+_error_log("aVideoEncoder.json: after useVideoHashOrLogin - User::getId()=" . User::getId() . " isLogged=" . (User::isLogged() ? 'true' : 'false') . " videos_id=" . @$_REQUEST['videos_id'] . " video_id_hash=" . @$_REQUEST['video_id_hash']);
+if (!User::canUpload()) {
+    $obj->msg = __("Permission denied to receive a file") . ': ' . json_encode($_REQUEST);
+    _error_log("aVideoEncoder.json: {$obj->msg}  canUploadMessage=[{$canUploadMessage}] " . json_encode(User::canNotUploadReason()));
+    _error_log($obj->msg);
+    die(json_encode($obj));
+}
+
+if (!empty($_REQUEST['videos_id'])) {
+    if (!Video::canEncoderEdit($_REQUEST['videos_id'])) {
+        _error_log("aVideoEncoder.json: Permission denied to edit videos_id=" . intval($_REQUEST['videos_id']) . " isLogged=" . (User::isLogged() ? 'true' : 'false') . " userId=" . User::getId());
+        $obj->msg = __("Permission denied to edit a video: ") . json_encode($_REQUEST);
+        _error_log($obj->msg);
+        die(json_encode($obj));
+    }
+}
+
+_error_log("aVideoEncoder.json: start to receive: " . json_encode($_REQUEST));
+
+// check if there is en video id if yes update if is not create a new one
+$video = new Video("", "", @$_REQUEST['videos_id'], true);
+
+if (!empty($video->getId()) && !empty($_REQUEST['first_request']) && !empty($_REQUEST['downloadURL'])) {
+    $obj->lines[] = __LINE__;
+    _error_log("aVideoEncoder.json: There is a new video to replace the existing one, we will delete the current files videos_id = " . $video->getId());
+    $video->removeVideoFiles();
+}
+
+$obj->lines[] = __LINE__;
+$obj->video_id = @$_REQUEST['videos_id'];
+$title = $video->getTitle();
+$description = $video->getDescription();
+if (empty($title) && !empty($_REQUEST['title'])) {
+    $obj->lines[] = __LINE__;
+    _error_log("aVideoEncoder.json: Title updated {$_REQUEST['title']} ");
+    $title = $video->setTitle($_REQUEST['title']);
+} elseif (empty($title)) {
+    $obj->lines[] = __LINE__;
+    $video->setTitle("Automatic Title");
+} else {
+    $obj->lines[] = __LINE__;
+    _error_log("aVideoEncoder.json: Title not updated {$_REQUEST['title']} ");
+}
+
+if (empty($description)) {
+    $obj->lines[] = __LINE__;
+    $video->setDescription($_REQUEST['description']);
+}
+
+
+if (!empty($_REQUEST['duration'])) {
+    $obj->lines[] = __LINE__;
+    $duration = $video->getDuration();
+    if (empty($duration) || $duration === 'EE:EE:EE') {
+        $obj->lines[] = __LINE__;
+        $video->setDuration($_REQUEST['duration']);
+    }
+}
+
+$status = $video->setAutoStatus();
+
+$video->setVideoDownloadedLink($_REQUEST['videoDownloadedLink']);
+_error_log("aVideoEncoder.json: Encoder receiving post " . json_encode($_REQUEST));
+//_error_log(print_r($_REQUEST, true));
+if (preg_match("/(mp3|wav|ogg)$/i", $_REQUEST['format'])) {
+    $obj->lines[] = __LINE__;
+    // Only set type to audio if it is not already set to video
+    // This prevents an audio file (e.g. mp3) arriving after an mp4 from overwriting the type
+    $currentType = $video->getType();
+    if ($currentType !== Video::$videoTypeVideo) {
+        $type = Video::$videoTypeAudio;
+        $video->setType($type);
+        _error_log("aVideoEncoder.json: Setting type to audio for format {$_REQUEST['format']} currentType={$currentType}");
+    }else{
+        _error_log("aVideoEncoder.json: Keeping type as video for format {$_REQUEST['format']} currentType={$currentType}");
+    }
+} elseif (preg_match("/(mp4|webm|zip)$/i", $_REQUEST['format'])) {
+    $obj->lines[] = __LINE__;
+    $type = Video::$videoTypeVideo;
+    $video->setType($type);
+}
+
+$videoFileName = $video->getFilename();
+if (empty($videoFileName)) {
+    $obj->lines[] = __LINE__;
+    $paths = Video::getNewVideoFilename();
+    $filename = $paths['filename'];
+    $videoFileName = $video->setFilename($videoFileName);
+}
+
+$paths = Video::getPaths($videoFileName, true);
+$destination_local = "{$paths['path']}{$videoFileName}";
+
+if (!empty($_FILES)) {
+    $obj->lines[] = __LINE__;
+    _error_log("aVideoEncoder.json: Files " . json_encode($_FILES));
+} else {
+    $obj->lines[] = __LINE__;
+    _error_log("aVideoEncoder.json: Files EMPTY");
+    if (!empty($_REQUEST['downloadURL'])) {
+        // Validate resolution before downloading: forbiddenPage() calls die(), so if resolution
+        // is checked only after the download the temp file is orphaned permanently on disk.
+        if (!empty($_REQUEST['resolution']) && !in_array($_REQUEST['resolution'], $global['avideo_possible_resolutions'])) {
+            $msg = "This resolution is not possible {$_REQUEST['resolution']}";
+            _error_log($msg);
+            forbiddenPage($msg);
+        }
+        $obj->lines[] = __LINE__;
+        $_FILES['video']['tmp_name'] = downloadVideoFromDownloadURL($_REQUEST['downloadURL']);
+        if (empty($_FILES['video']['tmp_name'])) {
+            $obj->lines[] = __LINE__;
+            _error_log("aVideoEncoder.json: ********  Download ERROR " . $_REQUEST['downloadURL']);
+        } else {
+            $obj->lines[] = __LINE__;
+        }
+    } else {
+        $obj->lines[] = __LINE__;
+    }
+
+===== objects/aVideoEncoder.json.php:342-410 =====
+function downloadVideoFromDownloadURL($downloadURL)
+{
+    global $global, $obj;
+    $downloadURL = trim($downloadURL);
+
+    // Validate that the URL's file extension is on the server's allowed-extension list.
+    // basename($downloadURL) is used later as the temp filename, so an unvalidated extension
+    // (e.g. .php) would be written to the web-accessible cache directory.
+    $urlExtension = strtolower(pathinfo(parse_url($downloadURL, PHP_URL_PATH), PATHINFO_EXTENSION));
+    if (!in_array($urlExtension, $global['allowedExtension'])) {
+        __errlog("aVideoEncoder.json:downloadVideoFromDownloadURL extension not allowed: " . $urlExtension);
+        return false;
+    }
+
+    // SSRF check is unconditional — no extension-based bypass.
+    //
+    // Historical note: a previous version skipped isSSRFSafeURL() for common media/archive
+    // extensions (mp4, mp3, jpg, gif, zip …) to accommodate the local encoder sending files
+    // via loopback. That bypass was NOT necessary: Encoder.php always builds downloadURL as
+    //   "{$global['webSiteRootURL']}{$dfile}"
+    // so its host always equals the site's own domain, and isSSRFSafeURL() returns true via
+    // the same-domain short-circuit regardless of extension.
+    //
+    // Keeping an extension bypass would allow any authenticated uploader to reach loopback
+    // or internal services (e.g. http://127.0.0.1:9998/probe.mp4) and exfiltrate the
+    // response body as publicly retrievable media — a confirmed SSRF exfiltration primitive.
+    if (!isSSRFSafeURL($downloadURL)) {
+        __errlog("aVideoEncoder.json:downloadVideoFromDownloadURL SSRF protection blocked URL: " . $downloadURL);
+        return false;
+    }
+
+    // Allow up to 2 hours for large video uploads/encoding
+    @set_time_limit(7200);
+    ini_set('max_execution_time', 7200);
+
+    _error_log("aVideoEncoder.json: Try to download " . $downloadURL);
+    $file = url_get_contents($downloadURL);
+    $strlen = strlen($file);
+    $minLen = 20000;
+    if (preg_match('/\.mp3$/', $downloadURL)) {
+        $minLen = 5000;
+    }
+    if ($strlen < $minLen) {
+        __errlog("aVideoEncoder.json:downloadVideoFromDownloadURL this is not a video " . $downloadURL . " strlen={$strlen} " . humanFileSize($strlen));
+        //it is not a video
+        return false;
+    }
+    _error_log("aVideoEncoder.json:downloadVideoFromDownloadURL Got the download " . $downloadURL . ' ' . humanFileSize($strlen));
+    if ($file) {
+        $_FILES['video']['name'] = basename($downloadURL);
+        //$temp = getTmpDir('zip') . $_FILES['video']['name'];
+        $temp = Video::getStoragePath() . "cache/tmpFile/" . $_FILES['video']['name'];
+        make_path($temp);
+        $bytesSaved = file_put_contents($temp, $file);
+
+        if ($bytesSaved) {
+            _error_log("aVideoEncoder.json:downloadVideoFromDownloadURL saved " . $temp  . ' ' . humanFileSize($bytesSaved));
+            return $temp;
+        } else {
+            $dir = dirname($temp);
+            if (!is_writable($dir)) {
+                __errlog("aVideoEncoder.json:downloadVideoFromDownloadURL ERROR on save file " . $temp . ". Directory is not writable. To make the directory writable and set www-data as owner, use the following commands: sudo chmod -R 775 " . $dir . " && sudo chown -R www-data:www-data " . $dir);
+            } else {
+                __errlog("aVideoEncoder.json:downloadVideoFromDownloadURL ERROR on save file " . $temp . ". Directory is writable, but the file could not be saved. Possible causes could be disk space issues, file permission issues, or file system errors.");
+            }
+        }
+    }
+    return false;
+}
+
+===== objects/functions.php:1938-2091 =====
+function url_get_contents($url, $ctx = "", $timeout = 0, $debug = false, $mantainSession = false)
+{
+    global $global, $mysqlHost, $mysqlUser, $mysqlPass, $mysqlDatabase, $mysqlPort;
+    if (isDocker() && str_starts_with($url, $global['webSiteRootURL'])) {
+        // this is a docker and it is pointing to the local host, so we need to change
+        $url = str_replace($global['webSiteRootURL'], 'http://localhost/', $url);
+    }
+    if (!isValidURLOrPath($url)) {
+        _error_log('url_get_contents Cannot download ' . $url);
+        return false;
+    }
+    if ($debug) {
+        _error_log("url_get_contents: Start $url, $ctx, $timeout " . getSelfURI() . " " . getRealIpAddr() . " " . json_encode(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)));
+    }
+
+    $response = try_get_contents_from_local($url);
+    if (!empty($response)) {
+        return $response;
+    }
+
+    $agent = getSelfUserAgent();
+
+    if (isSameDomainAsMyAVideo($url) || $mantainSession) {
+        $session_cookie = session_name() . '=' . session_id();
+        _session_write_close();
+    }
+    if (empty($ctx)) {
+        $opts = [
+            'http' => [
+                'header' => "User-Agent: {$agent}\r\n",
+                // SECURITY: Disable PHP's automatic HTTP redirect following.
+                //
+                // The problem this solves (called "SSRF via open redirect"):
+                //   Before making a request, we call isSSRFSafeURL() to confirm the
+                //   destination is not an internal/private server (e.g. 192.168.x.x
+                //   or 169.254.169.254, the AWS cloud metadata endpoint).
+                //   BUT if PHP silently follows redirects on its own, an attacker can
+                //   point us at a public URL like https://attacker.com/redir that then
+                //   redirects to http://169.254.169.254/secrets -- bypassing our check
+                //   completely, because we only verified the *first* URL.
+                //
+                // The fix:
+                //   Set follow_location = 0 so PHP stops at every redirect and hands
+                //   control back to us. We then re-check each redirect target ourselves
+                //   with isSSRFSafeURL() before deciding whether to follow it.
+                'follow_location' => 0,
+            ],
+            'ssl' => [
+                'verify_peer' => false,
+                'verify_peer_name' => false,
+                'allow_self_signed' => true,
+            ],
+        ];
+        if (!empty($timeout)) {
+            ini_set('default_socket_timeout', $timeout);
+            $opts['http']['timeout'] = $timeout;
+        }
+        if (!empty($session_cookie)) {
+            $opts['http']['header'] .= "Cookie: {$session_cookie}\r\n";
+        }
+        $context = stream_context_create($opts);
+    } else {
+        $context = $ctx;
+    }
+    if (ini_get('allow_url_fopen')) {
+        if ($debug) {
+            _error_log("url_get_contents: allow_url_fopen {$url}");
+        }
+        try {
+            $tmp = false;
+            $currentUrl = $url;
+            // SECURITY: Manual redirect loop -- we follow up to 5 redirects ourselves
+            // so we can run isSSRFSafeURL() on every new destination URL.
+            // Without this loop, PHP would never follow any redirect at all (because
+            // we disabled follow_location above), breaking legitimate HTTP->HTTPS
+            // upgrades. This gives us both safety and correct behavior.
+            for ($redirectCount = 0; $redirectCount <= 5; $redirectCount++) {
+                $fetched = $debug
+                    ? file_get_contents($currentUrl, false, $context)
+                    : @file_get_contents($currentUrl, false, $context);
+                if ($fetched === false) {
+                    break;
+                }
+                // $http_response_header is a PHP magic variable automatically populated
+                // by file_get_contents() with the raw HTTP response headers.
+                // We check whether the server responded with a 3xx redirect status code.
+                $redirectTarget = null;
+                if (!empty($http_response_header) && preg_match('/^HTTP\/\S+\s+3\d\d\s/i', $http_response_header[0])) {
+                    foreach ($http_response_header as $h) {
+                        if (preg_match('/^Location:\s*(.+)$/i', $h, $m)) {
+                            $redirectTarget = trim($m[1]);
+                            break;
+                        }
+                    }
+                }
+                if ($redirectTarget) {
+                    // SECURITY: Re-validate the redirect destination before following it.
+                    // This is the core of the fix -- every redirect hop is checked.
+                    // If the target is an internal/private/reserved IP, we stop
+                    // immediately and return false instead of leaking data.
+                    if (!isSSRFSafeURL($redirectTarget)) {
+                        _error_log("url_get_contents: blocked unsafe redirect from {$currentUrl} to {$redirectTarget}");
+                        return false;
+                    }
+                    $currentUrl = $redirectTarget;
+                    continue;
+                }
+                // No redirect -- this is the final response body we wanted.
+                $tmp = $fetched;
+                break;
+            }
+            if ($tmp !== false) {
+                $response = remove_utf8_bom($tmp);
+                if ($debug) {
+                    _error_log("url_get_contents: SUCCESS file_get_contents($url)");
+                }
+                return $response;
+            }
+            if ($debug) {
+                $error = error_get_last();
+                _error_log("url_get_contents: ERROR file_get_contents($url) " . json_encode($error));
+            }
+        } catch (ErrorException $e) {
+            if ($debug) {
+                _error_log("url_get_contents: allow_url_fopen ERROR " . $e->getMessage() . "  {$url}");
+            }
+            return "url_get_contents: " . $e->getMessage();
+        }
+    }
+    if (function_exists('curl_init')) {
+        if ($debug) {
+            _error_log("url_get_contents: CURL  {$url} ");
+        }
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_USERAGENT, $agent);
+        curl_setopt($ch, CURLOPT_URL, $url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 0);
+
+        if (!empty($session_cookie)) {
+            curl_setopt($ch, CURLOPT_COOKIE, $session_cookie);
+        }
+        if (!empty($timeout)) {
+            curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, $timeout + 10);
+        }
+        $output = curl_exec($ch);
+        curl_close($ch);
+        if ($debug) {
+            _error_log("url_get_contents: CURL SUCCESS {$url}");
+        }
+        return remove_utf8_bom($output);
+    }
+
+===== objects/functions.php:4113-4123 =====
+function isValidURL($url)
+{
+    //var_dump(empty($url), !is_string($url), preg_match("/^http.*/", $url), filter_var($url, FILTER_VALIDATE_URL));
+    if (empty($url) || !is_string($url)) {
+        return false;
+    }
+    if (preg_match("/^http.*/", $url) && filter_var($url, FILTER_VALIDATE_URL)) {
+        return true;
+    }
+    return false;
+}
+
+===== objects/functions.php:4174-4225 =====
+function isSSRFSafeURL($url)
+{
+    global $global;
+    if (empty($url) || !is_string($url)) {
+        _error_log("isSSRFSafeURL: empty or non-string URL");
+        return false;
+    }
+
+    $url = trim($url);
+
+    // Only allow http and https schemes
+    $scheme = parse_url($url, PHP_URL_SCHEME);
+    if (!in_array(strtolower($scheme), ['http', 'https'])) {
+        _error_log("isSSRFSafeURL: invalid scheme: {$scheme}");
+        return false;
+    }
+
+    $host = parse_url($url, PHP_URL_HOST);
+    if (empty($host)) {
+        _error_log("isSSRFSafeURL: empty host");
+        return false;
+    }
+
+    $host = strtolower($host);
+
+    // Allow loopback/private IPs if the URL points to the same domain as webSiteRootURL
+    if (!empty($global['webSiteRootURL'])) {
+        $siteHost = strtolower(parse_url($global['webSiteRootURL'], PHP_URL_HOST));
+        if ($host === $siteHost) {
+            _error_log("isSSRFSafeURL: allowing same-domain request to {$host} (matches webSiteRootURL)");
+            return true;
+        }
+    }
+
+    // Block localhost variations
+    $localhostPatterns = [
+        'localhost',
+        '127.0.0.1',
+        '::1',
+        '[::1]',
+        '0.0.0.0',
+        '0',
+    ];
+    foreach ($localhostPatterns as $pattern) {
+        if ($host === $pattern) {
+            _error_log("isSSRFSafeURL: blocked localhost pattern: {$host}");
+            return false;
+        }
+    }
+
+    // Block localhost with port variations (127.x.x.x range)
+    if (preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host)) {
+
+===== objects/functions.php:4285-4297 =====
+function isValidURLOrPath($str, $insideCacheOrTmpDirOnly = true)
+{
+    global $global;
+    //var_dump(empty($url), !is_string($url), preg_match("/^http.*/", $url), filter_var($url, FILTER_VALIDATE_URL));
+    if (empty($str) || !is_string($str)) {
+        return false;
+    }
+    if (mb_strtolower(trim($str)) === 'php://input') {
+        return true;
+    }
+    if (isValidURL($str)) {
+        return true;
+    }
+
+===== objects/functionsFile.php:214-236 =====
+function try_get_contents_from_local($url)
+{
+    if (substr($url, 0, 1) === '/') {
+        // it is not a URL
+        return file_get_contents($url);
+    }
+    global $global;
+
+    $parts = explode('/videos/', $url);
+    if (!empty($parts[1])) {
+        if (preg_match('/cache\//', $parts[1])) {
+            $encoder = '';
+        } else {
+            $encoder = 'Encoder/';
+        }
+        $tryFile = "{$global['systemRootPath']}{$encoder}videos/{$parts[1]}";
+        //_error_log("try_get_contents_from_local {$url} => {$tryFile}");
+        if (file_exists($tryFile)) {
+            return file_get_contents($tryFile);
+        }
+    }
+    return false;
+}

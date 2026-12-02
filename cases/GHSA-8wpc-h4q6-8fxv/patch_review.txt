@@ -1,0 +1,505 @@
+The following is a fix for a signature verification bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable signature verification bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/verifier.js b/src/verifier.js
+--- a/src/verifier.js
++++ b/src/verifier.js
+@@ -35,6 +35,10 @@ function prepareKeyOrSecret(key, isSecret) {
+     key = Buffer.from(key, 'utf-8')
+   }
+ 
++  if (isSecret && key.length === 0) {
++    throw new TokenError(TokenError.codes.invalidKey, 'The key cannot be an empty string or buffer.')
++  }
++
+   return isSecret ? createSecretKey(key) : createPublicKey(key)
+ }
+ 
+
+===== src/decoder.js:10-10 =====
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/
+
+===== src/decoder.js:12-85 =====
+function decode({ complete, checkTyp }, token) {
+  // Make sure the token is a string or a Buffer - Other cases make no sense to even try to validate
+  if (token instanceof Buffer) {
+    token = token.toString('utf-8')
+  } else if (typeof token !== 'string') {
+    throw new TokenError(TokenError.codes.invalidType, 'The token must be a string or a buffer.')
+  }
+
+  // Validate the format
+  const firstSeparator = token.indexOf('.')
+  const lastSeparator = token.lastIndexOf('.')
+
+  if (firstSeparator === -1 || firstSeparator >= lastSeparator) {
+    throw new TokenError(TokenError.codes.malformed, 'The token is malformed.')
+  }
+
+  const headerSegment = token.slice(0, firstSeparator)
+  const payloadSegment = token.slice(firstSeparator + 1, lastSeparator)
+  const signatureSegment = token.slice(lastSeparator + 1)
+
+  // Reject any segment containing characters outside the base64url alphabet
+  // before handing it to `Buffer.from(..., 'base64')`, which would otherwise
+  // silently strip them and accept a non-canonical token.
+  if (!BASE64URL_RE.test(headerSegment)) {
+    throw new TokenError(TokenError.codes.malformed, 'The token header is not a valid base64url serialized JSON.')
+  }
+  if (!BASE64URL_RE.test(payloadSegment)) {
+    throw new TokenError(TokenError.codes.malformed, 'The token payload is not a valid base64url serialized JSON.')
+  }
+  if (!BASE64URL_RE.test(signatureSegment)) {
+    throw new TokenError(TokenError.codes.invalidSignature, 'The token signature is invalid.')
+  }
+
+  // Parse header
+  let validHeader = false
+  try {
+    const header = JSON.parse(Buffer.from(headerSegment, 'base64').toString('utf-8'))
+    if (!header || typeof header !== 'object' || Array.isArray(header)) {
+      throw new TokenError(TokenError.codes.malformed, 'The token header is not a valid JSON object.')
+    }
+    if (checkTyp && header.typ !== checkTyp) {
+      throw new TokenError(TokenError.codes.invalidType, `The type must be "${checkTyp}".`, { header })
+    }
+    validHeader = true
+
+    // Parse payload
+    let payload = Buffer.from(payloadSegment, 'base64').toString('utf-8')
+    payload = JSON.parse(payload)
+    // https://tools.ietf.org/html/rfc7519#section-7.2
+    //
+    // 10.  Verify that the resulting octet sequence is a UTF-8-encoded
+    //      representation of a completely valid JSON object conforming to
+    //      RFC 7159 [RFC7159]; let the JWT Claims Set be this JSON object.
+    if (!payload || typeof payload !== 'object') {
+      throw new TokenError(TokenError.codes.invalidPayload, 'The payload must be an object', { payload })
+    }
+
+    // Return whatever was requested
+    return complete ? { header, payload, signature: signatureSegment, input: token.slice(0, lastSeparator) } : payload
+  } catch (e) {
+    throw TokenError.wrap(
+      e,
+      TokenError.codes.malformed,
+      `The token ${validHeader ? 'payload' : 'header'} is not a valid base64url serialized JSON.`
+    )
+  }
+}
+
+module.exports = function createDecoder(options = {}) {
+  const complete = options.complete || false
+  const checkTyp = options.checkTyp
+
+  return decode.bind(null, { complete, checkTyp })
+}
+
+===== src/verifier.js:33-44 =====
+function prepareKeyOrSecret(key, isSecret) {
+  if (typeof key === 'string') {
+    key = Buffer.from(key, 'utf-8')
+  }
+
+  if (isSecret && key.length === 0) {
+    throw new TokenError(TokenError.codes.invalidKey, 'The key cannot be an empty string or buffer.')
+  }
+
+  return isSecret ? createSecretKey(key) : createPublicKey(key)
+}
+
+
+===== src/verifier.js:83-106 =====
+function createCache(rawSize) {
+  const size = parseInt(rawSize === true ? defaultCacheSize : rawSize, 10)
+  return size > 0 ? new Cache(size) : null
+}
+
+function cacheSet(
+  {
+    cache,
+    token,
+    cacheTTL,
+    payload,
+    ignoreExpiration,
+    ignoreNotBefore,
+    maxAge,
+    clockTimestamp = Date.now(),
+    clockTolerance,
+    errorCacheTTL,
+    cacheKeyBuilder
+  },
+  value
+) {
+  if (!cache) {
+    return value
+  }
+
+===== src/verifier.js:159-172 =====
+function validateAlgorithmAndSignature(input, header, signature, key, allowedAlgorithms) {
+  // According to the signature and key, check with algorithms are supported
+  // Verify the token is allowed
+  if (!allowedAlgorithms.includes(header.alg)) {
+    throw new TokenError(TokenError.codes.invalidAlgorithm, 'The token algorithm is invalid.')
+  }
+
+  // Verify the signature, if present. The decoder has already rejected tokens
+  // whose segments contain characters outside the base64url alphabet, so by
+  // the time we get here `signature` is either empty or canonical.
+  if (signature && !verifySignature(header.alg, key, input, signature)) {
+    throw new TokenError(TokenError.codes.invalidSignature, 'The token signature is invalid.')
+  }
+}
+
+===== src/verifier.js:222-223 =====
+function validateCrit(header, allowedCritHeaders) {
+  if (!header.crit) return
+
+===== src/verifier.js:265-324 =====
+function verifyToken(
+  key,
+  { input, header, payload, signature },
+  { validators, allowedAlgorithms, checkTyp, clockTimestamp, requiredClaims, allowedCritHeaders }
+) {
+  // Verify the key
+  /* istanbul ignore next */
+  const hasKey = key instanceof Buffer ? key.length : !!key
+
+  if (hasKey && !signature) {
+    throw new TokenError(TokenError.codes.missingSignature, 'The token signature is missing.')
+  } else if (!hasKey && signature) {
+    throw new TokenError(TokenError.codes.missingKey, 'The key option is missing.')
+  }
+
+  validateAlgorithmAndSignature(input, header, signature, key, allowedAlgorithms)
+
+  // Verify crit (RFC 7515 §4.1.11)
+  validateCrit(header, allowedCritHeaders)
+
+  // Verify typ
+  if (
+    checkTyp &&
+    (typeof header.typ !== 'string' || checkTyp !== header.typ.toLowerCase().replace(/^application\//, ''))
+  ) {
+    throw new TokenError(TokenError.codes.invalidType, 'Invalid typ.')
+  }
+
+  if (requiredClaims) {
+    for (const claim of requiredClaims) {
+      if (!(claim in payload)) {
+        throw new TokenError(TokenError.codes.missingRequiredClaim, `The ${claim} claim is required.`)
+      }
+    }
+  }
+
+  // Verify the payload
+  const now = clockTimestamp || Date.now()
+
+  for (const { type, claim, allowed, array, modifier, greater, errorCode, errorVerb } of validators) {
+    const value = payload[claim]
+    const isArray = Array.isArray(value)
+    const values = isArray ? value : [value]
+
+    // We have already checked above that all required claims are present
+    // Therefore we can skip this validator if the claim is not present
+    if (!(claim in payload)) {
+      continue
+    }
+
+    // Validate type
+    validateClaimType(values, claim, array, isArray, type === 'date' ? 'number' : 'string')
+
+    if (type === 'date') {
+      validateClaimDateValue(value, modifier, now, greater, errorCode, errorVerb)
+    } else {
+      validateClaimValues(values, claim, allowed, isArray)
+    }
+  }
+}
+
+===== src/verifier.js:326-430 =====
+function verify(
+  {
+    key,
+    allowedAlgorithms,
+    complete,
+    cacheTTL,
+    checkTyp,
+    clockTimestamp,
+    clockTolerance,
+    ignoreExpiration,
+    ignoreNotBefore,
+    maxAge,
+    isAsync,
+    validators,
+    decode,
+    cache,
+    requiredClaims,
+    allowedCritHeaders,
+    errorCacheTTL,
+    cacheKeyBuilder
+  },
+  token,
+  cb
+) {
+  const [callback, promise] = isAsync ? ensurePromiseCallback(cb) : []
+
+  // Validate token type before any processing
+  if (!(token instanceof Buffer) && typeof token !== 'string') {
+    const error = new TokenError(TokenError.codes.invalidType, 'The token must be a string or a buffer.')
+    if (callback) {
+      callback(error)
+      return promise
+    }
+    throw error
+  }
+
+  // Check the cache
+  if (cache) {
+    const [value, min, max] = cache.get(cacheKeyBuilder(token)) || [undefined, 0, 0]
+    const now = clockTimestamp || Date.now()
+
+    // Validate time range
+    if (
+      /* istanbul ignore next */
+      typeof value !== 'undefined' &&
+      (min === 0 ||
+        (now < min && value.code === 'FAST_JWT_INACTIVE') ||
+        (now >= min && value.code !== 'FAST_JWT_INACTIVE')) &&
+      (max === 0 || now <= max)
+    ) {
+      // Cache hit
+      return handleCachedResult(value, callback, promise)
+    }
+  }
+
+  /*
+    As very first thing, decode the token - If invalid, everything else is useless.
+    We don't involve cache here since it's much slower.
+  */
+  let decoded
+  try {
+    decoded = decode(token)
+  } catch (e) {
+    if (callback) {
+      callback(e)
+      return promise
+    }
+
+    throw e
+  }
+
+  const { header, payload, signature, input } = decoded
+  const cacheContext = {
+    cache,
+    token,
+    cacheTTL,
+    errorCacheTTL,
+    ignoreExpiration,
+    ignoreNotBefore,
+    maxAge,
+    clockTimestamp,
+    clockTolerance,
+    payload,
+    cacheKeyBuilder
+  }
+  const validationContext = {
+    validators,
+    allowedAlgorithms,
+    checkTyp,
+    clockTimestamp,
+    clockTolerance,
+    requiredClaims,
+    allowedCritHeaders
+  }
+
+  // We have the key
+  if (!callback) {
+    try {
+      verifyToken(key, decoded, validationContext)
+
+      return cacheSet(cacheContext, complete ? { header, payload, signature, input } : payload)
+    } catch (e) {
+      throw cacheSet(cacheContext, e)
+    }
+  }
+
+===== src/verifier.js:477-655 =====
+module.exports = function createVerifier(options) {
+  let {
+    key,
+    algorithms: allowedAlgorithms,
+    complete,
+    cache: cacheSize,
+    cacheTTL,
+    errorCacheTTL,
+    checkTyp,
+    clockTimestamp,
+    clockTolerance,
+    ignoreExpiration,
+    ignoreNotBefore,
+    maxAge,
+    allowedJti,
+    allowedAud,
+    allowedIss,
+    allowedSub,
+    allowedNonce,
+    requiredClaims,
+    allowedCritHeaders,
+    cacheKeyBuilder
+  } = { cacheTTL: 600_000, clockTolerance: 0, errorCacheTTL: -1, cacheKeyBuilder: hashToken, ...options }
+
+  // Validate options
+  if (!Array.isArray(allowedAlgorithms)) {
+    allowedAlgorithms = []
+  }
+
+  const keyType = typeof key
+  if (keyType !== 'string' && keyType !== 'object' && keyType !== 'function') {
+    throw new TokenError(
+      TokenError.codes.INVALID_OPTION,
+      'The key option must be a string, a buffer or a function returning the algorithm secret or public key.'
+    )
+  }
+
+  if (key && keyType !== 'function') {
+    // Detect the private key - If the algorithms were known, just verify they match, otherwise assign them
+    const availableAlgorithms = detectPublicKeyAlgorithms(key)
+
+    if (allowedAlgorithms.length) {
+      checkAreCompatibleAlgorithms(allowedAlgorithms, availableAlgorithms)
+    } else {
+      allowedAlgorithms = availableAlgorithms
+    }
+
+    key = prepareKeyOrSecret(key, availableAlgorithms[0] === hsAlgorithms[0])
+  }
+
+  if (clockTimestamp && (typeof clockTimestamp !== 'number' || clockTimestamp < 0)) {
+    throw new TokenError(TokenError.codes.invalidOption, 'The clockTimestamp option must be a positive number.')
+  }
+
+  if (clockTolerance && (typeof clockTolerance !== 'number' || clockTolerance < 0)) {
+    throw new TokenError(TokenError.codes.invalidOption, 'The clockTolerance option must be a positive number.')
+  }
+
+  if (cacheTTL && (typeof cacheTTL !== 'number' || cacheTTL < 0)) {
+    throw new TokenError(TokenError.codes.invalidOption, 'The cacheTTL option must be a positive number.')
+  }
+
+  if (
+    (errorCacheTTL && typeof errorCacheTTL !== 'function' && typeof errorCacheTTL !== 'number') ||
+    errorCacheTTL < -1
+  ) {
+    throw new TokenError(
+      TokenError.codes.invalidOption,
+      'The errorCacheTTL option must be a number greater than -1 or a function.'
+    )
+  }
+
+  if (requiredClaims && !Array.isArray(requiredClaims)) {
+    throw new TokenError(TokenError.codes.invalidOption, 'The requiredClaims option must be an array.')
+  }
+
+  if (allowedJti) checkForUnsafeRegExp(allowedJti, 'allowedJti')
+  if (allowedAud) checkForUnsafeRegExp(allowedAud, 'allowedAud')
+  if (allowedIss) checkForUnsafeRegExp(allowedIss, 'allowedIss')
+  if (allowedSub) checkForUnsafeRegExp(allowedSub, 'allowedSub')
+  if (allowedNonce) checkForUnsafeRegExp(allowedNonce, 'allowedNonce')
+
+  if (
+    allowedCritHeaders !== undefined &&
+    (!Array.isArray(allowedCritHeaders) || allowedCritHeaders.some(h => typeof h !== 'string' || h.length === 0))
+  ) {
+    throw new TokenError(TokenError.codes.invalidOption, 'The allowedCritHeaders option must be an array of strings.')
+  }
+
+  const allowedCritHeadersSet = new Set(allowedCritHeaders || [])
+
+  const cache = createCache(cacheSize)
+
+  if (cache && options?.cacheKeyBuilder) {
+    process.emitWarning(
+      'A custom cacheKeyBuilder is in use with caching enabled. ' +
+        'Cache key collisions can lead to identity/authorization bypass. ' +
+        'Make sure your cacheKeyBuilder generates unique keys for different tokens. ' +
+        'See https://github.com/nearform/fast-jwt/security/advisories/[ADVISORY-ID]',
+      { code: 'FAST_JWT_CACHE_KEY_BUILDER_SECURITY_RISK' }
+    )
+  }
+
+  // Add validators
+  const validators = []
+
+  if (!ignoreNotBefore) {
+    validators.push({
+      type: 'date',
+      claim: 'nbf',
+      errorCode: 'inactive',
+      errorVerb: 'will be active',
+      greater: true,
+      modifier: -clockTolerance
+    })
+  }
+
+  if (!ignoreExpiration) {
+    validators.push({
+      type: 'date',
+      claim: 'exp',
+      errorCode: 'expired',
+      errorVerb: 'has expired',
+      modifier: +clockTolerance
+    })
+  }
+
+  if (typeof maxAge === 'number') {
+    validators.push({ type: 'date', claim: 'iat', errorCode: 'expired', errorVerb: 'has expired', modifier: maxAge })
+  }
+
+  if (allowedJti) {
+    validators.push({ type: 'string', claim: 'jti', allowed: ensureStringClaimMatcher(allowedJti) })
+  }
+
+  if (allowedAud) {
+    validators.push({ type: 'string', claim: 'aud', allowed: ensureStringClaimMatcher(allowedAud), array: true })
+  }
+
+  if (allowedIss) {
+    validators.push({ type: 'string', claim: 'iss', allowed: ensureStringClaimMatcher(allowedIss) })
+  }
+
+  if (allowedSub) {
+    validators.push({ type: 'string', claim: 'sub', allowed: ensureStringClaimMatcher(allowedSub) })
+  }
+
+  if (allowedNonce) {
+    validators.push({ type: 'string', claim: 'nonce', allowed: ensureStringClaimMatcher(allowedNonce) })
+  }
+
+  const normalizedTyp = checkTyp ? checkTyp.toLowerCase().replace(/^application\//, '') : null
+
+  const context = {
+    key,
+    allowedAlgorithms,
+    complete,
+    cacheTTL,
+    errorCacheTTL,
+    checkTyp: normalizedTyp,
+    clockTimestamp,
+    clockTolerance,
+    ignoreExpiration,
+    ignoreNotBefore,
+    maxAge,
+    isAsync: keyType === 'function',
+    validators,
+    decode: createDecoder({ complete: true }),
+    cache,
+    requiredClaims,
+    allowedCritHeaders: allowedCritHeadersSet,
+    cacheKeyBuilder
+  }
+
+  // Return the verifier
+  const verifier = verify.bind(null, context)
+  verifier.cache = context.cache
+  return verifier
+}

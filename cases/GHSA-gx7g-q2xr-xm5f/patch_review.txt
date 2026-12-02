@@ -1,0 +1,487 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/login-with-phonenumber.php b/trunk/login-with-phonenumber.php
+--- a/trunk/login-with-phonenumber.php
++++ b/trunk/login-with-phonenumber.php
+@@ -1,11 +1,11 @@
+ <?php
+ /*
+ Plugin Name: Login with phone number
+-Plugin URI: https://loginwithphonenumber.site
++Plugin URI: https://idehweb.com
+ Description: Login with phone number - sending sms - activate user by phone number - limit pages to login - register and login with ajax - modal
+-Version: 1.7.38
++Version: 1.7.40
+ Author: Hamid Alinia - idehweb
+-Author URI: https://loginwithphonenumber.site
++Author URI: https://idehweb.com
+ Text Domain: login-with-phone-number
+ Domain Path: /languages
+ */
+@@ -361,7 +361,7 @@ function settings_page()
+                             ?>
+                         </li>
+                         <li><?php _e("for more information visit: ", 'login-with-phone-number'); ?><a target="_blank"
+-                                                                                                      href="https://loginwithphonenumber.site/product/login-with-phone-number-in-wordpres-pro//"><?php _e('Login with phone number', 'login-with-phone-number'); ?></a>
++                                                                                                      href="https://idehweb.com/product/login-with-phone-number-in-wordpress/"><?php _e('Login with phone number', 'login-with-phone-number'); ?></a>
+                         </li>
+                     </ul>
+                 </div>
+@@ -495,7 +495,7 @@ function settings_page()
+ 
+                 ?>
+                 <div class="lwp-wrap-right">
+-                    <a href="https://loginwithphonenumber.site/product/login-with-phone-number-in-wordpres-pro//?utm_source=lwp-plugin&utm_medium=banner-lwp&utm_campaign=plugin-install"
++                    <a href="https://idehweb.com/product/login-with-phone-number-in-wordpress//?utm_source=lwp-plugin&utm_medium=banner-lwp&utm_campaign=plugin-install"
+                        target="_blank">
+                         <img style="width: 100%;max-width: 100%"
+                              src="<?php echo plugins_url('/images/login-with-phone-number-wordpress-buy-pro-version.png', __FILE__) ?>"/>
+@@ -1049,7 +1049,7 @@ function createTutorial() {
+                                 '<li>' + '<?php _e("3. now, that is your login page. check your login page with other device or browser that you are not logged in!", 'login-with-phone-number') ?>' +
+                                 '</li>' +
+                                 '<li>' +
+-                                '<?php _e("for more information visit: ", 'login-with-phone-number') ?>' + '<a target="_blank" href="https://loginwithphonenumber.site/product/login-with-phone-number-in-wordpres-pro//">Login with phone number</a>' +
++                                '<?php _e("for more information visit: ", 'login-with-phone-number') ?>' + '<a target="_blank" href="https://idehweb.com/product/login-with-phone-number-in-wordpress/">Login with phone number</a>' +
+                                 '</li>' +
+                                 '</ul>' +
+                                 '</div>' +
+@@ -1186,9 +1186,9 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/twilio-gateway-for-login-with-phone-number/"
++                            <a href="https://idehweb.com/product/twilio-gateway-for-login-with-phone-number/"
+                                target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/twilio-logo-300x300-1.webp"/>
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/twilio-logo-300x300-1.webp"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">Twilio gateway</div>
+                                     <div class="lwp-gateway-item-title-s">Internationals</div>
+@@ -1202,9 +1202,9 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/textlocal-gateway-for-login-with-phone-number/"
++                            <a href="https://idehweb.com/product/textlocal-gateway-for-login-with-phone-number/"
+                                target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/textlocal-300x300.jpg"/>
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/textlocal-300x300.jpg"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">Textlocal gateway</div>
+                                     <div class="lwp-gateway-item-title-s">Indians</div>
+@@ -1218,9 +1218,9 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/aq-sms-gateway-for-login-with-phone-number/"
++                            <a href="https://idehweb.com/product/aq-sms-gateway-for-login-with-phone-number/"
+                                target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/Asqs.webp"/>
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/Asqs.webp"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">AQSMS gateway</div>
+                                     <div class="lwp-gateway-item-title-s">For Russians?</div>
+@@ -1234,8 +1234,8 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/mshastra-gateway/" target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/login-with-phone-number-mshastra-300x300-1.webp"/>
++                            <a href="https://idehweb.com/product/mshastra-gateway/" target="_blank">
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/login-with-phone-number-mshastra-300x300-1.webp"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">Mshastra gateway</div>
+                                     <div class="lwp-gateway-item-title-s">For Indians?</div>
+@@ -1249,9 +1249,9 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/whatsapp-gateway-for-login-with-phone-number/"
++                            <a href="https://idehweb.com/product/whatsapp-gateway-for-login-with-phone-number/"
+                                target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/Whatsapp-gateway-for-login-with-phone-number.webp"/>
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/Whatsapp-gateway-for-login-with-phone-number.webp"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">Ultramsg (WhatsApp) gateway</div>
+                                     <div class="lwp-gateway-item-title-s">Sending OTP at WhatsApp</div>
+@@ -1265,9 +1265,9 @@ function gateways_settings_page()
+                     <div class="lwp-gateway-item">
+                         <div class="lwp-gateway-item-inside">
+ 
+-                            <a href="https://loginwithphonenumber.site/product/bluesoft-gateway-for-login-with-phone-number/"
++                            <a href="https://idehweb.com/product/bluesoft-gateway-for-login-with-phone-number/"
+                                target="_blank">
+-                                <img src="https://loginwithphonenumber.site/wp-content/uploads/2024/05/bluesoft.webp"/>
++                                <img src="https://idehweb.com/wp-content/uploads/2024/05/bluesoft.webp"/>
+                                 <div class="lwp-gateway-item-title">
+                                     <div class="lwp-gateway-item-title-f">Ultramsg (WhatsApp) gateway</div>
+                                     <div class="lwp-gateway-item-title-s">Sending OTP at WhatsApp</div>
+@@ -1949,7 +1949,7 @@ function setting_firebase_api()
+         if (!isset($options['idehweb_firebase_api'])) $options['idehweb_firebase_api'] = '';
+ 
+         echo '<input type="text" name="idehweb_lwp_settings[idehweb_firebase_api]" class="regular-text" value="' . esc_attr($options['idehweb_firebase_api']) . '" />
+-		<p class="description">' . __('enter Firebase api', 'login-with-phone-number') . ' - <a  href="https://loginwithphonenumber.site/send-10000-free-otp-sms-with-firebase-in-login-with-phone-number-wordpress-plugin/" target="_blank">' . __('Firebase config help - documentation', 'login-with-phone-number') . '</a></p>';
++		<p class="description">' . __('enter Firebase api', 'login-with-phone-number') . ' - <a  href="https://idehweb.com/send-10000-free-otp-sms-with-firebase-in-login-with-phone-number-wordpress-plugin/" target="_blank">' . __('Firebase config help - documentation', 'login-with-phone-number') . '</a></p>';
+     }
+ 
+     function setting_firebase_config()
+@@ -2043,7 +2043,7 @@ function setting_custom_api_url()
+         if (!isset($options['idehweb_custom_api_url'])) $options['idehweb_custom_api_url'] = '';
+ 
+         echo '<input type="text" name="idehweb_lwp_settings[idehweb_custom_api_url]" class="regular-text" value="' . esc_attr($options['idehweb_custom_api_url']) . '" />
+-		<p class="description">' . __('enter custom url', 'login-with-phone-number') . ' - <a  href="https://loginwithphonenumber.site/how-to-set-up-a-custom-gateway/" target="_blank">' . __('Custom config help - documentation', 'login-with-phone-number') . '</a></p>';
++		<p class="description">' . __('enter custom url', 'login-with-phone-number') . ' - <a  href="https://idehweb.com/how-to-set-up-a-custom-gateway/" target="_blank">' . __('Custom config help - documentation', 'login-with-phone-number') . '</a></p>';
+     }
+ 
+     function setting_custom_api_method()
+@@ -2585,7 +2585,7 @@ function setting_instructions()
+ 		<p><code>[idehweb_lwp_metas nicename="false" username="false" phone_number="true" email="false"]</code></p>';
+         echo '<div> <p>' . __('For verifying your customer email, after login/register with email, you can use this shortcode: ', 'login-with-phone-number') . '</p>
+ 		<p><code>[idehweb_lwp_verify_email]</code></p>';
+-        echo '<p><a href="https://loginwithphonenumber.site/product/login-with-phone-number-in-wordpres-pro//" target="_blank" class="lwp_more_help">' . __('Need more help?', 'login-with-phone-number') . '</a></p>';
++        echo '<p><a href="https://idehweb.com/product/login-with-phone-number-in-wordpress/" target="_blank" class="lwp_more_help">' . __('Need more help?', 'login-with-phone-number') . '</a></p>';
+         echo '</div>';
+     }
+ 
+@@ -3883,8 +3883,11 @@ function lwp_update_password_action()
+                 'ID' => $user->ID,
+                 'user_pass' => $password
+             ];
+-            if (isset($role)) {
+-                $update_array['role'] = $role;
++            if (class_exists(LWP_PRO::class)) {
++
++                if (isset($role)) {
++                    $update_array['role'] = $role;
++                }
+             }
+             if (isset($nickname)) {
+                 $update_array['nickname'] = $nickname;
+
+===== trunk/login-with-phonenumber.php:1-11 =====
+<?php
+/*
+Plugin Name: Login with phone number
+Plugin URI: https://idehweb.com
+Description: Login with phone number - sending sms - activate user by phone number - limit pages to login - register and login with ajax - modal
+Version: 1.7.40
+Author: Hamid Alinia - idehweb
+Author URI: https://idehweb.com
+Text Domain: login-with-phone-number
+Domain Path: /languages
+*/
+
+===== trunk/login-with-phonenumber.php:29-50 =====
+        add_action('wp_enqueue_scripts', array(&$this, 'enqueue_scripts'));
+        add_action('wp_ajax_idehweb_lwp_auth_customer', array(&$this, 'idehweb_lwp_auth_customer'));
+        add_action('wp_ajax_idehweb_lwp_auth_customer_with_website', array(&$this, 'idehweb_lwp_auth_customer_with_website'));
+        add_action('wp_ajax_idehweb_lwp_activate_customer', array(&$this, 'idehweb_lwp_activate_customer'));
+        add_action('wp_ajax_idehweb_lwp_check_credit', array(&$this, 'idehweb_lwp_check_credit'));
+        add_action('wp_ajax_idehweb_lwp_get_shop', array(&$this, 'idehweb_lwp_get_shop'));
+        add_action('wp_ajax_lwp_ajax_login', array(&$this, 'lwp_ajax_login'));
+        add_action('wp_ajax_lwp_update_password_action', array(&$this, 'lwp_update_password_action'));
+        add_action('wp_ajax_lwp_enter_password_action', array(&$this, 'lwp_enter_password_action'));
+        add_action('wp_ajax_lwp_ajax_login_with_email', array(&$this, 'lwp_ajax_login_with_email'));
+        add_action('wp_ajax_lwp_ajax_verify_with_email', array(&$this, 'lwp_ajax_verify_with_email'));
+        add_action('wp_ajax_lwp_ajax_register', array(&$this, 'lwp_ajax_register'));
+        add_action('wp_ajax_lwp_activate_email', array(&$this, 'lwp_activate_email'));
+        add_action('wp_ajax_lwp_forgot_password', array(&$this, 'lwp_forgot_password'));
+        add_action('wp_ajax_lwp_verify_domain', array(&$this, 'lwp_verify_domain'));
+        add_action('wp_ajax_nopriv_lwp_verify_domain', array(&$this, 'lwp_verify_domain'));
+        add_action('wp_ajax_nopriv_lwp_ajax_login', array(&$this, 'lwp_ajax_login'));
+        add_action('wp_ajax_nopriv_lwp_ajax_login_with_email', array(&$this, 'lwp_ajax_login_with_email'));
+        add_action('wp_ajax_nopriv_lwp_ajax_verify_with_email', array(&$this, 'lwp_ajax_verify_with_email'));
+        add_action('wp_ajax_nopriv_lwp_ajax_register', array(&$this, 'lwp_ajax_register'));
+        add_action('wp_ajax_nopriv_lwp_activate_email', array(&$this, 'lwp_activate_email'));
+        add_action('wp_ajax_nopriv_lwp_update_password_action', array(&$this, 'lwp_update_password_action'));
+
+===== trunk/login-with-phonenumber.php:361-367 =====
+                            ?>
+                        </li>
+                        <li><?php _e("for more information visit: ", 'login-with-phone-number'); ?><a target="_blank"
+                                                                                                      href="https://idehweb.com/product/login-with-phone-number-in-wordpress/"><?php _e('Login with phone number', 'login-with-phone-number'); ?></a>
+                        </li>
+                    </ul>
+                </div>
+
+===== trunk/login-with-phonenumber.php:495-501 =====
+
+                ?>
+                <div class="lwp-wrap-right">
+                    <a href="https://idehweb.com/product/login-with-phone-number-in-wordpress//?utm_source=lwp-plugin&utm_medium=banner-lwp&utm_campaign=plugin-install"
+                       target="_blank">
+                        <img style="width: 100%;max-width: 100%"
+                             src="<?php echo plugins_url('/images/login-with-phone-number-wordpress-buy-pro-version.png', __FILE__) ?>"/>
+
+===== trunk/login-with-phonenumber.php:1049-1055 =====
+                                '<li>' + '<?php _e("3. now, that is your login page. check your login page with other device or browser that you are not logged in!", 'login-with-phone-number') ?>' +
+                                '</li>' +
+                                '<li>' +
+                                '<?php _e("for more information visit: ", 'login-with-phone-number') ?>' + '<a target="_blank" href="https://idehweb.com/product/login-with-phone-number-in-wordpress/">Login with phone number</a>' +
+                                '</li>' +
+                                '</ul>' +
+                                '</div>' +
+
+===== trunk/login-with-phonenumber.php:1186-1194 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/twilio-gateway-for-login-with-phone-number/"
+                               target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/twilio-logo-300x300-1.webp"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">Twilio gateway</div>
+                                    <div class="lwp-gateway-item-title-s">Internationals</div>
+
+===== trunk/login-with-phonenumber.php:1202-1210 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/textlocal-gateway-for-login-with-phone-number/"
+                               target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/textlocal-300x300.jpg"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">Textlocal gateway</div>
+                                    <div class="lwp-gateway-item-title-s">Indians</div>
+
+===== trunk/login-with-phonenumber.php:1218-1226 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/aq-sms-gateway-for-login-with-phone-number/"
+                               target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/Asqs.webp"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">AQSMS gateway</div>
+                                    <div class="lwp-gateway-item-title-s">For Russians?</div>
+
+===== trunk/login-with-phonenumber.php:1234-1241 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/mshastra-gateway/" target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/login-with-phone-number-mshastra-300x300-1.webp"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">Mshastra gateway</div>
+                                    <div class="lwp-gateway-item-title-s">For Indians?</div>
+
+===== trunk/login-with-phonenumber.php:1249-1257 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/whatsapp-gateway-for-login-with-phone-number/"
+                               target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/Whatsapp-gateway-for-login-with-phone-number.webp"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">Ultramsg (WhatsApp) gateway</div>
+                                    <div class="lwp-gateway-item-title-s">Sending OTP at WhatsApp</div>
+
+===== trunk/login-with-phonenumber.php:1265-1273 =====
+                    <div class="lwp-gateway-item">
+                        <div class="lwp-gateway-item-inside">
+
+                            <a href="https://idehweb.com/product/bluesoft-gateway-for-login-with-phone-number/"
+                               target="_blank">
+                                <img src="https://idehweb.com/wp-content/uploads/2024/05/bluesoft.webp"/>
+                                <div class="lwp-gateway-item-title">
+                                    <div class="lwp-gateway-item-title-f">Ultramsg (WhatsApp) gateway</div>
+                                    <div class="lwp-gateway-item-title-s">Sending OTP at WhatsApp</div>
+
+===== trunk/login-with-phonenumber.php:1949-1955 =====
+        if (!isset($options['idehweb_firebase_api'])) $options['idehweb_firebase_api'] = '';
+
+        echo '<input type="text" name="idehweb_lwp_settings[idehweb_firebase_api]" class="regular-text" value="' . esc_attr($options['idehweb_firebase_api']) . '" />
+		<p class="description">' . __('enter Firebase api', 'login-with-phone-number') . ' - <a  href="https://idehweb.com/send-10000-free-otp-sms-with-firebase-in-login-with-phone-number-wordpress-plugin/" target="_blank">' . __('Firebase config help - documentation', 'login-with-phone-number') . '</a></p>';
+    }
+
+    function setting_firebase_config()
+
+===== trunk/login-with-phonenumber.php:2043-2049 =====
+        if (!isset($options['idehweb_custom_api_url'])) $options['idehweb_custom_api_url'] = '';
+
+        echo '<input type="text" name="idehweb_lwp_settings[idehweb_custom_api_url]" class="regular-text" value="' . esc_attr($options['idehweb_custom_api_url']) . '" />
+		<p class="description">' . __('enter custom url', 'login-with-phone-number') . ' - <a  href="https://idehweb.com/how-to-set-up-a-custom-gateway/" target="_blank">' . __('Custom config help - documentation', 'login-with-phone-number') . '</a></p>';
+    }
+
+    function setting_custom_api_method()
+
+===== trunk/login-with-phonenumber.php:2585-2591 =====
+		<p><code>[idehweb_lwp_metas nicename="false" username="false" phone_number="true" email="false"]</code></p>';
+        echo '<div> <p>' . __('For verifying your customer email, after login/register with email, you can use this shortcode: ', 'login-with-phone-number') . '</p>
+		<p><code>[idehweb_lwp_verify_email]</code></p>';
+        echo '<p><a href="https://idehweb.com/product/login-with-phone-number-in-wordpress/" target="_blank" class="lwp_more_help">' . __('Need more help?', 'login-with-phone-number') . '</a></p>';
+        echo '</div>';
+    }
+
+
+===== trunk/login-with-phonenumber.php:2780-2827 =====
+    function enqueue_scripts()
+    {
+//        print_r("hoiihihihjihih");
+        $options = get_option('idehweb_lwp_settings');
+        if (!isset($options['idehweb_redirect_url'])) $options['idehweb_redirect_url'] = home_url();
+        if (!isset($options['idehweb_default_gateways'])) $options['idehweb_default_gateways'] = ['firebase'];
+        if (!isset($options['idehweb_use_custom_gateway'])) $options['idehweb_use_custom_gateway'] = '1';
+        if (!isset($options['idehweb_firebase_api'])) $options['idehweb_firebase_api'] = '';
+        if (!isset($options['idehweb_firebase_config'])) $options['idehweb_firebase_config'] = '';
+        if (!isset($options['idehweb_enable_timer_on_sending_sms'])) $options['idehweb_enable_timer_on_sending_sms'] = '1';
+        if (!isset($options['idehweb_timer_count'])) $options['idehweb_timer_count'] = '60';
+        if (!isset($options['idehweb_close_button'])) $options['idehweb_close_button'] = '0';
+        if (!isset($options['idehweb_position_form'])) $options['idehweb_position_form'] = '0';
+
+//        if (!isset($options['idehweb_default_gateways'])) $options['idehweb_default_gateways'] = '';
+        if (!is_array($options['idehweb_default_gateways'])) {
+            $options['idehweb_default_gateways'] = [];
+        }
+
+        $localize = array(
+            'ajaxurl' => admin_url('admin-ajax.php'),
+            'redirecturl' => $options['idehweb_redirect_url'],
+            'UserId' => 0,
+            'loadingmessage' => __('please wait...', 'login-with-phone-number'),
+            'timer' => $options['idehweb_enable_timer_on_sending_sms'],
+            'timer_count' => $options['idehweb_timer_count'],
+            'sticky' => $options['idehweb_position_form']
+        );
+
+        wp_enqueue_style('idehweb-lwp', plugins_url('/styles/login-with-phonenumber.css', __FILE__));
+
+        wp_enqueue_script('idehweb-lwp-validate-script', plugins_url('/scripts/jquery.validate.js', __FILE__), array('jquery'));
+
+
+        wp_enqueue_script('idehweb-lwp', plugins_url('/scripts/login-with-phonenumber.js', __FILE__), array('jquery'));
+
+
+        if ($options['idehweb_use_custom_gateway'] == '1' && in_array('firebase', $options['idehweb_default_gateways'])) {
+            wp_enqueue_script('lwp-firebase', 'https://www.gstatic.com/firebasejs/7.21.0/firebase-app.js', array(), false, true);
+            wp_enqueue_script('lwp-firebase-auth', 'https://www.gstatic.com/firebasejs/7.21.0/firebase-auth.js', array(), false, true);
+            wp_enqueue_script('lwp-firebase-sender', plugins_url('/scripts/firebase-sender.js', __FILE__), array('jquery'));
+
+            $localize['firebase_api'] = $options['idehweb_firebase_api'];
+        }
+
+        $localize['close_button'] = $options['idehweb_close_button'];
+        $localize['nonce'] = wp_create_nonce('lwp_login');
+        wp_localize_script('idehweb-lwp', 'idehweb_lwp', $localize);
+
+===== trunk/login-with-phonenumber.php:3803-3922 =====
+    function lwp_update_password_action()
+    {
+        if (!wp_verify_nonce($_GET['nonce'], 'lwp_login')) {
+            die ('Busted!');
+        }
+        if (!is_user_logged_in()) {
+            die ('user is not logged in!');
+        }
+
+        if (!isset($_GET['email'])) $_GET['email'] = '';
+        $email = sanitize_email($_GET['email']);
+        if ($email == "") {
+            $email = null;
+        }
+
+
+        if (!isset($_GET['role'])) $_GET['role'] = '';
+        $role = sanitize_text_field($_GET['role']);
+        if ($role == "") {
+            $role = null;
+        }
+        if (!isset($_GET['username'])) $_GET['username'] = '';
+        $username = sanitize_text_field($_GET['username']);
+        if ($username == "") {
+            $username = null;
+        }
+
+        if (!isset($_GET['nickname'])) $_GET['nickname'] = '';
+        $nickname = sanitize_text_field($_GET['nickname']);
+        if ($nickname == "") {
+            $nickname = null;
+        }
+        if (!isset($_GET['phone_number'])) $_GET['phone_number'] = '';
+        $phone_number = sanitize_text_field($_GET['phone_number']);
+        if ($phone_number == "") {
+            $phone_number = null;
+        }
+
+
+        if (isset($phone_number) && $phone_number != '' && !is_numeric($phone_number)) {
+            echo json_encode([
+                'success' => false,
+                'phone_number' => $phone_number,
+                'message' => __('Please enter correct phone number', 'login-with-phone-number')
+            ]);
+            die();
+        }
+        if (isset($email) && $email != '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            echo json_encode([
+                'success' => false,
+                'message' => __('Email is wrong!', 'login-with-phone-number')
+            ]);
+            die();
+        }
+
+        if (isset($phone_number) && !isset($email)) {
+            $ID = $this->phone_number_exist($phone_number);
+        }
+
+        if (!isset($phone_number) && isset($email) && filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $ID = email_exists($email);
+        }
+        if (!is_numeric($ID)) {
+            echo json_encode([
+                'success' => false,
+                'message' => __('Please enter correct user ID', 'login-with-phone-number')
+            ]);
+            die();
+        }
+        $current_user_id = get_current_user_id();
+        if ($current_user_id !== $ID) {
+            die ('user id not same!');
+
+        }
+        $user = get_user_by('ID', $ID);
+
+
+        $password = sanitize_text_field($_GET['password']);
+        if ($user) {
+            $update_array = [
+                'ID' => $user->ID,
+                'user_pass' => $password
+            ];
+            if (class_exists(LWP_PRO::class)) {
+
+                if (isset($role)) {
+                    $update_array['role'] = $role;
+                }
+            }
+            if (isset($nickname)) {
+                $update_array['nickname'] = $nickname;
+                $update_array['display_name'] = $nickname;
+            }
+            if (isset($username)) {
+                global $wpdb;
+                $wpdb->update(
+                    $wpdb->users,
+                    ['user_login' => $username],
+                    ['ID' => $user->ID]
+                );
+            }
+            wp_update_user($update_array);
+            update_user_meta($user->ID, 'updatedPass', 1);
+            echo json_encode([
+                'success' => true,
+                'message' => __('Password set successfully! redirecting...', 'login-with-phone-number')
+            ]);
+
+            die();
+        } else {
+
+            echo json_encode([
+                'success' => false,
+                'message' => __('User not found', 'login-with-phone-number')
+            ]);
+
+            die();
+        }
+    }
+

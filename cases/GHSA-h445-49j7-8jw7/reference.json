@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-h445-49j7-8jw7",
+  "summary": "The first patch replaced the per-table check() callback with an inline valid_hooks comparison but dropped the error-code assignment, so a malformed blob causes a memory leak instead of the original crash.",
+  "bypass_reasons": [
+    {
+      "check": "net/bridge/netfilter/ebtables.c, do_replace_finish(): the new `if (repl->valid_hooks != t->valid_hooks) goto free_unlock;` branch does not set ret. The old code set ret inside the condition (`ret = t->check(...)`).",
+      "bypass": "A user with CAP_NET_ADMIN sends EBT_SO_SET_ENTRIES with a replace blob whose valid_hooks differs from the table's, for example extra or missing hook bits. translate_table() and find_table_lock() have already succeeded, so ret is 0. The code jumps to free_unlock, cleans up the entries, frees the chainstack and returns 0. The caller do_replace() frees newinfo->entries and newinfo only when ret != 0, so both vmalloc'd buffers leak. Userspace also sees the bad table replacement as a success. Repeating the call exhausts kernel memory (DoS).",
+      "fixed_by": "net/bridge/netfilter/ebtables.c, do_replace_finish(): the second patch wraps the mismatch branch in braces and sets `ret = -EINVAL;` before `goto free_unlock`. The error now reaches do_replace(), which frees newinfo and its entries."
+    }
+  ]
+}

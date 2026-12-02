@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-ww5h-9m49-7xx4",
+  "summary": "The first patch only added key.trim() before the ^-anchored PEM matchers. trim() strips whitespace and nothing else, so a key that starts with any other character still gets classified as an HMAC secret. The second patch looks for the first '-----BEGIN ...-----' header anywhere in the key and classifies the key from there. A PEM header it doesn't recognise now throws an error instead of falling back to HMAC.",
+  "bypass_reasons": [
+    {
+      "check": "src/crypto.js, performDetectPublicKeyAlgorithms: after key.trim(), the key is still tested only with the ^-anchored publicKeyPemMatcher and privateKeyPemMatcher. If publicKeyPemMatch is null and the key contains no certificate header, the function returns hsAlgorithms.",
+      "bypass": "An RSA public key that starts with something trim() does not remove, such as '# some comment\\n', '.', NUL/SOH/ESC/DEL control characters, U+200B/U+200D/U+180E zero-width characters, an 'HTTP/1.1 200 OK\\r\\n\\r\\n' header or PGP wrapper text. The ^ anchor fails, so the key is classified as an HMAC secret. createVerifier({ key }) with no algorithms allowlist then accepts an HS256 token whose HMAC is keyed with the public key text. This is the same RSA-to-HS256 algorithm confusion attack, allowing arbitrary forged claims.",
+      "fixed_by": "src/crypto.js adds pemBeginMatcher (/-----BEGIN [A-Z0-9 ]+?-----/) and locatePem(). performDetectPublicKeyAlgorithms returns hsAlgorithms only when there is no PEM header anywhere in the key (isRawSecret). Otherwise it slices the key from the first header and runs the private, RSA-public and SPKI checks on that slice, using pem.startsWith for certificates. A header that is neither a public key nor a certificate throws 'Unsupported PEM public key.' instead of falling back to HMAC."
+    },
+    {
+      "check": "src/crypto.js, performDetectPrivateKeyAlgorithm: the 'Public keys are not supported for signing' check (trimmedKey.match(publicKeyPemMatcher)) and the private-key check (trimmedKey.match(privateKeyPemMatcher)) are also ^-anchored after trim(). If neither matches, the function returns 'HS256'.",
+      "bypass": "A public key or X.509 certificate, or an EC/RSA private key, that starts with a non-whitespace prefix (for example '# note\\n' or a zero-width character) is not caught by the public-key rejection and is not recognised as a private key. The signer silently treats it as an HMAC secret and signs HS256. This defeats the signer-side public-key rejection the first patch extended to padded keys, and leaves the signer and verifier classifying the same key differently.",
+      "fixed_by": "performDetectPrivateKeyAlgorithm now calls locatePem(). It returns 'HS256' only when there is no PEM header anywhere in the key. Otherwise it rejects keys where pem.match(publicKeyPemMatcher) or pem.startsWith(certificate header) applies, decodes private keys from the sliced pem, and throws 'Unsupported PEM private key.' for an unrecognised header instead of returning HS256."
+    }
+  ]
+}

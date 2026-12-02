@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-6r3q-mjv7-xr8m",
+  "summary": "The first patch added flattenBytesFactor/byteBudget to cap the JSON flattening amplification, but the post-ForEach array-length write checks only argumentLimit. The second patch adds the byteBudget check there.",
+  "bypass_reasons": [
+    {
+      "check": "internal/bodyprocessors/json.go, readItems: the array-length summary write after json.ForEach returns (the `if arrayLen > 0` block) checks only argumentLimit. It adds to *usedBytes but never compares it with byteBudget before writing. The other byte-budget checks (on entry to readItems and per leaf inside the ForEach callback) do not cover this write.",
+      "bypass": "A JSON body with a very long property name over many nested arrays, e.g. {\"<20000 a's>\":[[[...]]]} with 200 levels. The recursion descends first, while usedBytes is still small, so every entry check passes. Each level then writes an array-length entry keyed by the full long path while unwinding. Each level adds only one argument, so SecArgumentsLimit never trips, and no byte check runs. A 20 KB body yields about 4 MB of flattened keys (about 25 times the byte budget) with truncated=false and no error. ARGUMENTS_LIMIT_REACHED and the deny rules never trigger, and memory/CPU are amplified in ARGS_POST/ARGS_NAMES (and in RESPONSE_ARGS via ProcessResponse).",
+      "fixed_by": "internal/bodyprocessors/json.go, readItems: in the else branch of the argument-limit check, the second patch computes lenStr first. It then checks `byteBudget > 0 && *usedBytes+len(objKey)+len(lenStr) > byteBudget`; if true, it sets iterationTruncated and skips the write. Only otherwise does it append the entry and update usedBytes and argCount, matching the per-leaf budget check."
+    }
+  ]
+}

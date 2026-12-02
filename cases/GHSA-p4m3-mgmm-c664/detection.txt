@@ -1,0 +1,780 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== kernel/model/assets.go:529-604 =====
+func GetAssetAbsPath(relativePath string) (string, error) {
+	relativePath = strings.TrimSpace(relativePath)
+	if idx := strings.Index(relativePath, "?"); idx >= 0 {
+		relativePath = relativePath[:idx]
+	}
+
+	absPath, err := getAssetAbsPath(relativePath)
+	if err == nil && absPath != "" {
+		return absPath, nil
+	}
+
+	// supports URL-encoded local file names
+	unescaped, secondErr := url.PathUnescape(relativePath)
+	if secondErr == nil && unescaped != relativePath {
+		absPathUnescaped, secondErr := getAssetAbsPath(unescaped)
+		if secondErr == nil && absPathUnescaped != "" {
+			return absPathUnescaped, nil
+		}
+	}
+
+	// 优先返回原始路径错误，其次返回反转义路径错误
+	if err != nil {
+		return "", err
+	}
+	if secondErr != nil {
+		return "", secondErr
+	}
+	return "", fmt.Errorf(Conf.Language(12), relativePath)
+}
+
+func getAssetAbsPath(relativePath string) (absPath string, err error) {
+	relativePath = filepath.ToSlash(relativePath)
+	// 在 data 文件夹下搜索，主要是 data/assets 文件夹
+	p := filepath.Join(util.DataDir, relativePath)
+	if gulu.File.IsExist(p) {
+		if !gulu.File.IsSubPath(util.WorkspaceDir, p) {
+			return "", fmt.Errorf("[%s] is not sub path of workspace", p)
+		}
+		return p, nil
+	}
+
+	// 在文档同级 assets 文件夹下搜索
+	if !strings.HasPrefix(relativePath, "assets/") {
+		return "", nil
+	}
+	notebooks, err := ListNotebooks()
+	if err != nil {
+		return "", errors.New(Conf.Language(0))
+	}
+	for _, notebook := range notebooks {
+		notebookAbsPath := filepath.Join(util.DataDir, notebook.ID)
+		filelock.Walk(notebookAbsPath, func(path string, d fs.DirEntry, err error) error {
+			if isSkipFile(d.Name()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if p := filepath.ToSlash(path); strings.HasSuffix(p, relativePath) {
+				if gulu.File.IsExist(path) {
+					absPath = path
+					return fs.SkipAll
+				}
+			}
+			return nil
+		})
+
+		if "" != absPath {
+			if !gulu.File.IsSubPath(util.WorkspaceDir, absPath) {
+				return "", fmt.Errorf("[%s] is not sub path of workspace", absPath)
+			}
+			return absPath, nil
+		}
+	}
+	return "", nil
+}
+
+===== kernel/model/auth.go:52-62 =====
+var (
+	accountsMap = AccountsMap{}
+	sessionsMap = SessionsMap{}
+	sessionLock = sync.Mutex{}
+
+	jwtKey = make([]byte, 32)
+)
+
+func GetBasicAuthAccount(username string) *Account {
+	return accountsMap[username]
+}
+
+===== kernel/model/auth.go:85-161 =====
+func InitAccounts() {
+	accountsMap = AccountsMap{
+		"": &Account{}, // 匿名用户
+	}
+	for _, account := range Conf.Publish.Auth.Accounts {
+		accountsMap[account.Username] = &Account{
+			Username: account.Username,
+			Password: account.Password,
+		}
+	}
+
+	InitJWT()
+}
+
+func InitJWT() {
+	if _, err := rand.Read(jwtKey); err != nil {
+		logging.LogErrorf("generate JWT signing key failed: %s", err)
+		return
+	}
+
+	for username, account := range accountsMap {
+		// REF: https://golang-jwt.github.io/jwt/usage/create/
+		t := jwt.NewWithClaims(
+			jwt.SigningMethodHS256,
+			jwt.MapClaims{
+				"iss": iss,
+				"sub": sub,
+				"aud": aud,
+				"jti": username,
+
+				ClaimsKeyRole: RoleReader,
+			},
+		)
+		if token, err := t.SignedString(jwtKey); err != nil {
+			logging.LogErrorf("JWT signature failed: %s", err)
+			return
+		} else {
+			account.Token = token
+		}
+	}
+}
+
+func ParseJWT(tokenString string) (*jwt.Token, error) {
+	// REF: https://golang-jwt.github.io/jwt/usage/parse/
+	return jwt.Parse(
+		tokenString,
+		func(token *jwt.Token) (any, error) {
+			return jwtKey, nil
+		},
+		jwt.WithIssuer(iss),
+		jwt.WithSubject(sub),
+		jwt.WithAudience(aud),
+	)
+}
+
+func ParseXAuthToken(r *http.Request) *jwt.Token {
+	tokenString := r.Header.Get(XAuthTokenKey)
+	if tokenString != "" {
+		if token, err := ParseJWT(tokenString); err != nil {
+			logging.LogErrorf("JWT parse failed: %s", err)
+		} else {
+			return token
+		}
+	}
+	return nil
+}
+
+func GetTokenClaims(token *jwt.Token) jwt.MapClaims {
+	return token.Claims.(jwt.MapClaims)
+}
+
+func GetClaimRole(claims jwt.MapClaims) Role {
+	if role := claims[ClaimsKeyRole]; role != nil {
+		return Role(role.(float64))
+	}
+	return RoleVisitor
+}
+
+===== kernel/model/publish_access.go:245-289 =====
+func CheckAbsPathAccessableByPublishAccess(c *gin.Context, absPath string, publishAccess PublishAccess) bool {
+	absPath = filepath.Clean(absPath)
+
+	if gulu.File.IsSubPath(util.HistoryDir, absPath) {
+		return false
+	}
+
+	if gulu.File.IsSubPath(util.DataDir, absPath) {
+		relPath, err := filepath.Rel(util.DataDir, absPath)
+		if err != nil {
+			return true
+		}
+
+		relPath = strings.ReplaceAll(relPath, "\\", "/")
+
+		pathParts := strings.Split(relPath, "/")
+		if len(pathParts) <= 1 {
+			return true
+		}
+
+		if ast.IsNodeIDPattern(pathParts[0]) {
+			box := pathParts[0]
+			blockPath := "/" + strings.Join(pathParts[1:], "/")
+			passwordID, password := GetPathPasswordByPublishAccess(box, blockPath, publishAccess)
+			publishIgnore := GetDisablePublishAccess(publishAccess)
+			return CheckPathAccessableByPublishIgnore(box, blockPath, publishIgnore) && (password == "" || CheckPublishAuthCookie(c, passwordID, password))
+		} else if pathParts[0] == "assets" {
+			publishIgnore := GetDisablePublishAccess(publishAccess)
+			bts := treenode.GetBlockTreesByType("d")
+			for _, bt := range bts {
+				passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
+				if CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) && (password == "" || CheckPublishAuthCookie(c, passwordID, password)) {
+					assets, _ := DocAssets(bt.ID)
+					for _, assetPath := range assets {
+						if assetPath == relPath {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+	}
+	return true
+}
+
+===== kernel/model/role.go:27-60 =====
+const (
+	RoleAdministrator Role = iota // 管理员
+	RoleEditor                    // 编辑者
+	RoleReader                    // 读者
+	RoleVisitor                   // 匿名访问者
+)
+
+func IsValidRole(role Role, roles []Role) bool {
+	for _, role_ := range roles {
+		if role == role_ {
+			return true
+		}
+	}
+	return false
+}
+
+func IsReadOnlyRole(role Role) bool {
+	return IsValidRole(role, []Role{
+		RoleReader,
+		RoleVisitor,
+	})
+}
+
+func GetGinContextRole(c *gin.Context) Role {
+	if role, exists := c.Get(RoleContextKey); exists {
+		return role.(Role)
+	}
+
+	return RoleVisitor
+}
+
+func IsAdminRoleContext(c *gin.Context) bool {
+	return GetGinContextRole(c) == RoleAdministrator
+}
+
+===== kernel/model/session.go:207-216 =====
+func CheckAuth(c *gin.Context) {
+	// 已通过 JWT 认证
+	if role := GetGinContextRole(c); IsValidRole(role, []Role{
+		RoleAdministrator,
+		RoleEditor,
+		RoleReader,
+	}) {
+		c.Next()
+		return
+	}
+
+===== kernel/server/proxy/publish.go:32-123 =====
+type PublishServiceTransport struct{}
+
+var (
+	Host = "0.0.0.0"
+	Port = "0"
+
+	listener  net.Listener
+	server    *http.Server
+	transport = PublishServiceTransport{}
+)
+
+func InitPublishService() (uint16, error) {
+	model.InitAccounts()
+
+	if listener != nil {
+		if !model.Conf.Publish.Enable {
+			closePublishListener()
+			return 0, nil
+		}
+
+		if port, err := util.ParsePort(Port); err != nil {
+			return 0, err
+		} else if port != model.Conf.Publish.Port {
+			closePublishListener()
+			initPublishService()
+		}
+	} else {
+		if !model.Conf.Publish.Enable {
+			return 0, nil
+		}
+
+		// 启动新端口的发布服务
+		initPublishService()
+	}
+	return util.ParsePort(Port)
+}
+
+func initPublishService() {
+	if err := initPublishListener(); err == nil {
+		go startPublishReverseProxyService()
+	}
+}
+
+func initPublishListener() (err error) {
+	listener, err = net.Listen("tcp", fmt.Sprintf("%s:%d", Host, model.Conf.Publish.Port))
+	if err != nil {
+		logging.LogErrorf("start listener failed: %s", err)
+		return
+	}
+
+	_, Port, err = net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		logging.LogErrorf("split host and port failed: %s", err)
+		return
+	}
+	return
+}
+
+func closePublishListener() {
+	if server == nil {
+		return
+	}
+
+	// 关闭所有发布服务的 WebSocket 连接
+	util.ClosePublishServiceSessions()
+
+	if err := server.Shutdown(context.Background()); err != nil {
+		logging.LogErrorf("shutdown server failed: %s", err)
+	}
+
+	if err := server.Close(); err != nil {
+		logging.LogErrorf("close server failed: %s", err)
+	}
+	server, listener = nil, nil
+}
+
+func startPublishReverseProxyService() {
+	logging.LogInfof("publish service [%s:%s] is running", Host, Port)
+
+	server = &http.Server{
+		Handler: &httputil.ReverseProxy{
+			Rewrite:   rewrite,
+			Transport: transport,
+		},
+	}
+
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logging.LogErrorf("boot publish service failed: %s", err)
+	}
+
+	logging.LogInfof("publish service [%s:%s] is stopped", Host, Port)
+}
+
+===== kernel/server/proxy/publish.go:125-196 =====
+func rewrite(r *httputil.ProxyRequest) {
+	r.SetURL(util.ServerURL)
+	r.SetXForwarded()
+	// r.Out.Host = r.In.Host // if desired
+}
+
+func (PublishServiceTransport) RoundTrip(request *http.Request) (response *http.Response, err error) {
+	if model.Conf.Publish.Auth.Enable {
+		// Session Auth
+		sessionIdCookie, cookieErr := request.Cookie(model.SessionIdCookieName)
+		if cookieErr == nil {
+			// Check session ID
+			sessionID := sessionIdCookie.Value
+			if username := model.GetBasicAuthUsernameBySessionID(sessionID); username != "" {
+				// Valid session
+				if account := model.GetBasicAuthAccount(username); account != nil {
+					// Valid account
+					request.Header.Set(model.XAuthTokenKey, account.Token)
+					response, err = http.DefaultTransport.RoundTrip(request)
+					return
+				}
+
+				// Invalid account, remove session
+				model.DeleteSession(sessionID)
+			}
+		}
+
+		// Basic Auth
+		username, password, ok := request.BasicAuth()
+		account := model.GetBasicAuthAccount(username)
+		if !ok ||
+			account == nil ||
+			account.Username == "" || // 匿名用户
+			account.Password != password {
+
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     http.StatusText(http.StatusUnauthorized),
+				Proto:      request.Proto,
+				ProtoMajor: request.ProtoMajor,
+				ProtoMinor: request.ProtoMinor,
+				Request:    request,
+				Header: http.Header{
+					model.BasicAuthHeaderKey: {model.BasicAuthHeaderValue},
+				},
+				Body:          http.NoBody,
+				Close:         false,
+				ContentLength: -1,
+			}, nil
+		}
+
+		// set session cookie
+		sessionID := model.GetNewSessionID()
+		cookie := &http.Cookie{
+			Name:     model.SessionIdCookieName,
+			Value:    sessionID,
+			Path:     "/",
+			HttpOnly: true,
+		}
+		model.AddSession(sessionID, username)
+
+		// set JWT
+		request.Header.Set(model.XAuthTokenKey, account.Token)
+		response, err = http.DefaultTransport.RoundTrip(request)
+		response.Header.Add("Set-Cookie", cookie.String())
+		return
+	}
+
+	request.Header.Set(model.XAuthTokenKey, model.GetBasicAuthAccount("").Token)
+	response, err = http.DefaultTransport.RoundTrip(request)
+	return
+}
+
+===== kernel/server/serve.go:133-173 =====
+func Serve(fastMode bool, cookieKey string) {
+	gin.SetMode(gin.ReleaseMode)
+	ginServer := gin.New()
+	ginServer.UseH2C = true
+	ginServer.MaxMultipartMemory = 1024 * 1024 * 32 // 插入较大的资源文件时内存占用较大 https://github.com/siyuan-note/siyuan/issues/5023
+	ginServer.Use(
+		model.ControlConcurrency, // 请求串行化 Concurrency control when requesting the kernel API https://github.com/siyuan-note/siyuan/issues/9939
+		model.Timing,
+		model.Recover,
+		corsMiddleware(), // 后端服务支持 CORS 预检请求验证 https://github.com/siyuan-note/siyuan/pull/5593
+		jwtMiddleware,    // 解析 JWT https://github.com/siyuan-note/siyuan/issues/11364
+		gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedExtensions([]string{".pdf", ".mp3", ".wav", ".ogg", ".mov", ".weba", ".mkv", ".mp4", ".webm", ".flac"})),
+	)
+
+	sessionStore = cookie.NewStore([]byte(cookieKey))
+	sessionStore.Options(sessions.Options{
+		Path:   "/",
+		Secure: util.SSL,
+		//MaxAge:   60 * 60 * 24 * 7, // 默认是 Session
+		HttpOnly: true,
+	})
+	ginServer.Use(sessions.Sessions("siyuan", sessionStore))
+
+	serveDebug(ginServer)
+	serveAssets(ginServer)
+	serveAppearance(ginServer)
+	serveWebSocket(ginServer)
+	serveWebDAV(ginServer)
+	serveCalDAV(ginServer)
+	serveCardDAV(ginServer)
+	serveExport(ginServer)
+	serveWidgets(ginServer)
+	servePlugins(ginServer)
+	serveEmojis(ginServer)
+	serveTemplates(ginServer)
+	servePublic(ginServer)
+	serveSnippets(ginServer)
+	serveRepoDiff(ginServer)
+	serveCheckAuth(ginServer)
+	serveFixedStaticFiles(ginServer)
+	api.ServeAPI(ginServer)
+
+===== kernel/server/serve.go:182-208 =====
+	ln, err := net.Listen("tcp", host+":"+util.ServerPort)
+	if err != nil {
+		if !fastMode {
+			logging.LogErrorf("boot kernel failed: %s", err)
+			os.Exit(logging.ExitCodeUnavailablePort)
+		}
+
+		// fast 模式下启动失败则直接返回
+		return
+	}
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		if !fastMode {
+			logging.LogErrorf("boot kernel failed: %s", err)
+			os.Exit(logging.ExitCodeUnavailablePort)
+		}
+	}
+	util.ServerPort = port
+
+	model.Conf.ServerAddrs = util.GetServerAddrs()
+	model.Conf.Save()
+
+	util.ServerURL, err = url.Parse("http://127.0.0.1:" + port)
+	if err != nil {
+		logging.LogErrorf("parse server url failed: %s", err)
+	}
+
+===== kernel/server/serve.go:237-242 =====
+	go func() {
+		time.Sleep(1 * time.Second)
+		go proxy.InitFixedPortService(host, useTLS, certPath, keyPath)
+		go proxy.InitPublishService()
+		// 反代服务器启动失败不影响核心服务器启动
+	}()
+
+===== kernel/server/serve.go:302-353 =====
+func serveExport(ginServer *gin.Engine) {
+	// Potential data export disclosure security vulnerability https://github.com/siyuan-note/siyuan/issues/12213
+	exportGroup := ginServer.Group("/export/", model.CheckAuth)
+	exportBaseDir := filepath.Join(util.TempDir, "export")
+
+	// 应下载而不是查看导出的文件
+	exportGroup.GET("/*filepath", func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/export/temp/") {
+			c.File(filepath.Join(util.TempDir, c.Request.URL.Path))
+			return
+		}
+
+		filePath := strings.TrimPrefix(c.Request.URL.Path, "/export/")
+
+		decodedPath, err := url.PathUnescape(filePath)
+		if err != nil {
+			decodedPath = filePath
+		}
+
+		fullPath := filepath.Join(exportBaseDir, decodedPath)
+		if !gulu.File.IsSubPath(exportBaseDir, fullPath) {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+
+		if util.IsSensitivePath(fullPath) {
+			logging.LogErrorf("refuse to export sensitive file [%s]", c.Request.URL.Path)
+			c.Status(http.StatusForbidden)
+			return
+		}
+
+		fileInfo, err := os.Stat(fullPath)
+		if os.IsNotExist(err) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+
+		if fileInfo.IsDir() {
+			c.Status(http.StatusNotFound)
+			return
+		}
+
+		fileName := filepath.Base(decodedPath)
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileName))
+
+		c.File(fullPath)
+	})
+}
+
+===== kernel/server/serve.go:584-668 =====
+func serveAssets(ginServer *gin.Engine) {
+	ginServer.POST("/upload", model.CheckAuth, model.CheckAdminRole, model.CheckReadonly, model.Upload)
+
+	ginServer.GET("/assets/*path", model.CheckAuth, func(context *gin.Context) {
+		requestPath := context.Param("path")
+		if "/" == requestPath || "" == requestPath {
+			// 禁止访问根目录 Disable HTTP access to the /assets/ path https://github.com/siyuan-note/siyuan/issues/15257
+			context.Status(http.StatusForbidden)
+			return
+		}
+
+		relativePath := path.Join("assets", requestPath)
+		p, err := model.GetAssetAbsPath(relativePath)
+		if err != nil {
+			if strings.Contains(strings.TrimPrefix(requestPath, "/"), "/") {
+				// 再使用编码过的路径解析一次 https://github.com/siyuan-note/siyuan/issues/11823
+				dest := url.PathEscape(strings.TrimPrefix(requestPath, "/"))
+				dest = strings.ReplaceAll(dest, ":", "%3A")
+				relativePath = path.Join("assets", dest)
+				p, err = model.GetAssetAbsPath(relativePath)
+			}
+
+			if err != nil {
+				context.Status(http.StatusNotFound)
+				return
+			}
+		}
+
+		if !model.IsAdminRoleContext(context) {
+			publishAccess := model.GetPublishAccess()
+			if !model.CheckAbsPathAccessableByPublishAccess(context, p, publishAccess) {
+				context.Status(http.StatusForbidden)
+				return
+			}
+		}
+
+		if serveThumbnail(context, p, requestPath) || serveSVG(context, p) {
+			return
+		}
+
+		// 返回原始文件
+		http.ServeFile(context.Writer, context.Request, p)
+	})
+
+	ginServer.GET("/history/*path", model.CheckAuth, model.CheckAdminRole, func(context *gin.Context) {
+		p := filepath.Join(util.HistoryDir, context.Param("path"))
+		http.ServeFile(context.Writer, context.Request, p)
+	})
+}
+
+func serveSVG(context *gin.Context, assetAbsPath string) bool {
+	if strings.HasSuffix(assetAbsPath, ".svg") {
+		data, err := os.ReadFile(assetAbsPath)
+		if err != nil {
+			logging.LogErrorf("read svg file failed: %s", err)
+			return false
+		}
+
+		if !model.Conf.Editor.AllowSVGScript {
+			data = []byte(util.SanitizeSVG(string(data)))
+		}
+
+		context.Data(200, "image/svg+xml", data)
+		return true
+	}
+	return false
+}
+
+func serveThumbnail(context *gin.Context, assetAbsPath, requestPath string) bool {
+	if style := context.Query("style"); style == "thumb" && model.NeedGenerateAssetsThumbnail(assetAbsPath) { // 请求缩略图
+		thumbnailPath := filepath.Join(util.TempDir, "thumbnails", "assets", requestPath)
+		if !gulu.File.IsExist(thumbnailPath) {
+			// 如果缩略图不存在，则生成缩略图
+			err := model.GenerateAssetsThumbnail(assetAbsPath, thumbnailPath)
+			if err != nil {
+				logging.LogErrorf("generate thumbnail failed: %s", err)
+				return false
+			}
+		}
+
+		http.ServeFile(context.Writer, context.Request, thumbnailPath)
+		return true
+	}
+	return false
+}
+
+===== kernel/server/serve.go:1019-1032 =====
+func jwtMiddleware(c *gin.Context) {
+	if token := model.ParseXAuthToken(c.Request); token != nil {
+		// c.Request.Header.Del(model.XAuthTokenKey)
+		if token.Valid {
+			claims := model.GetTokenClaims(token)
+			c.Set(model.ClaimsContextKey, claims)
+			c.Set(model.RoleContextKey, model.GetClaimRole(claims))
+			c.Next()
+			return
+		}
+	}
+	c.Set(model.RoleContextKey, model.RoleVisitor)
+	c.Next()
+}
+
+===== kernel/util/path.go:401-492 =====
+// IsSensitivePath 对传入路径做统一的敏感性检测。
+func IsSensitivePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	toCheckPathLower := filepath.Clean(strings.ToLower(p))
+	toCheckNameLower := filepath.Base(toCheckPathLower)
+
+	// 敏感目录前缀（UNIX 风格）
+	prefixes := []string{
+		"/.",
+		"/etc",
+		"/root",
+		"/var",
+		"/proc",
+		"/sys",
+		"/run",
+		"/bin",
+		"/boot",
+		"/dev",
+		"/lib",
+		"/srv",
+		"/tmp",
+		"/usr",
+		"/opt",
+		"/sbin",
+	}
+	for _, pre := range prefixes {
+		if strings.HasPrefix(toCheckPathLower, pre) {
+			return true
+		}
+	}
+
+	// Windows 常见敏感目录（小写比较）
+	winPrefixes := []string{
+		`c:\windows\system32`,
+		`c:\windows\system`,
+	}
+	for _, wp := range winPrefixes {
+		if strings.HasPrefix(toCheckPathLower, strings.ToLower(wp)) {
+			return true
+		}
+	}
+
+	// Windows 开始启动菜单路径（小写比较）
+	startMenuPrefixes := []string{
+		strings.ToLower(filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu")),
+		strings.ToLower(filepath.Join(os.Getenv("ProgramData"), "Microsoft", "Windows", "Start Menu")),
+	}
+	for _, sp := range startMenuPrefixes {
+		if strings.HasPrefix(toCheckPathLower, sp) {
+			return true
+		}
+	}
+
+	// 工作空间/conf 目录（小写比较）
+	workspaceConfPrefix := strings.ToLower(filepath.Join(WorkspaceDir, "conf"))
+	if strings.HasPrefix(toCheckPathLower, workspaceConfPrefix) {
+		return true
+	}
+
+	// *.db/*.log
+	if strings.HasSuffix(p, ".db") || strings.HasSuffix(p, ".log") {
+		return true
+	}
+
+	// 用户家目录下的敏感目录（小写比较）
+	homePrefixes := []string{
+		strings.ToLower(filepath.Join(HomeDir, ".ssh")),
+		strings.ToLower(filepath.Join(HomeDir, ".config")),
+		strings.ToLower(filepath.Join(HomeDir, ".bashrc")),
+		strings.ToLower(filepath.Join(HomeDir, ".zshrc")),
+		strings.ToLower(filepath.Join(HomeDir, ".profile")),
+	}
+	for _, hp := range homePrefixes {
+		if strings.HasPrefix(toCheckPathLower, hp) {
+			return true
+		}
+	}
+
+	// 特定的文件名（小写比较）
+	namePrefixes := []string{
+		strings.ToLower("credentials"),
+		strings.ToLower("id_"),
+	}
+	for _, np := range namePrefixes {
+		if strings.HasPrefix(toCheckNameLower, np) {
+			return true
+		}
+	}
+	return false
+}
+
+===== kernel/util/working.go:300-306 =====
+	WorkspaceName = filepath.Base(WorkspaceDir)
+	ConfDir = filepath.Join(WorkspaceDir, "conf")
+	DataDir = filepath.Join(WorkspaceDir, "data")
+	RepoDir = filepath.Join(WorkspaceDir, "repo")
+	HistoryDir = filepath.Join(WorkspaceDir, "history")
+	TempDir = filepath.Join(WorkspaceDir, "temp")
+	osTmpDir := filepath.Join(TempDir, "os")
+
+===== kernel/util/working.go:383-386 =====
+var (
+	ServerURL  *url.URL // 内核服务 URL
+	ServerPort = "0"    // HTTP/WebSocket 端口，0 为使用随机端口
+

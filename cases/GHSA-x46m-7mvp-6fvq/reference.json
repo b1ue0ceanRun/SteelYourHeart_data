@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-x46m-7mvp-6fvq",
+  "summary": "The first patch added a 64-bit cast only to the AIFF frame-count calculation in ima_reader_init. Two other int-by-int multiplications that set sf.frames were left unchanged, and the second patch adds the same (sf_count_t) cast to both.",
+  "bypass_reasons": [
+    {
+      "check": "src/ima_adpcm.c, ima_reader_init, SF_FORMAT_WAV / SF_FORMAT_W64 case: `psf->sf.frames = pima->samplesperblock * pima->blocks;` has no 64-bit cast, unlike the AIFF case that the first patch fixed.",
+      "bypass": "A crafted IMA ADPCM WAV or W64 file whose header gives a large samplesperblock (with a matching blockalign, so the `samplesperblock == 2*(blocksize-4*channels)/channels+1` check passes) and enough data that blocks = datalength/blocksize is large. The product of the two ints is above INT_MAX, for example 50000*50000, so the 32-bit multiplication overflows (signed overflow is undefined behaviour) before the result is widened. The resulting wrong or negative frame count goes into psf->sf.frames, and later read, seek and length logic relies on it, which can cause a denial of service or out-of-bounds memory access.",
+      "fixed_by": "Second patch, src/ima_adpcm.c ima_reader_init, WAV/W64 case: changed to `(sf_count_t) pima->samplesperblock * pima->blocks`, so the multiplication is done in 64 bits."
+    },
+    {
+      "check": "src/ima_adpcm.c, ima_close: `psf->sf.frames = pima->samplesperblock * pima->blockcount / psf->sf.channels;` multiplies two ints with no cast.",
+      "bypass": "When an IMA ADPCM file opened for writing is closed with a large samplesperblock and a high blockcount (many blocks encoded), the int multiplication overflows before the division and the widening to sf_count_t. This is the same signed overflow and leaves sf.frames corrupted or negative on the close path, which the first patch did not touch.",
+      "fixed_by": "Second patch, src/ima_adpcm.c ima_close: changed to `(sf_count_t) pima->samplesperblock * pima->blockcount / psf->sf.channels`, so the calculation is done in 64 bits."
+    }
+  ]
+}

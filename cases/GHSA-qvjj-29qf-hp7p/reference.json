@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-qvjj-29qf-hp7p",
+  "summary": "The first patch's resetPromiseSpecies relies on things the sandbox can change: the global Object.defineProperty, Array.prototype.includes, reading p.constructor once, and instanceof against an unfrozen globalPromise. It also leaves Promise.try uncovered. The second patch does the reset with a Reflect.defineProperty reference captured before user code runs, writing an own data property. It fails closed if that write is refused, wraps Promise.try, and freezes globalPromise and its prototype.",
+  "bypass_reasons": [
+    {
+      "check": "lib/setup-sandbox.js, resetPromiseSpecies (first patch): the species reset calls the global Object.defineProperty and Array.prototype.includes at call time, so sandbox code can replace both",
+      "bypass": "Sandbox code sets `Object.defineProperty = () => {}` (or overrides `Array.prototype.includes` to return true), then sets `p.constructor = {[Symbol.species]: FakePromise}` on a promise rejected with a host-realm error, such as the TypeError from `e.name = Symbol(); e.stack`. It then calls `p.then()`. The reset silently does nothing, so V8 builds FakePromise and hands the raw host error to the attacker's reject callback without the ensureThis wrapper. From there `err.constructor.constructor('return process')()` gives host `process` and arbitrary command execution.",
+      "fixed_by": "lib/setup-sandbox.js, resetPromiseSpecies: it no longer calls `[].includes` or global `Object.defineProperty`. It always defines an own data property `constructor = localPromise` on the promise with `localReflectDefineProperty`, captured at setup, and throws a LocalError if the define fails."
+    },
+    {
+      "check": "lib/setup-sandbox.js, resetPromiseSpecies (first patch): `p.constructor[speciesSymbol]` is read once for the check, but V8 reads `constructor` again inside `then` (time-of-check vs. time-of-use)",
+      "bypass": "An accessor (getter) for `constructor` on the promise instance or on globalPromise.prototype returns a safe constructor on the first read and `{[Symbol.species]: FakePromise}` on later reads. The check passes, then V8's internal species lookup gets the fake constructor, and the unsanitized host error reaches the attacker's reject handler.",
+      "fixed_by": "lib/setup-sandbox.js, resetPromiseSpecies: it always overwrites `constructor` with an own data property set to localPromise, so no getter on the instance is consulted. The second patch also adds `Object.freeze(globalPromise.prototype)` so no accessor can be planted higher up the prototype chain."
+    },
+    {
+      "check": "lib/setup-sandbox.js (first patch): globalPromise (the parent of localPromise, reachable from the sandbox) is not frozen, so the `p instanceof globalPromise` guard in resetPromiseSpecies can be faked",
+      "bypass": "Sandbox code gets globalPromise through `Object.getPrototypeOf(Promise)` and defines `Symbol.hasInstance` on it to return false. `instanceof` then fails, the species reset is skipped entirely, and a fake species constructor receives the unsanitized rejection value.",
+      "fixed_by": "lib/setup-sandbox.js: the second patch adds `Object.freeze(globalPromise)` (along with freezing globalPromise.prototype) so Symbol.hasInstance and the constructor properties cannot be redefined."
+    },
+    {
+      "check": "lib/setup-sandbox.js (first patch): only `then` and Reflect.apply-based paths call resetPromiseSpecies; static `Promise.try` uses its `this` value as the constructor and is not covered",
+      "bypass": "`Promise.try.call(FakePromise, () => { throw hostError })`: V8 builds FakePromise directly and passes the error thrown by the callback to FakePromise's reject function. That skips the bridge's ensureThis sanitization and gives the attacker a host-realm object to climb to `process`.",
+      "fixed_by": "lib/setup-sandbox.js: the second patch replaces `globalPromise.try` with a wrapper that always calls the original with `localPromise` as `this`, ignoring the caller's `this`, and then freezes globalPromise so the wrapper cannot be swapped out."
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+Determine whether the following code contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== pheditor.php:22-25 =====
+define('PERMISSIONS', 'newfile,newdir,editfile,deletefile,deletedir,renamefile,renamedir,changepassword,uploadfile,terminal,movefile'); // empty means all
+define('PATTERN_FILES', '/^[A-Za-z0-9-_.\/]*\.(txt|php|htm|html|js|css|tpl|md|xml|json)$/i'); // empty means no pattern
+define('PATTERN_DIRECTORIES', '/^((?!backup).)*$/i'); // empty means no pattern
+define('TERMINAL_COMMANDS', 'ls,ll,cp,rm,mv,whoami,pidof,pwd,whereis,kill,php,date,cd,mkdir,chmod,chown,rmdir,touch,cat,git,find,grep,echo,tar,zip,unzip,whatis,df,help,locate,pkill,du,updatedb,composer,exit');
+
+===== pheditor.php:275-300 =====
+    $post_token = $_POST['token'] ?? null;
+    $session_token = $_SESSION['pheditor_token'] ?? null;
+
+    if (empty($post_token) || $post_token != $session_token) {
+        die(json_error('Invalid token. Please reload the page.'));
+    }
+
+    if (isset($_POST['file']) && empty($_POST['file']) === false) {
+        $_POST['file'] = base64_decode($_POST['file']);
+
+        if (empty(PATTERN_FILES) === false && !preg_match(PATTERN_FILES, basename($_POST['file']))) {
+            die(json_error('Invalid file pattern'));
+        }
+    }
+
+    foreach (['file', 'dir', 'path', 'name', 'destination'] as $value) {
+        if (isset($_POST[$value]) && empty($_POST[$value]) === false) {
+            $value = urldecode($_POST[$value]);
+
+            if (strpos($value, '../') !== false || strpos($value, '..\\') !== false) {
+                die(json_error('Invalid path'));
+            }
+        }
+    }
+
+    switch ($_POST['action']) {
+
+===== pheditor.php:544-586 =====
+        case 'terminal':
+            if (in_array('terminal', $permissions) !== false && isset($_POST['command'], $_POST['dir'])) {
+                if (function_exists('shell_exec') === false) {
+                    echo json_error("shell_exec function is disabled\n");
+
+                    exit;
+                }
+
+                set_time_limit(15);
+
+                $command  = $_POST['command'];
+                $dir = $_POST['dir'];
+
+                if (strpos($command, '&') !== false || strpos($command, ';') !== false || strpos($command, '||') !== false || strpos($command, '$') !== false) {
+                    echo json_error("Illegal character(s) in command (& ; ||)\n");
+
+                    exit;
+                }
+
+                $command_found = false;
+                $terminal_commands = explode(',', TERMINAL_COMMANDS);
+
+                foreach ($terminal_commands as $value) {
+                    $value = trim($value);
+
+                    if (strlen($command) >= strlen($value) && substr($command, 0, strlen($value)) == $value) {
+                        $command_found = true;
+
+                        break;
+                    }
+                }
+
+                if ($command_found === false) {
+                    foreach ($terminal_commands as $key => $value) {
+                        $commands[$key % 3] = isset($commands[$key % 3]) ? $commands[$key % 3] . "\t" . $value : $value;
+                    }
+
+                    echo json_error("<span class=\"text-danger\">Command not allowed</span>\n<span class=\"text-success\">Available commands:</span>\n" . implode("\n", $commands) . "\n");
+
+                    exit;
+                }
+
+                $output = shell_exec((empty($dir) ? null : 'cd ' . escapeshellarg($dir) . ' && ') . $command . ' && echo \ ; pwd');

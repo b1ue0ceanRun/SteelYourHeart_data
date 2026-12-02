@@ -1,0 +1,540 @@
+Determine whether the following code contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== trestle/common/file_utils.py:95-122 =====
+def is_directory_name_allowed(name: str) -> bool:
+    """Determine whether a directory name, which is a 'non-core-OSCAL activity/directory is allowed.
+
+    args:
+        name: the name which is assumed may take the form of a relative path for task/subtasks.
+
+    Returns:
+        Whether the name is allowed or not allowed (interferes with assumed project directories such as catalogs).
+    """
+    # Task must not use an OSCAL directory
+    # Task must not self-interfere with a project
+    pathed_name = pathlib.Path(name)
+
+    root_path = pathed_name.parts[0]
+    if root_path in const.MODEL_TYPE_TO_MODEL_DIR.values():
+        logger.warning('Task name is the same as an OSCAL schema name.')
+        return False
+    if root_path[0] == '.':
+        logger.warning('Task name must not start with "."')
+        return False
+    if pathed_name.suffix != '':
+        # Does it look like a file
+        logger.warning('Task name must not look like a file path (e.g. contain a suffix')
+        return False
+    if '__global__' in pathed_name.parts:
+        logger.warning('Task name cannot contain __global__')
+        return False
+    return True
+
+===== trestle/common/file_utils.py:300-308 =====
+def prune_empty_dirs(file_path: pathlib.Path, pattern: str) -> None:
+    """Remove directories with no subdirs and with no files matching pattern."""
+    deleted: Set[str] = set()
+    # this traverses from leaf nodes upward so only needs one traversal
+    for current_dir, subdirs, _ in os.walk(str(file_path), topdown=False):
+        true_dirs = [subdir for subdir in subdirs if os.path.join(current_dir, subdir) not in deleted]
+        if not true_dirs and not any(glob.glob(f'{current_dir}/{pattern}')):
+            shutil.rmtree(current_dir)
+            deleted.add(current_dir)
+
+===== trestle/core/catalog/catalog_api.py:42-87 =====
+    def __init__(self, catalog: Optional[cat.Catalog], context: Optional[ControlContext] = None):
+        """Initialize catalog api."""
+        if not catalog:
+            # catalog assemble initializes with no catalog but may merge into an existing one later
+            logger.debug('No catalog was provided in CatalogAPI init, generating a new one.')
+            catalog = gens.generate_sample_model(cat.Catalog)
+        self._catalog = catalog
+        self._catalog_interface = CatalogInterface(self._catalog)
+        self._writer = CatalogWriter(self._catalog_interface)
+        self._reader = CatalogReader(self._catalog_interface)
+        self._merger = CatalogMerger(self._catalog_interface)
+        self._context = context
+
+    def update_context(self, context: ControlContext) -> None:
+        """Update current context."""
+        if not context:
+            raise TrestleError('ControlContext cannot be empty.')
+        self._context = context
+
+    def write_catalog_as_markdown(self, label_as_key: bool = False) -> None:
+        """
+        Write out the catalog controls from dict as markdown files to the specified directory.
+
+        Args:
+            label_as_key: Whether to use label_as_key for part_id to label map
+
+        Returns:
+            None
+        """
+        # create the directory in which to write the control markdown files
+        self._context.md_root.mkdir(exist_ok=True, parents=True)
+
+        part_id_map = self._catalog_interface.get_statement_part_id_map(label_as_key=label_as_key)
+
+        if self._context.purpose == ContextPurpose.PROFILE:
+            found_alters, _, _ = self.read_additional_content_from_md(label_as_key=True)
+            self._writer.write_catalog_as_profile_markdown(self._context, part_id_map, found_alters)
+        elif self._context.purpose == ContextPurpose.COMPONENT:
+            self._writer.write_catalog_as_component_markdown(self._context, part_id_map)
+        elif self._context.purpose == ContextPurpose.SSP:
+            self._writer.write_catalog_as_ssp_markdown(self._context, part_id_map)
+        else:
+            self._writer.write_catalog_as_catalog(self._context, part_id_map)
+
+        # prune any directories that have no markdown files
+        prune_empty_dirs(self._context.md_root, '*.md')
+
+===== trestle/core/catalog/catalog_writer.py:406-409 =====
+    def write_catalog_as_catalog(self, context: ControlContext, part_id_map: Dict[str, Dict[str, str]]) -> None:
+        """Write the catalog as a simple catalog."""
+        # write out the controls
+        for control in self._catalog_interface.get_all_controls_from_catalog(True):
+
+===== trestle/core/catalog/catalog_writer.py:444-463 =====
+            self._write_control_into_dir(new_context, control, part_id_map, [])
+
+    def _write_control_into_dir(
+        self,
+        context: ControlContext,
+        control: cat.Control,
+        part_id_map: Dict[str, Dict[str, str]],
+        found_control_alters: List[prof.Alter],
+    ):
+        # we need to create the dir structure on demand because we don't know a priori what groups are included
+        _, group_title, _ = self._catalog_interface.get_group_info_by_control(control.id)
+        group_dir = context.md_root
+        control_path = self._catalog_interface.get_control_path(control.id)
+        for sub_dir in control_path:
+            group_dir = group_dir / sub_dir
+            if not group_dir.exists():
+                group_dir.mkdir(parents=True, exist_ok=True)
+
+        writer = ControlWriter()
+        writer.write_control_for_editing(context, control, group_dir, group_title, part_id_map, found_control_alters)
+
+===== trestle/core/commands/author/catalog.py:48-54 =====
+    def _init_arguments(self) -> None:
+        name_help_str = 'Name of the catalog model in the trestle workspace'
+        self.add_argument('-n', '--name', help=name_help_str, required=True, type=str)
+        self.add_argument(
+            '-o', '--output', help='Name of the output generated catalog markdown folder', required=True, type=str
+        )  # noqa E501
+        self.add_argument('-fo', '--force-overwrite', help=const.HELP_FO_OUTPUT, required=False, action='store_true')
+
+===== trestle/core/commands/author/catalog.py:65-126 =====
+    def _run(self, args: argparse.Namespace) -> int:
+        try:
+            log.set_log_level_from_args(args)
+            trestle_root = args.trestle_root
+            if not file_utils.is_directory_name_allowed(args.output):
+                raise TrestleError(f'{args.output} is not an allowed directory name')
+
+            if args.force_overwrite:
+                try:
+                    logger.info(f'Overwriting the content in {args.output} folder.')
+                    clear_folder(pathlib.Path(args.output))
+                except TrestleError as e:  # pragma: no cover
+                    raise TrestleError(f'Unable to overwrite contents in {args.output} folder: {e}')
+
+            yaml_header: Dict[str, Any] = {}
+            if args.yaml_header:
+                try:
+                    logging.debug(f'Loading yaml header file {args.yaml_header}')
+                    yaml = YAML(typ='safe')
+                    yaml_header = yaml.load(pathlib.Path(args.yaml_header).open('r'))
+                except YAMLError as e:
+                    raise TrestleError(f'YAML error loading yaml header {args.yaml_header} for ssp generation: {e}')
+
+            catalog_path = trestle_root / f'catalogs/{args.name}/catalog.json'
+
+            markdown_path = trestle_root / args.output
+
+            return self.generate_markdown(
+                trestle_root, catalog_path, markdown_path, yaml_header, args.overwrite_header_values
+            )
+        except Exception as e:  # pragma: no cover
+            return handle_generic_command_exception(e, logger, 'Error occurred when generating markdown for catalog')
+
+    def generate_markdown(
+        self,
+        trestle_root: pathlib.Path,
+        catalog_path: pathlib.Path,
+        markdown_path: pathlib.Path,
+        yaml_header: Dict[str, Any],
+        overwrite_header_values: bool,
+    ) -> int:
+        """Generate markdown for the controls in the catalog."""
+        try:
+            catalog = load_validate_model_path(trestle_root, catalog_path)
+            context = ControlContext.generate(
+                ContextPurpose.CATALOG,
+                True,
+                trestle_root,
+                markdown_path,
+                cli_yaml_header=yaml_header,
+                overwrite_header_values=overwrite_header_values,
+                set_parameters_flag=True,
+            )
+            catalog_api = CatalogAPI(catalog=catalog, context=context)
+            catalog_api.write_catalog_as_markdown()
+
+        except TrestleNotFoundError as e:
+            raise TrestleError(f'Catalog {catalog_path} not found for load: {e}')
+        except Exception as e:
+            raise TrestleError(f'Error generating markdown for controls in {catalog_path}: {e}')
+
+        return CmdReturnCodes.SUCCESS.value
+
+===== trestle/core/commands/author/jinja.py:1-45 =====
+# -*- mode:python; coding:utf-8 -*-
+
+# Copyright (c) 2021 IBM Corp. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Trestle Commands."""
+
+import argparse
+import logging
+import operator
+import pathlib
+import re
+from typing import Any, Dict, Optional
+
+from jinja2 import Environment, FileSystemLoader, Template
+
+from ruamel.yaml import YAML
+
+from trestle.common import const, log
+from trestle.common.err import TrestleIncorrectArgsError, handle_generic_command_exception
+from trestle.common.load_validate import load_validate_model_name
+from trestle.core.remote.security import PathSecurityValidator
+from trestle.common.model_utils import ModelUtils
+from trestle.core.catalog.catalog_interface import CatalogInterface
+from trestle.core.commands.command_docs import CommandPlusDocs
+from trestle.core.commands.common.return_codes import CmdReturnCodes
+from trestle.core.control_interface import ControlInterface, ParameterRep
+from trestle.core.docs_control_writer import DocsControlWriter
+from trestle.core.jinja.ext import extensions
+from trestle.core.profile_resolver import ProfileResolver
+from trestle.core.ssp_io import SSPMarkdownWriter
+from trestle.oscal.profile import Profile
+from trestle.oscal.ssp import SystemSecurityPlan
+
+logger = logging.getLogger(__name__)
+
+===== trestle/core/commands/author/jinja.py:48-53 =====
+class JinjaCmd(CommandPlusDocs):
+    """Transform an input template to an output document using jinja templating."""
+
+    name = 'jinja'
+
+    def _init_arguments(self) -> None:
+
+===== trestle/core/commands/author/jinja.py:177-316 =====
+    @staticmethod
+    def jinja_ify(
+        trestle_root: pathlib.Path,
+        r_input_file: pathlib.Path,
+        r_output_file: pathlib.Path,
+        ssp: Optional[str],
+        profile: Optional[str],
+        lut: Dict[str, Any],
+        number_captions: Optional[bool] = False,
+        parameters_formatting: Optional[str] = None,
+        value_assigned_prefix: Optional[str] = None,
+        value_not_assigned_prefix: Optional[str] = None,
+    ) -> int:
+        """Run jinja over an input file with additional booleans."""
+        template_folder = pathlib.Path.cwd()
+        jinja_env = JinjaCmd._create_jinja_environment(template_folder)
+        template = jinja_env.get_template(str(r_input_file))
+        # create boolean dict
+        if operator.xor(bool(ssp), bool(profile)):
+            raise TrestleIncorrectArgsError('Both SSP and profile should be provided or not at all')
+
+        if ssp:
+            # name lookup
+            ssp_data, _ = load_validate_model_name(trestle_root, ssp, SystemSecurityPlan)
+            lut['ssp'] = ssp_data
+            profile_path = ModelUtils.get_model_path_for_name_and_class(trestle_root, profile, Profile)
+            profile_resolver = ProfileResolver()
+            resolved_catalog = profile_resolver.get_resolved_profile_catalog(
+                trestle_root,
+                profile_path,
+                False,
+                False,
+                parameters_formatting,
+                ParameterRep.ASSIGNMENT_FORM,
+                False,
+                value_assigned_prefix,
+                value_not_assigned_prefix,
+            )
+
+            ssp_writer = SSPMarkdownWriter(trestle_root)
+            ssp_writer.set_ssp(ssp_data)
+            ssp_writer.set_catalog(resolved_catalog)
+            lut['catalog'] = resolved_catalog
+            lut['catalog_interface'] = CatalogInterface(resolved_catalog)
+            lut['control_interface'] = ControlInterface()
+            lut['control_writer'] = DocsControlWriter()
+            lut['ssp_md_writer'] = ssp_writer
+
+        output = JinjaCmd.render_template(template, lut, template_folder)
+
+        # Validate output path to prevent path traversal
+        output_file = trestle_root / r_output_file
+        PathSecurityValidator.validate_local_path(output_file, trestle_root)
+
+        if number_captions:
+            output_file.open('w', encoding=const.FILE_ENCODING).write(_number_captions(output))
+        else:
+            output_file.open('w', encoding=const.FILE_ENCODING).write(output)
+
+        return CmdReturnCodes.SUCCESS.value
+
+    @staticmethod
+    def jinja_multiple_md(
+        trestle_root: pathlib.Path,
+        r_input_file: pathlib.Path,
+        r_output_file: pathlib.Path,
+        profile_name: Optional[str],
+        lut: Dict[str, Any],
+        parameters_formatting: Optional[str] = None,
+        value_assigned_prefix: Optional[str] = None,
+        value_not_assigned_prefix: Optional[str] = None,
+    ) -> int:
+        """Output profile as multiple markdown files using Jinja."""
+        template_folder = pathlib.Path.cwd()
+
+        # Output to multiple markdown files
+        profile, profile_path = ModelUtils.load_model_for_class(trestle_root, profile_name, Profile)
+        profile_resolver = ProfileResolver()
+        resolved_catalog = profile_resolver.get_resolved_profile_catalog(
+            trestle_root,
+            profile_path,
+            False,
+            False,
+            parameters_formatting,
+            ParameterRep.ASSIGNMENT_FORM,
+            False,
+            value_assigned_prefix,
+            value_not_assigned_prefix,
+        )
+        catalog_interface = CatalogInterface(resolved_catalog)
+
+        # Generate a single markdown page for each control per each group
+        for group in catalog_interface.get_all_groups_from_catalog():
+            for control in catalog_interface.get_sorted_controls_in_group(group.id):
+                _, group_title, _ = catalog_interface.get_group_info_by_control(control.id)
+                group_dir = r_output_file
+                control_path = catalog_interface.get_control_path(control.id)
+                for sub_dir in control_path:
+                    group_dir = group_dir / sub_dir
+                    # Validate directory path to prevent path traversal before creating directories
+                    full_group_dir = trestle_root / group_dir
+                    PathSecurityValidator.validate_local_path(full_group_dir, trestle_root)
+                    if not full_group_dir.exists():
+                        full_group_dir.mkdir(parents=True, exist_ok=True)
+
+                control_writer = DocsControlWriter()
+
+                jinja_env = JinjaCmd._create_jinja_environment(template_folder)
+                template = jinja_env.get_template(str(r_input_file))
+                lut['catalog_interface'] = catalog_interface
+                lut['control_interface'] = ControlInterface()
+                lut['control_writer'] = control_writer
+                lut['control'] = control
+                lut['profile'] = profile
+                lut['group_title'] = group_title
+                output = JinjaCmd.render_template(template, lut, template_folder)
+
+                # Validate output path to prevent path traversal
+                relative_output_path = group_dir / pathlib.Path(control.id + const.MARKDOWN_FILE_EXT)
+                output_file = trestle_root / relative_output_path
+                PathSecurityValidator.validate_local_path(output_file, trestle_root)
+
+                output_file.open('w', encoding=const.FILE_ENCODING).write(output)
+
+        return CmdReturnCodes.SUCCESS.value
+
+    @staticmethod
+    def _create_jinja_environment(template_folder: pathlib.Path) -> Environment:
+        """Create the trusted Jinja environment used for loading template files."""
+        return Environment(
+            loader=FileSystemLoader(template_folder), extensions=extensions(), trim_blocks=True, autoescape=True
+        )
+
+    @staticmethod
+    def render_template(template: Template, lut: Dict[str, Any], template_folder: pathlib.Path) -> str:
+        """Render a trusted template exactly once to avoid recursive SSTI of untrusted data."""
+        return template.render(**lut)
+
+
+def _number_captions(md_body: str) -> str:
+
+===== trestle/core/commands/common/cmd_utils.py:42-49 =====
+def clear_folder(folder_path: pathlib.Path) -> None:
+    """Clear all contents of the specified folder."""
+    if not folder_path.exists() or not folder_path.is_dir():
+        return
+    try:
+        shutil.rmtree(folder_path)
+    except OSError as e:  # pragma: no cover
+        raise TrestleError(f'Error deleting contents of {folder_path}: {e}')
+
+===== trestle/core/control_context.py:40-128 =====
+class ControlContext:
+    """Class encapsulating control markdown usage."""
+
+    purpose: ContextPurpose
+    to_markdown: bool
+    trestle_root: pathlib.Path
+    md_root: pathlib.Path
+    prompt_responses: bool
+    include_all_parts: bool
+    overwrite_header_values: bool
+    set_parameters_flag: bool
+    cli_yaml_header: Optional[Dict[Any, Any]] = None
+    sections_dict: Optional[Dict[str, str]] = None
+    profile: Optional[prof.Profile] = None
+    required_sections: Optional[List[str]] = None
+    allowed_sections: Optional[List[str]] = None
+    comp_def: Optional[comp.ComponentDefinition] = None
+    comp_name: Optional[str] = None
+    component: Optional[comp.DefinedComponent] = None
+    comp_def_name_list: Optional[List[str]] = None
+    inherited_props: Optional[Dict[str, Any]] = None
+    rules_dict: Optional[Dict[str, Dict[str, Any]]] = None
+    rules_params_dict: Optional[Dict[str, Dict[str, Any]]] = None
+    control_implementation: Optional[comp.ControlImplementation] = None
+    uri_name_map: Optional[Dict[str, str]] = None
+    comp_dict: Optional[CompDict] = None
+    merged_header: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def generate(
+        cls,
+        purpose: ContextPurpose,
+        to_markdown: bool,
+        trestle_root: pathlib.Path,
+        md_root: pathlib.Path,
+        prompt_responses: bool = False,
+        include_all_parts: bool = False,
+        overwrite_header_values: bool = False,
+        set_parameters_flag: bool = False,
+        cli_yaml_header: Optional[Dict[Any, Any]] = None,
+        sections_dict: Optional[Dict[str, str]] = None,
+        profile: Optional[prof.Profile] = None,
+        required_sections: Optional[List[str]] = None,
+        allowed_sections: Optional[List[str]] = None,
+        comp_def: Optional[comp.ComponentDefinition] = None,
+        comp_name: Optional[str] = None,
+        component: Optional[comp.DefinedComponent] = None,
+        comp_def_name_list: Optional[List[str]] = None,
+        inherited_props: Optional[Dict[str, Any]] = None,
+        rules_dict: Optional[Dict[str, Dict[str, Any]]] = None,
+        rules_params_dict: Optional[Dict[str, Dict[str, Any]]] = None,
+        control_implementation: Optional[comp.ControlImplementation] = None,
+        uri_name_map: Optional[Dict[str, str]] = None,
+        comp_dict: Optional[CompDict] = None,
+        merged_header: Optional[Dict[str, Any]] = None,
+    ) -> ControlContext:
+        """Generate control context of the needed type."""
+        context = cls(
+            purpose,
+            to_markdown,
+            trestle_root,
+            md_root,
+            prompt_responses,
+            include_all_parts,
+            overwrite_header_values,
+            set_parameters_flag,
+            cli_yaml_header=cli_yaml_header,
+            sections_dict=sections_dict,
+            profile=profile,
+            required_sections=required_sections,
+            allowed_sections=allowed_sections,
+            comp_def=comp_def,
+            comp_name=comp_name,
+            component=component,
+            comp_def_name_list=comp_def_name_list,
+            inherited_props=inherited_props,
+            rules_dict=rules_dict,
+            rules_params_dict=rules_params_dict,
+            control_implementation=control_implementation,
+            uri_name_map=uri_name_map,
+            comp_dict=comp_dict,
+        )
+        context.cli_yaml_header = as_dict(cli_yaml_header)
+        context.sections_dict = as_dict(sections_dict)
+        context.merged_header = as_dict(merged_header)
+        # catalog generate always sets params
+        if to_markdown:
+            context.set_parameters = True
+        return context
+
+===== trestle/core/control_writer.py:514-518 =====
+        if ControlInterface.is_withdrawn(control):
+            logger.debug(f'Not writing out control {control.id} since it is marked Withdrawn.')
+            return
+
+        control_file = dest_path / (control.id + const.MARKDOWN_FILE_EXT)
+
+===== trestle/core/control_writer.py:542-543 =====
+        # begin adding info to the md file
+        self._md_file = MDWriter(control_file, header_comment_dict)
+
+===== trestle/core/control_writer.py:592-592 =====
+        self._md_file.write_out()
+
+===== trestle/core/remote/security.py:326-360 =====
+    def validate_local_path(local_path: pathlib.Path, trestle_root: pathlib.Path) -> None:
+        """
+        Validate that a local file path stays within the trestle workspace.
+
+        Uses path resolution and is_relative_to() to ensure the resolved local path
+        is actually within the trestle root directory, preventing path traversal attacks.
+
+        Args:
+            local_path: The proposed local file path to validate
+            trestle_root: The trestle root directory that must contain the local_path
+
+        Raises:
+            TrestleError: If local_path resolves outside trestle_root
+
+        Example:
+            >>> trestle_root = pathlib.Path('/home/user/trestle-workspace')
+            >>> local_path = trestle_root / 'catalogs' / '..' / '..' / 'etc' / 'passwd'
+            >>> validate_local_path(local_path, trestle_root)  # Raises TrestleError
+        """
+        # Resolve both paths to absolute, normalized paths
+        resolved_local = local_path.resolve()
+        resolved_root = trestle_root.resolve()
+
+        try:
+            # Check if local path is relative to (within) trestle root
+            resolved_local.relative_to(resolved_root)
+
+        except ValueError as e:
+            # relative_to() raises ValueError if path is not relative to root
+            raise TrestleError(
+                f'Security violation: Path traversal blocked. '
+                f'Attempted to access "{resolved_local}" which is outside '
+                f'the trestle workspace "{resolved_root}"'
+            ) from e
+        except Exception as e:

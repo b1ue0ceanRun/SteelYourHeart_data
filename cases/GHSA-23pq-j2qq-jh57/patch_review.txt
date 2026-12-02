@@ -1,0 +1,620 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/admin/modules/settings/class-wpfnl-settings.php b/trunk/admin/modules/settings/class-wpfnl-settings.php
+--- a/trunk/admin/modules/settings/class-wpfnl-settings.php
++++ b/trunk/admin/modules/settings/class-wpfnl-settings.php
+@@ -590,17 +590,21 @@ public static function wpfnl_show_log( $payload ) {
+      */
+     public static function wpfnl_delete_log( $payload ) {
+         if( isset($payload['logKey']) ){
+-            $key = $payload['logKey'];
++            $key        = sanitize_file_name( basename( $payload['logKey'] ) );
+             $upload_dir = wp_upload_dir( null, false );
+-            $file_name = $upload_dir['basedir'].'/wpfunnels/wpfunnels-logs/'.$key;
+-
+-            $response = \Wpfnl_Logger::delete_log_file( $file_name );
+-            if( $response ){
+-                return array(
+-                    'success' => true,
+-                );
++            $log_dir    = $upload_dir['basedir'].'/wpfunnels/wpfunnels-logs/';
++            $file_name  = $log_dir . $key;
++
++            // Verify the resolved path is within the log directory
++            $real_file    = realpath($file_name);
++            $real_log_dir = realpath($log_dir);
++            
++            if ( $real_file && $real_log_dir && strpos( $real_file, $real_log_dir ) === 0 ) {
++                $response = \Wpfnl_Logger::delete_log_file( $file_name );
++                if( $response ){
++                    return array('success' => true);
++                }
+             }
+-
+         }
+ 
+         return array(
+diff --git a/trunk/public/class-wpfnl-public.php b/trunk/public/class-wpfnl-public.php
+--- a/trunk/public/class-wpfnl-public.php
++++ b/trunk/public/class-wpfnl-public.php
+@@ -1149,8 +1149,11 @@ public function register_optin_user($step_id, $post_action, $action_type, $recor
+ 		// Extract user's email for potential login and registration.
+ 		$login = $user_info['email'] ? strstr($user_info['email'], '@', true) : '';
+ 
++		// Check WordPress site-wide registration setting FIRST.
++    	$can_register = get_option('users_can_register');
++
+ 		// Check if opt-in registration is allowed and perform related actions.
+-		if (!empty($post_data['optin_allow_registration']) && $post_data['optin_allow_registration'] == 'yes') {
++		if ( $can_register && !empty($post_data['optin_allow_registration']) && $post_data['optin_allow_registration'] == 'yes') {
+ 			// Create user account based on the extracted login and post data.
+ 			Ajax_Handler::create_user_optin_allow_registration($login, $post_data);
+ 		}
+diff --git a/trunk/vendor/composer/installed.php b/trunk/vendor/composer/installed.php
+--- a/trunk/vendor/composer/installed.php
++++ b/trunk/vendor/composer/installed.php
+@@ -3,7 +3,7 @@
+         'name' => 'wpfunnels/wpfunnels',
+         'pretty_version' => 'dev-master',
+         'version' => 'dev-master',
+-        'reference' => 'f42b0345db6993512b81a86f014ef7e19079ed9a',
++        'reference' => 'bca7bb1158aa92827f4e175f09107e92c9e4c442',
+         'type' => 'project',
+         'install_path' => __DIR__ . '/../../',
+         'aliases' => array(),
+@@ -196,7 +196,7 @@
+         'wpfunnels/wpfunnels' => array(
+             'pretty_version' => 'dev-master',
+             'version' => 'dev-master',
+-            'reference' => 'f42b0345db6993512b81a86f014ef7e19079ed9a',
++            'reference' => 'bca7bb1158aa92827f4e175f09107e92c9e4c442',
+             'type' => 'project',
+             'install_path' => __DIR__ . '/../../',
+             'aliases' => array(),
+diff --git a/trunk/wpfnl.php b/trunk/wpfnl.php
+--- a/trunk/wpfnl.php
++++ b/trunk/wpfnl.php
+@@ -15,7 +15,7 @@
+  * Plugin Name:       WPFunnels
+  * Plugin URI:        https://getwpfunnels.com
+  * Description:       Easiest 💥 Sales Funnel Builder 💥 For WordPress & WooCommerce by WPFunnels - Generate Leads & Craft A Highly-Converting Sales Journey In Minutes
+- * Version:           3.6.2
++ * Version:           3.6.3
+  * Author:            WPFunnels Team
+  * Author URI:        https://getwpfunnels.com
+  * License:           GPL-2.0+
+@@ -39,7 +39,7 @@
+  */
+ 
+ if ( ! defined( 'WPFNL_VERSION' ) ) {
+-	define('WPFNL_VERSION', '3.6.2');
++	define('WPFNL_VERSION', '3.6.3');
+ }
+ 
+ if ( ! defined( 'WPFNL_FILE' ) ) {
+
+===== tags/3.6.3/includes/class-wpfnl.php:248-272 =====
+    public function __construct()
+    {
+        if (defined('WPFNL_VERSION')) {
+            $this->version = WPFNL_VERSION;
+        } else {
+            $this->version = '1.0.0';
+        }
+
+        $this->plugin_name = 'wpfunnels';
+        $this->load_dependencies();
+        $this->init_rest_api();
+        $this->init_setup_wizard();
+
+
+        /*if( !Wpfnl_functions::is_plugin_activated('woocommerce/woocommerce.php') ) {
+			add_action( 'admin_enqueue_scripts', [$this, 'enqueue_scripts'] );
+			add_action( 'wp_ajax_plugin_install_success', array($this, 'plugin_install_success') );
+			add_action( 'admin_notices', array('WPFunnels\Admin\Notices\Notice', 'woocommerce_dependency_notice') );
+			return;
+		}*/
+
+		// load core modules
+		add_action( 'admin_footer', array($this, 'admin_footer_style') );
+		add_action( 'wpfunnels/pro_init', array( $this, 'after_pro_plugin_init' ) );
+		add_action( 'plugins_loaded', array($this, 'load_plugin'), 9 );
+
+===== tags/3.6.3/includes/class-wpfnl.php:388-411 =====
+    public function load_plugin() {
+		$this->batch			= new Wpfnl_Batch();
+		$this->init();
+
+		do_action( 'wpfunnels/init' );
+	}
+
+    public function init() {
+        $this->admin 					= new Admin( $this->get_plugin_name(), $this->get_version() );
+        $this->frontend                 = Wpfnl_Public::getInstance();
+        $this->cpt                      = new CPT();
+        $this->menu                     = new Menu();
+        $this->funnel_store             = new Funnel_Store();
+        $this->step_store               = new Step_Store();
+        $this->template_manager         = new TemplateLibrary\Manager();
+
+        $this->widget_manager           = Widget_Manager::getInstance()->init();
+        $this->page_templates           = new PageTemplates\Manager();
+        $this->admin_notice             = new Notice();
+        $this->admin_banner             = new SpecialOccasionBanner('halloween', '2025-10-10 14:00:01', '2025-10-20 23:59:59', 'https://getwpfunnels.com/pricing/?utm_source=plugin&utm_medium=dashboard-banner-wpf&utm_campaign=halloween25');
+        $this->order_bump_actions       = new Wpfnl_Order_Bump_Action();
+        $this->meta                     = new Wpfnl_Default_Meta();
+        $this->shortcodes				= Wpfnl_Shortcodes::getInstance()->init();
+		$this->ajax_handler 			= new Ajax_Handler();
+
+===== tags/3.6.3/includes/class-wpfnl.php:545-548 =====
+    public function run()
+    {
+        $this->loader->run();
+    }
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-ajax-handler.php:31-40 =====
+	public function __construct() {
+		add_action( 'wp_ajax_wpfnl_optin_submission', [ $this, 'optin_form_submission' ] );
+		add_action( 'wp_ajax_nopriv_wpfnl_optin_submission', [ $this, 'optin_form_submission' ] );
+
+		add_action( 'wp_ajax_wpfnl_shortcode_optin_submission', [ $this, 'wpfnl_shortcode_optin_submission' ] );
+		add_action( 'wp_ajax_nopriv_wpfnl_shortcode_optin_submission', [ $this, 'wpfnl_shortcode_optin_submission' ] );
+
+		add_action( 'wp_ajax_wpfnl_gutenberg_optin_submission', [ $this, 'gutenberg_optin_form_submission' ] );
+		add_action( 'wp_ajax_nopriv_wpfnl_gutenberg_optin_submission', [ $this, 'gutenberg_optin_form_submission' ] );
+
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-ajax-handler.php:237-249 =====
+	private function prepare_query_param( $name, $query ) {
+		$query_param = [ 'optin' => true, 'uname' => $name, ];
+
+		$required_keys = [ 'wpfnl-order', 'wpfnl-key', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content' ];
+
+		foreach( $required_keys as $key ) {
+			if ( !empty( $query[ $key ] ) ) {
+				$query_param[ $key ] = $query[ $key ];
+			}
+		}
+
+		return apply_filters('wpfunnels/update_query_param', $query_param);
+	}
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-ajax-handler.php:517-620 =====
+	public function gutenberg_optin_form_submission() {
+		check_ajax_referer( 'optin_form_nonce', 'security' );
+		$step_id   = isset( $_POST[ 'step_id' ] ) ? $_POST[ 'step_id' ] : '';
+		$postData  = isset( $_POST[ 'postData' ] ) ? $_POST[ 'postData' ] : '';
+		$funnel_id = Wpfnl_functions::get_funnel_id_from_step( $step_id );
+		$post_data = array();
+		parse_str( $postData, $post_data );
+
+		if ( isset( $post_data[ 'email' ] ) ) {
+			$post_data[ 'email' ] = strtolower( $post_data[ 'email' ] );
+		}
+
+		$post_id    = $step_id;
+		$post       = get_post( $post_id );
+		$all_blocks = parse_blocks( $post->post_content );
+
+		$url   = isset( $_POST[ 'url' ] ) ? $_POST[ 'url' ] : '';
+		$parts = parse_url( $url );
+		$query = [];
+		if ( isset( $parts[ 'query' ] ) ) {
+			parse_str( $parts[ 'query' ], $query );
+		}
+
+		$admin_email         = '';
+		$admin_email_subject = '';
+		$post_action         = '';
+		$block_attr          = array();
+
+		$record = new Optin_Record( $post_data );
+		$fields = $record->get_fields();
+		$name   = '';
+		if ( $fields ) {
+			foreach( $fields as $key => $value ) {
+				if ( 'email' === $key ) {
+					$name = strstr( $value, '@', true );
+				}
+				elseif ( 'last_name' === $key ) {
+					$name = $value;
+				}
+				elseif ( 'first_name' === $key ) {
+					$name = $value;
+				}
+			}
+		}
+
+		$response   = array(
+			'success'           => true,
+			'post_action'       => 'notification',
+			'notification_text' => '',
+			'redirect_url'      => '#'
+		);
+		$custom_url = '';
+		$blocks     = $this->search_items_by_key( $all_blocks, 'blockName' );
+		foreach( $blocks as $block ) {
+			if ( $block[ 'blockName' ] == 'wpfunnels/optin-form' ) {
+				$block_attr = $block[ 'attrs' ];
+
+				$admin_email         = isset( $block_attr[ 'adminEmail' ] ) ? $block_attr[ 'adminEmail' ] : '';
+				$admin_email_subject = isset( $block_attr[ 'emailSubject' ] ) ? $block_attr[ 'emailSubject' ] : 'Opt-in form Submission';
+
+				$post_action = isset( $block_attr[ 'postAction' ] ) ? $block_attr[ 'postAction' ] : 'notification';
+				$custom_url  = isset( $block_attr[ 'redirect_url' ] ) ? $block_attr[ 'redirect_url' ] : '#';
+			}
+		}
+
+		$response[ 'notification_text' ] = isset( $block_attr[ 'notification' ] ) ? $block_attr[ 'notification' ] : '';
+		$next_step                       = [];
+		switch( $post_action ) {
+			case 'notification':
+				$action_type            = 'notification';
+				$response[ 'redirect' ] = false;
+				break;
+			case 'redirect_to':
+				$action_type               = 'redirect_to_url';
+				$response[ 'redirect' ]    = true;
+				$response[ 'post_action' ] = $post_action;
+				if ( $custom_url ) {
+					$response[ 'redirect_url' ] = add_query_arg( $this->prepare_query_param( $name, $query ), $custom_url );
+				}
+				else {
+					$response[ 'redirect_url' ] = '#';
+				}
+				break;
+			case 'next_step':
+				$response[ 'post_action' ] = $post_action;
+				$action_type               = 'next_step';
+				$next_step                 = Wpfnl_functions::get_next_step( $funnel_id, $step_id );
+
+				$response[ 'redirect_url' ] = add_query_arg( $this->prepare_query_param( $name, $query ), get_the_permalink( $next_step[ 'step_id' ] ) );
+				$response[ 'redirect' ]     = true;
+				break;
+			default:
+				$action_type                = 'next_step';
+				$next_step                  = Wpfnl_functions::get_next_step( $funnel_id, $step_id );
+				$response[ 'redirect_url' ] = add_query_arg( $this->prepare_query_param( $name, $query ), get_the_permalink( $next_step[ 'step_id' ] ) );
+				$response[ 'redirect' ]     = true;
+		}
+		/**
+		 * User registration
+		 */
+		if ( !empty( $post_data[ 'optin_allow_registration' ] ) && $post_data[ 'optin_allow_registration' ] == 'yes' ) {
+
+			$this->create_user_optin_allow_registration( $name, $post_data );
+		}
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-ajax-handler.php:709-723 =====
+	private function search_items_by_key( $array, $key ) {
+		$results = array();
+
+		if ( is_array( $array ) ) {
+			if ( isset( $array[ $key ] ) && key( $array ) == $key )
+				if ( $array[ $key ] == 'wpfunnels/optin-form' ) {
+					$results[] = $array;
+				}
+
+			foreach( $array as $sub_array )
+				$results = array_merge( $results, $this->search_items_by_key( $sub_array, $key ) );
+		}
+
+		return $results;
+	}
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-ajax-handler.php:791-822 =====
+	public static function create_user_optin_allow_registration( $name, $post_data ) {
+		$exist_user_by_username = get_user_by( 'login', $name );
+		$exist_user_by_email    = get_user_by( 'email', $post_data[ 'email' ] );
+
+		if ( empty( $exist_user_by_email ) || empty( $exist_user_by_username ) ) {
+			$data = array(
+				'user_login' => $name,
+				'user_email' => isset( $post_data[ 'email' ] ) ? $post_data[ 'email' ] : '',
+				'first_name' => isset( $post_data[ 'first_name' ] ) ? $post_data[ 'first_name' ] : '',
+				'last_name'  => isset( $post_data[ 'last_name' ] ) ? $post_data[ 'last_name' ] : '',
+				'user_pass'  => wp_generate_password( 6, false ),
+				'role'       => 'subscriber',
+			);
+			if ( isset( $post_data[ 'web-url' ] ) ) {
+				$data[ 'user_url' ] = $post_data[ 'web-url' ];
+			}
+			$user_id = wp_insert_user( $data );
+			if ( isset( $post_data[ 'phone' ] ) ) {
+				update_user_meta( $user_id, 'phone', $post_data[ 'phone' ] );
+			}
+			if ( !is_wp_error( $user_id ) ) {
+				wp_send_new_user_notifications( $user_id, $notify = 'both' );
+			}
+		}
+	}
+
+
+	/**
+	 * Check Google recaptcha Response and Send mail
+	 *
+	 * @param $is_recaptcha
+	 * @param $recaptcha_site_key
+
+===== tags/3.6.3/includes/core/classes/class-wpfnl-optin-record.php:10-34 =====
+class Optin_Record {
+
+	public $form_data;
+
+	public $fields = array();
+
+	public function __construct( $form_data, $form = null ) {
+		$this->form_data = $form_data;
+		$this->set_fields();
+	}
+
+
+	private function set_fields() {
+		if ($this->form_data) {
+			foreach ($this->form_data as $key => $value) {
+				$this->fields[$key] = $value;
+			}
+		}
+	}
+
+
+	public function get_fields() {
+		return $this->fields;
+	}
+}
+
+===== tags/3.6.3/includes/utils/class-wpfnl-functions.php:258-261 =====
+	public static function get_funnel_id_from_step( $step_id ) {
+		$funnel_id = get_post_meta( $step_id, '_funnel_id', true );
+		return intval( $funnel_id );
+	}
+
+===== tags/3.6.3/includes/utils/class-wpfnl-functions.php:471-523 =====
+	public static function is_funnel_step_page( $post_type = '' ) {
+		if ( self::get_current_post_type( $post_type ) === WPFNL_STEPS_POST_TYPE ) {
+			return true;
+		}
+
+		$post_id = null;
+		if ( wp_doing_ajax() || isset( $_GET['wc-ajax'] ) ) {
+			$post_id = self::get_checkout_id_from_post( $_POST );
+		}
+		global $post;
+
+		if ( ! $post_id ) {
+			$post_id = get_the_ID();
+		}
+		$post = $post_id ? get_post( $post_id ) : $post;
+
+		$post_type = $post->post_type ?? '';
+		if ( self::get_current_post_type( $post_type ) === WPFNL_STEPS_POST_TYPE ) {
+			return true;
+		}
+
+		return false;
+	}
+
+
+	/**
+	 * Get current post type
+	 *
+	 * @param $post_type
+	 *
+	 * @return string
+	 *
+	 * @since 2.3.5
+	 */
+	public static function get_current_post_type( $post_type ) {
+		global $post;
+		if ( '' === $post_type && is_object( $post ) ) {
+			$post_type = $post->post_type;
+		} else {
+			$post_id = '';
+			if ( wp_doing_ajax() || isset( $_GET['wc-ajax'] ) ) {
+				$post_id = self::get_checkout_id_from_post( $_POST );
+			}
+
+			if ( $post_id ) {
+				$post      = get_post( $post_id );
+				$post_type = $post->post_type;
+			}
+		}
+		return $post_type;
+	}
+
+
+
+===== tags/3.6.3/includes/utils/class-wpfnl-functions.php:923-926 =====
+	public static function get_next_step( $funnel_id, $step_id, $condition = true ) {
+		if ( ! $funnel_id || ! $step_id ) {
+			return false;
+		}
+
+===== tags/3.6.3/public/class-wpfnl-public.php:58-70 =====
+	public function __construct()
+	{
+		/**
+		 * This will trigger when funnel first start
+		 */
+		add_action('wp', array($this, 'init_funnel'), 1);
+		add_action('wp', array($this, 'init_wp_actions'), 55);
+
+		add_action('wp_enqueue_scripts', [$this, 'enqueue_styles']);
+		add_action('wp_enqueue_scripts', [$this, 'enqueue_scripts']);
+
+		add_action('init', array($this, 'init_function'));
+
+
+===== tags/3.6.3/public/class-wpfnl-public.php:96-103 =====
+		add_action('wpfunnels/funnel_journey_end', array($this, 'end_journey'), 10, 2);
+
+		add_filter('woocommerce_add_cart_item_data', [$this, 'namespace_force_individual_cart_items'], 10, 2);
+		add_filter('wpfunnels/funnel_order_placed', [$this, 'add_order_details_to_logger'], 10, 3);
+		add_action('wpfunnels/after_optin_submit', array($this, 'add_optin_data_to_logger'), 10, 4);
+		add_action('wpfunnels/after_optin_submit', array($this, 'get_optin_data'), 10, 4);
+		add_action('wpfunnels/after_optin_submit', [$this, 'register_optin_user'], 10, 5);
+		add_action('wpfunnels/optin_submission_response', [$this, 'regenerate_redirect_url'], 10, 5);
+
+===== tags/3.6.3/public/class-wpfnl-public.php:346-394 =====
+	public function enqueue_scripts()
+	{
+
+		/**
+		 * This function is provided for demonstration purposes only.
+		 *
+		 * An instance of this class should be passed to the run() function
+		 * defined in Wpfnl_Loader as all of the hooks are defined
+		 * in that particular class.
+		 *
+		 * The Wpfnl_Loader will then create the relationship
+		 * between the defined hooks and the functions defined in this
+		 * class.
+		 */
+		if (Wpfnl_functions::is_funnel_step_page()) {
+
+			$compatibility = Wpfnl_Theme_Compatibility::getInstance();
+
+			wp_enqueue_script('wpfnl-public', plugin_dir_url(__FILE__) . 'assets/js/wpfnl-public.js', ['jquery'], WPFNL_VERSION, false);
+			if ( Wpfnl_functions::is_funnel_step_page( 'checkout' ) ) {
+				$checkout_id = get_the_ID();
+				$order_bump_settings = get_post_meta( $checkout_id, 'order-bump-settings', true );
+
+				if ( ! empty( $order_bump_settings ) ) {
+					foreach ( $order_bump_settings as $key => $settings ) {
+						if ( isset( $settings['product'] ) ) {
+							$product = wc_get_product( $settings['product'] );
+							if ( $product && $product->is_type( 'variable' ) ) {
+								wp_enqueue_script( 'wc-single-product' );
+								break;
+							}
+						}
+					}
+				}
+			}
+			wp_enqueue_script('wpfnl-order-bump-variable', plugin_dir_url(__FILE__) . 'assets/js/order-bump-variable.js', array( 'jquery', 'wc-add-to-cart-variation' ), WPFNL_VERSION, true);
+			wp_localize_script(
+				'wpfnl-public',
+				'wpfnl_obj',
+				[
+					'ajaxurl' 				=> admin_url('admin-ajax.php'),
+					'is_builder_preview'	=> $compatibility->is_builder_preview(),
+					'funnel_id'				=> get_post_meta(get_the_ID(), '_funnel_id', true),
+					'step_id' 				=> get_the_ID(),
+					'ajax_nonce' 			=> wp_create_nonce('wpfnl'),
+					'abandoned_ajax_nonce' 	=> wp_create_nonce('abandoned_ajax_nonce'),
+					'optin_form_nonce' 		=> wp_create_nonce('optin_form_nonce'),
+					'is_user_logged_in' 	=> is_user_logged_in(),
+					'user_id' 				=> get_current_user_id(),
+
+===== tags/3.6.3/public/class-wpfnl-public.php:1144-1160 =====
+	public function register_optin_user($step_id, $post_action, $action_type, $record, $post_data)
+	{
+		// Extract user info from the record.
+		$user_info = $record->form_data ?? [];
+
+		// Extract user's email for potential login and registration.
+		$login = $user_info['email'] ? strstr($user_info['email'], '@', true) : '';
+
+		// Check WordPress site-wide registration setting FIRST.
+    	$can_register = get_option('users_can_register');
+
+		// Check if opt-in registration is allowed and perform related actions.
+		if ( $can_register && !empty($post_data['optin_allow_registration']) && $post_data['optin_allow_registration'] == 'yes') {
+			// Create user account based on the extracted login and post data.
+			Ajax_Handler::create_user_optin_allow_registration($login, $post_data);
+		}
+	}
+
+===== tags/3.6.3/wpfnl.php:87-87 =====
+define('WPFNL_STEPS_POST_TYPE', 'wpfunnel_steps');
+
+===== tags/3.6.3/wpfnl.php:161-177 =====
+function wpfnl() {
+	return Wpfnl::get_instance();
+}
+
+/**
+ * Begins execution of the plugin.
+ *
+ * Since everything within the plugin is registered via hooks,
+ * then kicking off the plugin from this point in the file does
+ * not affect the page life cycle.
+ *
+ * @since 1.0.0
+ */
+function run_wpfnl() {
+	wpfnl()->run();
+}
+run_wpfnl();
+
+===== trunk/admin/modules/settings/class-wpfnl-settings.php:590-610 =====
+     */
+    public static function wpfnl_delete_log( $payload ) {
+        if( isset($payload['logKey']) ){
+            $key        = sanitize_file_name( basename( $payload['logKey'] ) );
+            $upload_dir = wp_upload_dir( null, false );
+            $log_dir    = $upload_dir['basedir'].'/wpfunnels/wpfunnels-logs/';
+            $file_name  = $log_dir . $key;
+
+            // Verify the resolved path is within the log directory
+            $real_file    = realpath($file_name);
+            $real_log_dir = realpath($log_dir);
+            
+            if ( $real_file && $real_log_dir && strpos( $real_file, $real_log_dir ) === 0 ) {
+                $response = \Wpfnl_Logger::delete_log_file( $file_name );
+                if( $response ){
+                    return array('success' => true);
+                }
+            }
+        }
+
+        return array(
+
+===== trunk/public/class-wpfnl-public.php:1149-1159 =====
+		// Extract user's email for potential login and registration.
+		$login = $user_info['email'] ? strstr($user_info['email'], '@', true) : '';
+
+		// Check WordPress site-wide registration setting FIRST.
+    	$can_register = get_option('users_can_register');
+
+		// Check if opt-in registration is allowed and perform related actions.
+		if ( $can_register && !empty($post_data['optin_allow_registration']) && $post_data['optin_allow_registration'] == 'yes') {
+			// Create user account based on the extracted login and post data.
+			Ajax_Handler::create_user_optin_allow_registration($login, $post_data);
+		}
+
+===== trunk/vendor/composer/installed.php:3-9 =====
+        'name' => 'wpfunnels/wpfunnels',
+        'pretty_version' => 'dev-master',
+        'version' => 'dev-master',
+        'reference' => 'bca7bb1158aa92827f4e175f09107e92c9e4c442',
+        'type' => 'project',
+        'install_path' => __DIR__ . '/../../',
+        'aliases' => array(),
+
+===== trunk/vendor/composer/installed.php:196-202 =====
+        'wpfunnels/wpfunnels' => array(
+            'pretty_version' => 'dev-master',
+            'version' => 'dev-master',
+            'reference' => 'bca7bb1158aa92827f4e175f09107e92c9e4c442',
+            'type' => 'project',
+            'install_path' => __DIR__ . '/../../',
+            'aliases' => array(),
+
+===== trunk/wpfnl.php:15-21 =====
+ * Plugin Name:       WPFunnels
+ * Plugin URI:        https://getwpfunnels.com
+ * Description:       Easiest 💥 Sales Funnel Builder 💥 For WordPress & WooCommerce by WPFunnels - Generate Leads & Craft A Highly-Converting Sales Journey In Minutes
+ * Version:           3.6.3
+ * Author:            WPFunnels Team
+ * Author URI:        https://getwpfunnels.com
+ * License:           GPL-2.0+
+
+===== trunk/wpfnl.php:39-45 =====
+ */
+
+if ( ! defined( 'WPFNL_VERSION' ) ) {
+	define('WPFNL_VERSION', '3.6.3');
+}
+
+if ( ! defined( 'WPFNL_FILE' ) ) {

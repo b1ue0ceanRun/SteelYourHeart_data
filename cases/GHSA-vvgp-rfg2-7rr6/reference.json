@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vvgp-rfg2-7rr6",
+  "summary": "The first patch only stopped the InetSocketAddress branch from resolving names. The InetAddress branch in the same switch still calls InetAddress.getByName on attacker-controlled strings. The second patch closes that by accepting only IP address literals.",
+  "bypass_reasons": [
+    {
+      "check": "FromStringDeserializer.java, FromStringDeserializer.Std._deserialize(), case STD_INET_ADDRESS. The first patch changed only the _inetSocketAddress() helper used by STD_INET_SOCKET_ADDRESS to InetSocketAddress.createUnresolved(). The sibling STD_INET_ADDRESS branch was left unchecked and still calls InetAddress.getByName(value).",
+      "bypass": "Deserialize an attacker-chosen hostname string, such as \"internal-metadata.attacker-oob.example\", into any InetAddress-typed target instead of an InetSocketAddress target. That includes a plain POJO field like `public InetAddress bindHost`, a polymorphic subtype, or a default-typing slot. This reaches InetAddress.getByName(value), which triggers a forward DNS lookup of the attacker's hostname during readValue. That restores the same DNS-based SSRF / out-of-band / internal-host probing primitive the first patch removed for InetSocketAddress.",
+      "fixed_by": "The second patch changes FromStringDeserializer.Std._deserialize() for case STD_INET_ADDRESS. It now calls the new InetAddressValidator.isInetAddress(value) (new file deser/std/InetAddressValidator.java, a Guava-derived literal parser that does no DNS lookup) before InetAddress.getByName. Anything that is not a valid IPv4 or IPv6 literal, including any hostname, is rejected through ctxt.handleWeirdStringValue(...) (\"Not a valid IP address string literal\"). As a result, getByName only ever receives numeric literals and does not resolve names."
+    }
+  ]
+}

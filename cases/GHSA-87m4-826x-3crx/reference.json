@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-87m4-826x-3crx",
+  "summary": "The second patch also adds a str_contains($path, '://') condition to Worksheet\\Drawing::setPath. That hardens a separate linked-drawing protocol check the first patch never touched, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "src/PhpSpreadsheet/Shared/File.php, File::prohibitWrappers (called from File::assertFile and File::testFileNoThrow): it detects wrappers only when parse_url($filename, PHP_URL_SCHEME) returns a string longer than one character.",
+      "bypass": "A wrapper path with three or more slashes after the scheme, such as phar:///work/exploit.phar/dummy.csv, makes parse_url return false. The is_string($scheme) test is skipped and no exception is thrown. assertFile/testFileNoThrow (and Xml::canRead via assertFile) then call is_file/is_readable/file_get_contents on the phar path. PHP's stream layer still treats it as phar://, so IOFactory::load reaches the phar wrapper. On PHP 7.x the phar metadata is deserialised (gadget __wakeup/__destruct, giving RCE). On PHP 8.x it gives a file read through the phar wrapper.",
+      "fixed_by": "src/PhpSpreadsheet/Shared/File.php, File::prohibitWrappers: the parse_url scheme test is replaced with str_contains($filename, '://'). Any filename containing a wrapper separator is now rejected, however many slashes follow it and whatever parse_url returns."
+    }
+  ]
+}

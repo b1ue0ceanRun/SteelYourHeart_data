@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vr7m-c6v4-8cx8",
+  "summary": "The first patch put the revoke_token() call after the early return for get_url_logout(). Auth managers that supply their own logout URL, such as FAB and Keycloak, therefore never revoked the token. The second patch moves the revocation in front of that early return.",
+  "bypass_reasons": [
+    {
+      "check": "airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py, logout(): the first patch only called auth_manager.revoke_token() after the `if logout_url: return RedirectResponse(logout_url)` early return.",
+      "bypass": "With FabAuthManager or KeycloakAuthManager configured, get_url_logout() returns a non-empty external or provider logout URL. When a user hits /auth/logout, the handler redirects to that URL right away and never calls revoke_token(), so the token's JTI is never added to the revoked_token table. Later, get_user_from_token() checks RevokedToken.is_revoked(jti), finds nothing, and accepts the token. Anyone holding the intercepted JWT can keep making authenticated API calls as the logged-out user until the token expires.",
+      "fixed_by": "airflow-core/src/airflow/api_fastapi/core_api/routes/public/auth.py, logout(): the cookie-based revoke_token(token_str) call now runs before get_url_logout() is evaluated. The JWT is revoked whether or not the auth manager redirects to an external logout URL."
+    }
+  ]
+}

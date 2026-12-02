@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-wrjc-x8rr-h8h6",
+  "summary": "The first patch only treats forward slashes as dangerous. ABSOLUTE_URL_REGEX matches `//` and resolvePath collapses `//+`. Browsers' WHATWG URL parser reads `\\` as `/` for http(s), so mixed or backslash forms like `/\\evil.com` or `\\\\evil.com` get through. The second patch adds backslash handling to every slash check and also normalizes RSC redirect payloads.",
+  "bypass_reasons": [
+    {
+      "check": "packages/react-router/lib/router/utils.ts resolvePath / removeDoubleSlashes (`/\\/\\/+/g`), and packages/react-router/lib/router/history.ts createBrowserURLImpl (`href.startsWith(\"//\")`)",
+      "bypass": "An attacker path that mixes in backslashes, such as `/\\evil.com` or `\\\\evil.com`, is passed to navigate() or <Link to>. It contains no literal `//`, so resolvePath does not collapse it and returns pathname `/\\evil.com`. createBrowserURLImpl also skips its base-prefix guard because the href does not start with `//`. `new URL('/\\evil.com', origin)` then parses as the protocol-relative URL https://evil.com/. The history push targets a cross-origin URL, pushState throws, and history falls back to window.location.assign, so the browser navigates to the external site.",
+      "fixed_by": "utils.ts removeDoubleSlashes now collapses `[\\\\/]{2,}` to `/`, which covers resolvePath and joinPaths. history.ts createBrowserURLImpl now uses PROTOCOL_RELATIVE_URL_REGEX `/^[\\\\/]{2}/` to prepend the base for any leading pair of slash or backslash characters, so the value is parsed as a same-origin pathname."
+    },
+    {
+      "check": "ABSOLUTE_URL_REGEX `/^(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i` used by isAbsoluteUrl (utils.ts), <Link> (dom/lib.tsx) and server rendering (dom/server.tsx); protocol-relative handling in parseToInfo (utils.ts) and normalizeRedirectLocation (router.ts) via `startsWith(\"//\")`",
+      "bypass": "Values like `\\\\evil.com` or `/\\evil.com` are not recognized as absundefined or protocol-relative URLs. <Link> and redirect() handling skip the external-origin classification and stripping. They treat the value as an internal path, the browser later resolves it to evil.com, and an unexpected external navigation results. Even for values classified as absolute, `currentUrl.protocol + to` does not normalize the backslashes.",
+      "fixed_by": "The new router/url.ts ABSOLUTE_URL_REGEX `/^(?:[a-z][a-z0-9+.-]*:|[\\\\/]{2})/i` is shared by utils.ts, dom/lib.tsx and dom/server.tsx. parseToInfo and router.ts normalizeRedirectLocation now use PROTOCOL_RELATIVE_URL_REGEX with normalizeProtocolRelativeUrl, which converts `\\` to `/`, so the origin and basename checks run on the real target."
+    },
+    {
+      "check": "packages/react-router/lib/rsc/browser.tsx createCallServer redirect handling (payload.location / rerender.location used directly)",
+      "bypass": "In RSC mode, a redirect payload whose location is a protocol-relative path such as `//evil.com` or `/\\evil.com` (from a redirect built on an untrusted path) never passes through resolvePath. isExternalLocation sees a cross-origin URL, and the code sets window.location.href to it, sending the user off-site.",
+      "fixed_by": "rsc/browser.tsx adds normalizeRedirectLocation. When a location matches PROTOCOL_RELATIVE_URL_REGEX, it runs the location through resolvePath, collapsing it to a same-origin pathname. The result is used for the isExternalLocation check, the window.location.href assignment and router.navigate."
+    }
+  ]
+}

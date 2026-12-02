@@ -1,0 +1,847 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/controllers/SubmissionsController.php b/src/controllers/SubmissionsController.php
+--- a/src/controllers/SubmissionsController.php
++++ b/src/controllers/SubmissionsController.php
+@@ -208,6 +208,14 @@ public function actionSaveSubmission(): ?Response
+         // Get the submission, or create a new one
+         $submission = $this->_populateSubmission($form, null);
+ 
++        if ($request->getIsSiteRequest() && $submission->id) {
++            $editingSubmission = $this->_getTypedParam('editingSubmission', 'boolean');
++
++            if (!$editingSubmission || !$this->_validateSubmissionEditToken($form, $submission)) {
++                throw new ForbiddenHttpException('User is not permitted to perform this action');
++            }
++        }
++
+         if ($currentUser && !$submission->canSave($currentUser)) {
+             throw new ForbiddenHttpException('User is not permitted to perform this action');
+         }
+@@ -1240,6 +1248,37 @@ private function _setTitle(Submission $submission, Form $form): void
+         }
+     }
+ 
++    private function _validateSubmissionEditToken(Form $form, Submission $submission): bool
++    {
++        $token = $this->_getTypedParam('submissionEditToken', 'string');
++
++        if (!$token) {
++            return false;
++        }
++
++        $payload = Craft::$app->getSecurity()->validateData($token);
++
++        if (!is_string($payload)) {
++            return false;
++        }
++
++        try {
++            $data = Json::decode($payload);
++        } catch (Throwable) {
++            return false;
++        }
++
++        if (!is_array($data)) {
++            return false;
++        }
++
++        return ($data['purpose'] ?? null) === 'formie-edit-submission' &&
++            (int)($data['formId'] ?? 0) === (int)$form->id &&
++            hash_equals((string)$form->uid, (string)($data['formUid'] ?? '')) &&
++            (int)($data['submissionId'] ?? 0) === (int)$submission->id &&
++            hash_equals((string)$submission->uid, (string)($data['submissionUid'] ?? ''));
++    }
++
+     private function _getTypedParam(string $name, string $type, mixed $default = null, bool $bodyParam = true): mixed
+     {
+         $request = $this->request;
+diff --git a/src/elements/Form.php b/src/elements/Form.php
+--- a/src/elements/Form.php
++++ b/src/elements/Form.php
+@@ -897,6 +897,21 @@ public function isEditingSubmission(): bool
+         return (bool)$this->_editingSubmission;
+     }
+ 
++    public function getSubmissionEditToken(): ?string
++    {
++        if (!$this->_editingSubmission?->id || !$this->_editingSubmission->uid) {
++            return null;
++        }
++
++        return Craft::$app->getSecurity()->hashData(Json::encode([
++            'purpose' => 'formie-edit-submission',
++            'formId' => $this->id,
++            'formUid' => $this->uid,
++            'submissionId' => $this->_editingSubmission->id,
++            'submissionUid' => $this->_editingSubmission->uid,
++        ]));
++    }
++
+     public function getActionUrl(): string
+     {
+         // In case people want to use `setSubmission()` but not change the endpoint so integrations will fire.
+diff --git a/src/templates/_special/form-template/form.html b/src/templates/_special/form-template/form.html
+--- a/src/templates/_special/form-template/form.html
++++ b/src/templates/_special/form-template/form.html
+@@ -66,6 +66,7 @@
+ 
+                 {% if form.isEditingSubmission() %}
+                     {{ hiddenInput('editingSubmission', true) }}
++                    {{ hiddenInput('submissionEditToken', form.getSubmissionEditToken()) }}
+                 {% endif %}
+ 
+                 {% if form.getStorageBehaviour() != 'session' %}
+
+===== src/controllers/SubmissionsController.php:50-56 =====
+    protected array|bool|int $allowAnonymous = [
+        'api' => self::ALLOW_ANONYMOUS_LIVE,
+        'submit' => self::ALLOW_ANONYMOUS_LIVE,
+        'set-page' => self::ALLOW_ANONYMOUS_LIVE,
+        'save-submission' => self::ALLOW_ANONYMOUS_LIVE,
+        'clear-submission' => self::ALLOW_ANONYMOUS_LIVE,
+    ];
+
+===== src/controllers/SubmissionsController.php:184-425 =====
+    public function actionSaveSubmission(): ?Response
+    {
+        $this->requirePostRequest();
+
+        $request = $this->request;
+        $currentUser = Craft::$app->getUser()->getIdentity();
+
+        /* @var Settings $settings */
+        $formieSettings = Formie::$plugin->getSettings();
+
+        // Ensure we validate some params here to prevent potential malicious-ness
+        $handle = $this->_getTypedParam('handle', 'string');
+        $pageIndex = $this->_getTypedParam('pageIndex', 'int');
+        $goToPageId = $this->_getTypedParam('goToPageId', 'id');
+        $completeSubmission = $this->_getTypedParam('completeSubmission', 'boolean');
+        $submitAction = $this->_getTypedParam('submitAction', 'string', 'submit');
+
+        /* @var Form $form */
+        $form = $this->_getForm($handle);
+
+        if (!$form) {
+            throw new BadRequestHttpException("No form exists with the handle \"$handle\"");
+        }
+
+        // Get the submission, or create a new one
+        $submission = $this->_populateSubmission($form, null);
+
+        if ($request->getIsSiteRequest() && $submission->id) {
+            $editingSubmission = $this->_getTypedParam('editingSubmission', 'boolean');
+
+            if (!$editingSubmission || !$this->_validateSubmissionEditToken($form, $submission)) {
+                throw new ForbiddenHttpException('User is not permitted to perform this action');
+            }
+        }
+
+        if ($currentUser && !$submission->canSave($currentUser)) {
+            throw new ForbiddenHttpException('User is not permitted to perform this action');
+        }
+
+        $pages = $form->getPages();
+        $settings = $form->settings;
+        $defaultStatus = $form->getDefaultStatus();
+        $errorMessage = $form->settings->getErrorMessage();
+
+        // Now populate the rest of it from the post data
+        $submission->enabled = true;
+        $submission->enabledForSite = true;
+        $submission->title = $request->getBodyParam('title') ?: $submission->title;
+        $submission->statusId = $request->getBodyParam('statusId', $submission->statusId);
+        $submission->isSpam = (bool)$request->getBodyParam('isSpam', $submission->isSpam);
+        $submission->setScenario(Element::SCENARIO_LIVE);
+
+        if ($request->getBodyParam('markAsComplete')) {
+            $submission->isIncomplete = false;
+        }
+
+        // Save the submission
+        if ($request->getBodyParam('saveAction') === 'draft') {
+            $submission->setScenario(Element::SCENARIO_ESSENTIALS);
+        }
+
+        // Check if this is a front-end edit
+        if ($request->getIsSiteRequest()) {
+            // Ensure we set the current submission on the form. This keeps track of session info for
+            // multipage forms, separate to "new" submissions
+            $form->setSubmission($submission);
+
+            // If we're going back, and want to  navigate without saving
+            if ($submitAction === 'back' && !$formieSettings->enableBackSubmission) {
+                $nextPage = $form->getPreviousPage(null, $submission, true);
+
+                // Update the current page to reflect the next page
+                $form->setCurrentPage($nextPage);
+
+                if ($request->getAcceptsJson()) {
+                    return $this->_returnJsonResponse(true, $submission, $form, $nextPage);
+                }
+
+                return $this->refresh();
+            }
+
+            // Set a specific page as the current page. This will override the session-based
+            // current page, but is useful for headless setups, or template overrides.
+            if (is_numeric($pageIndex)) {
+                $currentPage = $pages[$pageIndex] ?? null;
+
+                if ($currentPage) {
+                    $form->setCurrentPage($currentPage);
+                }
+            }
+
+            // Allow full submission payload to be provided for multipage forms.
+            // Skip straight to the last page.
+            if ($completeSubmission) {
+                $currentPage = $pages[(is_countable($pages) ? count($pages) : 0) - 1] ?? null;
+
+                if ($currentPage) {
+                    $form->setCurrentPage($currentPage);
+                }
+            }
+
+            // Determine the next page to navigate to
+            if (is_numeric($goToPageId)) {
+                $nextPage = ArrayHelper::firstWhere($form->getPages(), 'id', $goToPageId);
+            } else if ($submitAction === 'back') {
+                $nextPage = $form->getPreviousPage(null, $submission, true);
+            } else if ($submitAction === 'save') {
+                $nextPage = $form->getCurrentPage();
+            } else {
+                $nextPage = $form->getNextPage(null, $submission);
+            }
+
+            // Only validate when submitting
+            if ($submitAction === 'submit') {
+                // Turn on validation, but set a flag to only validate the current page.
+                $submission->setScenario(Element::SCENARIO_LIVE);
+                $submission->validateCurrentPageOnly = true;
+            }
+
+            // Check if we're on the last page of the form, or need to keep going
+            if (empty($nextPage)) {
+                $submission->isIncomplete = false;
+                $submission->validateCurrentPageOnly = false;
+            }
+        }
+
+        // Only validate for submitting.
+        if ($submitAction === 'submit') {
+            $submission->validate();
+        }
+
+        if ($submission->hasErrors()) {
+            $errors = $submission->getErrors();
+
+            Formie::info('Couldn’t save submission due to errors - {e}.', ['e' => Json::encode($errors)]);
+
+            if ($request->getAcceptsJson()) {
+                return $this->asJson([
+                    'success' => false,
+                    'errors' => $errors,
+                ]);
+            }
+
+            $this->setFailFlash(Craft::t('formie', 'Couldn’t save submission due to errors.'));
+
+            Craft::$app->getUrlManager()->setRouteParams([
+                'form' => $submission->getForm(),
+                'submission' => $submission,
+                'errors' => $errors,
+            ]);
+
+            return null;
+        }
+
+        // Save the submission
+        $success = Craft::$app->getElements()->saveElement($submission, false);
+
+        if (!$success || $submission->getErrors()) {
+            $errors = $submission->getErrors();
+
+            Formie::info('Couldn’t save submission - {e}.', ['e' => Json::encode($errors)]);
+
+            if ($request->getAcceptsJson()) {
+                return $this->asJson([
+                    'success' => false,
+                    'errors' => $errors,
+                ]);
+            }
+
+            $this->setFailFlash(Craft::t('formie', 'Couldn’t save submission.'));
+
+            // Send the submission back to the template
+            Craft::$app->getUrlManager()->setRouteParams([
+                'form' => $submission->getForm(),
+                'submission' => $submission,
+                'errors' => $errors,
+            ]);
+
+            return null;
+        }
+
+        // Check if we should trigger email notifications or integrations if this was spam
+        if ($request->getBodyParam('sendNotifications')) {
+            Formie::$plugin->getSubmissions()->sendNotifications($submission);
+        }
+
+        if ($request->getBodyParam('triggerIntegrations')) {
+            Formie::$plugin->getSubmissions()->triggerIntegrations($submission);
+        }
+
+        // Check if this is a front-end edit
+        if ($request->getIsSiteRequest()) {
+            if (!empty($nextPage)) {
+                // Update the current page to reflect the next page
+                $form->setCurrentPage($nextPage);
+            } else {
+                // Reset pages, now we're on the last step
+                $form->resetCurrentPage();
+            }
+
+            if ($request->getAcceptsJson()) {
+                return $this->_returnJsonResponse(true, $submission, $form, $nextPage);
+            }
+
+            if (!empty($nextPage)) {
+                // Refresh, there's still more pages to complete
+                return $this->refresh();
+            }
+
+            Formie::$plugin->getService()->setFlash($form->id, 'submitted', true);
+
+            if ($form->settings->submitAction == 'message' || $form->settings->submitAction == 'reload') {
+                if ($form->settings->submitAction == 'message') {
+                    Formie::$plugin->getService()->setNotice($form->id, $form->settings->getSubmitActionMessage($submission));
+                }
+
+                // When reloading the page, provide a `submission` variable to pick up on the finalise submission
+                Craft::$app->getUrlManager()->setRouteParams([
+                    'submission' => $submission,
+                ]);
+
+                return $this->refresh();
+            }
+
+            return $this->redirectToPostedUrl($submission);
+        }
+
+        if ($request->getAcceptsJson()) {
+            return $this->asJson([
+                'success' => true,
+                'id' => $submission->id,
+                'title' => $submission->title,
+                'status' => $submission->getStatusModel()->handle ?? '',
+                'url' => $submission->getUrl(),
+                'cpEditUrl' => $submission->getCpEditUrl(),
+            ]);
+        }
+
+        $this->setSuccessFlash(Craft::t('formie', 'Submission saved.'));
+
+        return $this->redirectToPostedUrl($submission);
+    }
+
+===== src/controllers/SubmissionsController.php:427-640 =====
+    public function actionSubmit(): ?Response
+    {
+        $this->requirePostRequest();
+
+        $request = $this->request;
+
+        /* @var Settings $settings */
+        $formieSettings = Formie::$plugin->getSettings();
+
+        // Ensure we validate some params here to prevent potential malicious-ness
+        $handle = $this->_getTypedParam('handle', 'string');
+        $pageIndex = $this->_getTypedParam('pageIndex', 'int');
+        $goToPageId = $this->_getTypedParam('goToPageId', 'id');
+        $completeSubmission = $this->_getTypedParam('completeSubmission', 'boolean');
+        $submitAction = $this->_getTypedParam('submitAction', 'string', 'submit');
+        $storage = $this->_getTypedParam('storage', 'string', 'session');
+
+        // Fire a 'beforeSubmissionRequestForm' event, allowing requests to be filtered before querying for a form.
+        $event = new SubmissionEvent([
+            'handle' => $handle,
+            'submitAction' => $submitAction,
+        ]);
+        $this->trigger(self::EVENT_BEFORE_SUBMISSION_REQUEST_FORM, $event);
+
+        if (!$event->isValid) {
+            if ($event->response) {
+                return $event->response;
+            }
+
+            $this->response->setStatusCode(400);
+            $this->response->format = Response::FORMAT_RAW;
+            $this->response->data = '';
+
+            return $this->response;
+        }
+
+        $handle = $event->handle ?? $handle;
+
+        Formie::info("Submission triggered for {$handle}.");
+
+        /* @var Form $form */
+        $form = $this->_getForm($handle);
+
+        if (!$form) {
+            throw new BadRequestHttpException("No form exists with the handle \"$handle\"");
+        }
+
+        // Get the submission, or create a new one
+        $submission = $this->_populateSubmission($form);
+        $submission->isNewSubmission = true;
+
+        $pages = $form->getPages();
+        $settings = $form->settings;
+        $defaultStatus = $form->getDefaultStatus();
+        $errorMessage = $form->settings->getErrorMessage();
+
+        // Update the storage mechanism, which can't be set via sessions, and we've re-fetched the form
+        $form->setStorageBehaviour($storage);
+
+        // If using session storage, we need to ensure the session is started before using it. `Session::exists()` isn't enough.
+        // There's no `Session::open()` function yet, so simply set a random value to kick off sessions.
+        // See https://github.com/verbb/formie/issues/2194
+        if ($form->getStorage() instanceof SessionStorage) {
+            Session::set('formie:nonce', rand());
+        }
+
+        // If we're going back, and want to  navigate without saving
+        if ($submitAction === 'back' && !$formieSettings->enableBackSubmission) {
+            // Ensure that we don't set the next page to `null` which would mean form completion
+            $nextPage = $form->getPreviousPage(null, $submission, true) ?? $form->getCurrentPage();
+
+            // Allow `goToPageId` to override session behaviour.
+            // TODO: remove this when we sort out proper session/db layer
+            if (is_numeric($goToPageId)) {
+                $nextPage = ArrayHelper::firstWhere($form->getPages(), 'id', $goToPageId) ?? $nextPage;
+            }
+
+            // Update the current page to reflect the next page
+            $form->setCurrentPage($nextPage);
+
+            if ($request->getAcceptsJson()) {
+                return $this->_returnJsonResponse(true, $submission, $form, $nextPage);
+            }
+
+            return $this->refresh();
+        }
+
+        // Set a specific page as the current page. This will override the session-based
+        // current page, but is useful for headless setups, or template overrides.
+        if (is_numeric($pageIndex)) {
+            $currentPage = $pages[$pageIndex] ?? null;
+
+            if ($currentPage) {
+                $form->setCurrentPage($currentPage);
+            }
+        }
+
+        // Allow full submission payload to be provided for multipage forms.
+        // Skip straight to the last page.
+        if ($completeSubmission) {
+            $currentPage = $pages[(is_countable($pages) ? count($pages) : 0) - 1] ?? null;
+
+            if ($currentPage) {
+                $form->setCurrentPage($currentPage);
+            }
+        }
+
+        // Determine the next page to navigate to. Be sure to fallback to the current page, as `nextPage = null`
+        // signifies the end of the form.
+        if (is_numeric($goToPageId)) {
+            $nextPage = ArrayHelper::firstWhere($form->getPages(), 'id', $goToPageId) ?? $form->getCurrentPage();
+        } else if ($submitAction === 'back') {
+            $nextPage = $form->getPreviousPage(null, $submission, true) ?? $form->getCurrentPage();
+        } else if ($submitAction === 'save') {
+            $nextPage = $form->getCurrentPage();
+        } else {
+            $nextPage = $form->getNextPage(null, $submission);
+        }
+
+        $defaultStatus = $form->getDefaultStatus();
+        $errorMessage = $form->settings->getErrorMessage();
+
+        // Only validate when submitting
+        if ($submitAction === 'submit') {
+            // Turn on validation, but set a flag to only validate the current page.
+            $submission->setScenario(Element::SCENARIO_LIVE);
+            $submission->validateCurrentPageOnly = true;
+        }
+
+        // Check if we're on the last page of the form, or need to keep going
+        if (empty($nextPage)) {
+            $submission->setStatus($defaultStatus);
+            $submission->isIncomplete = false;
+            $submission->validateCurrentPageOnly = false;
+        } else {
+            $submission->isIncomplete = true;
+        }
+
+        // Fire an 'beforeSubmissionRequest' event
+        $event = new SubmissionEvent([
+            'submission' => $submission,
+            'form' => $form,
+            'handle' => $handle,
+            'submitAction' => $submitAction,
+        ]);
+        $this->trigger(self::EVENT_BEFORE_SUBMISSION_REQUEST, $event);
+
+        // Allow the event to modify the submission and form
+        $submission = $event->submission;
+        $form = $event->form;
+
+        // Only validate for submitting, and if the event has marked it as invalid. If the event adds errors to the submission
+        // model, and `validate()` is run again, it'll clear any errors. Instead, skip straight to regular error handling.
+        if ($submitAction === 'submit' && $event->isValid) {
+            $submission->validate();
+        }
+
+        if ($submission->hasErrors()) {
+            $errors = $submission->getErrors();
+
+            Formie::info('Couldn’t save submission due to errors - {e}.', ['e' => Json::encode($errors)]);
+
+            // If there are page field errors, set the current page to the page with the error for good UX.
+            $nextPage = $this->_checkPageFieldErrors($submission, $form, $nextPage);
+
+            if ($request->getAcceptsJson()) {
+                return $this->_returnJsonResponse(false, $submission, $form, $nextPage, [
+                    'errors' => $errors,
+                    'pageFieldErrors' => $form->getPageFieldErrors($submission),
+                    'errorMessage' => $errorMessage,
+                ]);
+            }
+
+            Formie::$plugin->getService()->setError($form->id, $errorMessage);
+
+            Craft::$app->getUrlManager()->setRouteParams([
+                'form' => $form,
+                'submission' => $submission,
+                'errors' => $errors,
+            ]);
+
+            return null;
+        }
+
+        // Only process captchas if we're submitting
+        if ($submitAction === 'submit') {
+            // Check against all enabled captchas. Also take into account multi-pages
+            $captchas = Formie::$plugin->getIntegrations()->getAllEnabledCaptchasForForm($form);
+
+            foreach ($captchas as $captcha) {
+                // Some captchas have already run their validation earlier with submission validation
+                if ($captcha->hasStrictValidation()) {
+                    continue;
+                }
+
+                $valid = $captcha->validateSubmission($submission);
+
+                if (!$valid) {
+                    $submission->isSpam = true;
+                    $submission->spamReason = Craft::t('formie', 'Failed Captcha “{c}”: “{m}”', ['c' => $captcha::displayName(), 'm' => $captcha->spamReason]);
+                    $submission->spamClass = get_class($captcha);
+                }
+            }
+
+            // Final spam checks for things like keywords
+            Formie::$plugin->getSubmissions()->spamChecks($submission);
+        }
+
+        // Check events right before our saving
+        Formie::$plugin->getSubmissions()->onBeforeSubmission($submission, $submitAction);
+
+        // Save the submission
+        $success = Craft::$app->getElements()->saveElement($submission, false);
+
+
+===== src/controllers/SubmissionsController.php:1157-1215 =====
+    private function _populateSubmission(Form $form, ?bool $isIncomplete = true): Submission
+    {
+        $request = $this->request;
+
+        // Ensure we validate some params here to prevent potential malicious-ness
+        $editingSubmission = $this->_getTypedParam('editingSubmission', 'boolean');
+        $submissionId = $this->_getTypedParam('submissionId', 'id');
+        $siteId = $this->_getTypedParam('siteId', 'id');
+        $userParam = $request->getBodyParam('user');
+
+        if ($submissionId) {
+            // Allow fetching spammed submissions for multistep forms, where it has been flagged as spam
+            // already, but we want to complete the form submission.
+            $submission = Submission::find()
+                ->id($submissionId)
+                ->isIncomplete($isIncomplete)
+                ->isSpam(null)
+                ->one();
+
+            if (!$submission) {
+                throw new BadRequestHttpException("No submission exists with the ID \"$submissionId\"");
+            }
+        } else {
+            $submission = new Submission();
+        }
+
+        $submission->setForm($form);
+
+        $siteId = $siteId ?: null;
+        $submission->siteId = $siteId ?? $submission->siteId ?? Craft::$app->getSites()->getCurrentSite()->id;
+
+        $submission->setFieldValuesFromRequest($this->_namespace);
+        $submission->setFieldParamNamespace($this->_namespace);
+
+        // Only ever set for a brand-new submission
+        if (!$submission->id && $form->settings->collectIp) {
+            $submission->ipAddress = $request->userIP;
+        }
+
+        if ($form->settings->collectUser) {
+            if ($user = Craft::$app->getUser()->getIdentity()) {
+                $submission->setUser($user);
+            }
+
+            // Allow a `user` override (when editing a submission through the CP)
+            if ($request->getIsCpRequest() && $userParam) {
+                $submission->userId = $userParam[0] ?? null;
+            }
+        }
+
+        $this->_setTitle($submission, $form);
+
+        // If we're editing a submission, ensure we set our flag
+        if ($editingSubmission) {
+            $form->setSubmission($submission);
+        }
+
+        return $submission;
+    }
+
+===== src/controllers/SubmissionsController.php:1248-1284 =====
+        }
+    }
+
+    private function _validateSubmissionEditToken(Form $form, Submission $submission): bool
+    {
+        $token = $this->_getTypedParam('submissionEditToken', 'string');
+
+        if (!$token) {
+            return false;
+        }
+
+        $payload = Craft::$app->getSecurity()->validateData($token);
+
+        if (!is_string($payload)) {
+            return false;
+        }
+
+        try {
+            $data = Json::decode($payload);
+        } catch (Throwable) {
+            return false;
+        }
+
+        if (!is_array($data)) {
+            return false;
+        }
+
+        return ($data['purpose'] ?? null) === 'formie-edit-submission' &&
+            (int)($data['formId'] ?? 0) === (int)$form->id &&
+            hash_equals((string)$form->uid, (string)($data['formUid'] ?? '')) &&
+            (int)($data['submissionId'] ?? 0) === (int)$submission->id &&
+            hash_equals((string)$submission->uid, (string)($data['submissionUid'] ?? ''));
+    }
+
+    private function _getTypedParam(string $name, string $type, mixed $default = null, bool $bodyParam = true): mixed
+    {
+        $request = $this->request;
+
+===== src/elements/Form.php:897-917 =====
+        return (bool)$this->_editingSubmission;
+    }
+
+    public function getSubmissionEditToken(): ?string
+    {
+        if (!$this->_editingSubmission?->id || !$this->_editingSubmission->uid) {
+            return null;
+        }
+
+        return Craft::$app->getSecurity()->hashData(Json::encode([
+            'purpose' => 'formie-edit-submission',
+            'formId' => $this->id,
+            'formUid' => $this->uid,
+            'submissionId' => $this->_editingSubmission->id,
+            'submissionUid' => $this->_editingSubmission->uid,
+        ]));
+    }
+
+    public function getActionUrl(): string
+    {
+        // In case people want to use `setSubmission()` but not change the endpoint so integrations will fire.
+
+===== src/events/SubmissionEvent.php:11-24 =====
+class SubmissionEvent extends CancelableEvent
+{
+    // Properties
+    // =========================================================================
+
+    public ?Submission $submission = null;
+    public ?Form $form = null;
+    public ?string $handle = null;
+    public ?string $submitAction = null;
+    public ?bool $success = null;
+    public ?string $redirectUrl = null;
+    public ?Response $response = null;
+    
+}
+
+===== src/services/Submissions.php:139-155 =====
+    public function onBeforeSubmission(Submission $submission, string $submitAction = 'submit'): void
+    {
+        $event = new SubmissionEvent([
+            'submission' => $submission,
+            'submitAction' => $submitAction,
+        ]);
+
+        if ($submission->isIncomplete) {
+            // Fire an 'beforeIncompleteSubmission' event
+            $this->trigger(self::EVENT_BEFORE_INCOMPLETE_SUBMISSION, $event);
+
+            return;
+        }
+
+        // Fire an 'beforeSubmission' event
+        $this->trigger(self::EVENT_BEFORE_SUBMISSION, $event);
+    }
+
+===== src/templates/_special/form-template/form.html:1-124 =====
+{% apply spaceless %}
+    {#
+        Default Formie Template
+
+        Any templates for forms, pages and fields contained in this directory will
+        be used instead of the default formie template. You can delete any template
+        file not prefixed by an underscore, and the default template for that component
+        will be used instead.
+
+        Warning: By overriding template files, you will no longer receive bug fixes
+        and improvements. If breaking changes are introduced, you will need to update
+        your own templates. For more information on how to customize templates without
+        overriding template files, please refer to the Formie documentation:
+        https://verbb.io/craft-plugins/formie/docs/template-guides/theming
+    #}
+
+    {% formtag 'formWrapper' %}
+        {% set showForm = form.isAvailable() %}
+        {% set currentPage = form.getCurrentPage() %}
+        {% set errors = submission.getErrors('form') ?? null %}
+
+        {% set submitted = craft.formie.plugin.service.getFlash(form.id, 'submitted') %}
+        {% set flashNotice = craft.formie.plugin.service.getFlash(form.id, 'notice') %}
+        {% set flashError = craft.formie.plugin.service.getFlash(form.id, 'error') %}
+
+        {% if submission is defined and form.settings.submitAction == 'message' %}
+            {% if flashNotice and form.settings.submitActionMessagePosition == 'top-form' %}
+                {{ formieInclude('_includes/alert-success') }}
+            {% endif %}
+
+            {% if flashError and form.settings.errorMessagePosition == 'top-form' %}
+                {{ formieInclude('_includes/alert-error') }}
+            {% endif %}
+        {% endif %}
+
+        {{ formieInclude('_includes/messages') }}
+
+        {% if submitted and form.settings.submitAction == 'message' and form.settings.submitActionFormHide %}
+            {% set showForm = false %}
+        {% endif %}
+
+        {% if showForm %}
+            {% formtag 'form' %}
+                {{ csrfInput({ autocomplete: 'off' }) }}
+                {{ actionInput(form.getActionUrl()) }}
+                {{ hiddenInput('submitAction', 'submit') }}
+                {{ hiddenInput('handle', form.handle) }}
+                {{ hiddenInput('siteId', craft.app.sites.currentSite.id) }}
+
+                {% if form.getSessionKey() %}
+                    {{ hiddenInput('sessionKey', form.getSessionKey()) }}
+                {% endif %}
+
+                {% if form.getRelations() %}
+                    {{ hiddenInput('relations', form.getRelations()) }}
+                {% endif %}
+
+                {% if form.getPopulatedFieldValues() %}
+                    {{ hiddenInput('extraFields', form.getPopulatedFieldValues()) }}
+                {% endif %}
+
+                {% if submission and submission.id %}
+                    {{ hiddenInput('submissionId', submission.id) }}
+                    {{ hiddenInput('submissionUid', submission.uid) }}
+                {% endif %}
+
+                {% if form.isEditingSubmission() %}
+                    {{ hiddenInput('editingSubmission', true) }}
+                    {{ hiddenInput('submissionEditToken', form.getSubmissionEditToken()) }}
+                {% endif %}
+
+                {% if form.getStorageBehaviour() != 'session' %}
+                    {{ hiddenInput('storage', form.getStorageBehaviour()) }}
+                    {{ hiddenInput('pageIndex', form.getCurrentPageIndex()) }}
+                {% endif %}
+
+                {% if form.getRedirectUrl() %}
+                    {{ redirectInput(form.getRedirectUrl()) }}
+                {% endif %}
+
+                {% set customInputs = renderOptions.customInputs ?? {} %}
+
+                {% for inputName, inputValue in customInputs %}
+                    {{ hiddenInput(inputName, inputValue) }}
+                {% endfor %}
+
+                {% formtag 'formContainer' %}
+                    {% hook 'formie.form.start' %}
+
+                    {% if form.settings.displayFormTitle %}
+                        {{ formieInclude('_includes/form-title') }}
+                    {% endif %}
+
+                    {% if form.settings.progressPosition == 'start' %}
+                        {{ formieInclude('_includes/progress') }}
+                    {% endif %}
+
+                    {% if errors %}
+                        {{ formieInclude('_includes/form-errors') }}
+                    {% endif %}
+
+                    {{ formieInclude('_includes/page-tabs') }}
+
+                    {% for page in form.getPages() %}
+                        {{ craft.formie.renderPage(form, page, renderOptions) }}
+                    {% endfor %}
+
+                    {% if form.settings.progressPosition == 'end' %}
+                        {{ formieInclude('_includes/progress') }}
+                    {% endif %}
+
+                    {% hook 'formie.form.end' %}
+                {% endformtag %}
+            {% endformtag %}
+        {% endif %}
+
+        {# When the position of success message is set to bottom, but the form is hidden... #}
+        {% if submission is defined and form.settings.submitAction == 'message' and form.settings.submitActionFormHide %}
+            {% if flashNotice and form.settings.submitActionMessagePosition == 'bottom-form' %}
+                {{ formieInclude('_includes/alert-success') }}
+            {% endif %}
+        {% endif %}
+    {% endformtag %}
+{% endapply %}

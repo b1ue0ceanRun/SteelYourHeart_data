@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-cpwx-vrp4-4pq7",
+  "summary": "The first patch moved str.format sandboxing from SandboxedEnvironment.call into getattr/getitem (via wrap_str_format), but the |attr filter does its own raw getattr and never goes through those methods.",
+  "bypass_reasons": [
+    {
+      "check": "src/jinja2/filters.py, do_attr: it calls Python's getattr(obj, name) directly and only checks environment.is_safe_attribute. It never calls SandboxedEnvironment.getattr, so the new wrap_str_format wrapping is skipped. Also, after the first patch SandboxedEnvironment.call no longer checks for format methods (inspect_format_method was removed).",
+      "bypass": "In a sandboxed template, '{0.__class__...}'|attr('format') (or |attr('format_map')) returns the plain bound str.format method, because is_safe_attribute allows 'format'. Calling it goes through SandboxedEnvironment.call, which only checks is_safe_callable. So the real, unsandboxed string Formatter runs, and its field lookups (e.g. {0.__class__.__init__.__globals__...}) reach dunder attributes and internals that the sandbox would block, which allows sandbox escape and arbitrary code execution.",
+      "fixed_by": "src/jinja2/filters.py, do_attr: rewritten so that, after checking the attribute exists (getattr_static, then hasattr for dynamic attributes, returning undefined otherwise), it returns environment.getattr(obj, name). In a SandboxedEnvironment this goes through wrap_str_format and is_safe_attribute, so the format method comes back as the sandboxed wrapper."
+    }
+  ]
+}

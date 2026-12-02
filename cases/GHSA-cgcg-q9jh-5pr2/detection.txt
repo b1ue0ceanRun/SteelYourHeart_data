@@ -1,0 +1,829 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== examples/usecase-blog-moderated/schema.ts:1-19 =====
+import type { Lists } from '.keystone/types'
+import { list } from '@keystone-6/core'
+import { allowAll, denyAll, unfiltered } from '@keystone-6/core/access'
+import { checkbox, relationship, text, timestamp } from '@keystone-6/core/fields'
+
+// WARNING: this example is for demonstration purposes only
+//   as with each of our examples, it has not been vetted
+//   or tested for any particular usage
+
+export type Session = {
+  id: string
+  admin: boolean
+  moderator: null | { id: string }
+  contributor: null | { id: string }
+}
+
+type Has<T, K extends keyof T> = {
+  [key in keyof T]: key extends K ? Exclude<T[key], null | undefined> : T[key];
+}
+
+===== examples/usecase-blog-moderated/schema.ts:96-294 =====
+function editOnlyViewBy (f: ({ session }: { session?: Session }) => boolean) {
+  return viewOnlyBy(f, 'edit')
+}
+
+export const lists = {
+  Post: list({
+    access: {
+      operation: {
+        query: allowAll, // WARNING: public
+        create: forUsers({
+          admin: allowAll,
+          contributor: allowAll,
+          default: denyAll,
+        }),
+        update: contributorsOrAbove,
+        delete: adminOnly,
+      },
+      filter: {
+        // the 'default' allowed query is non-hidden posts
+        //   but admins and moderators can see everything
+        query: forUsers({
+          admin: unfiltered,
+          moderator: unfiltered,
+          default: () => ({
+            hiddenBy: null,
+          }),
+        }),
+        update: forUsers({
+          // contributors can only update their own posts
+          contributor: ({ session }) => ({
+            createdBy: { id: { equals: session.contributor.id } },
+            hiddenBy: null,
+          }),
+          // otherwise, no filter
+          default: unfiltered,
+        }),
+      },
+    },
+    fields: {
+      title: text(),
+      content: text(),
+      hidden: checkbox({
+        access: moderatorsOrAbove,
+        ui: {
+          ...editOnlyViewBy(moderatorsOrAbove),
+        },
+      }),
+
+      // read only fields
+      createdBy: relationship({
+        ref: 'Contributor.posts',
+        access: readOnlyBy(allowAll),
+        ui: {
+          ...readOnlyViewBy(allowAll),
+        },
+      }),
+      createdAt: timestamp({
+        access: readOnlyBy(allowAll),
+        ui: {
+          ...readOnlyViewBy(allowAll),
+        },
+      }),
+      updatedAt: timestamp({
+        access: readOnlyBy(allowAll),
+        ui: {
+          ...readOnlyViewBy(allowAll),
+        },
+      }),
+      hiddenBy: relationship({
+        ref: 'Moderator.hidden',
+        access: readOnlyBy(moderatorsOrAbove),
+        ui: {
+          ...readOnlyViewBy(moderatorsOrAbove),
+        },
+      }),
+      hiddenAt: timestamp({
+        access: readOnlyBy(moderatorsOrAbove),
+        ui: {
+          ...readOnlyViewBy(moderatorsOrAbove),
+        },
+      }),
+    },
+    hooks: {
+      resolveInput: {
+        create: ({ context: { session }, resolvedData }) => {
+          resolvedData.createdAt = new Date()
+          if (isContributor(session)) {
+            return {
+              ...resolvedData,
+              createdBy: {
+                connect: {
+                  id: session.contributor.id,
+                },
+              },
+            }
+          }
+          return resolvedData
+        },
+        update: ({ context: { session }, resolvedData }) => {
+          resolvedData.updatedAt = new Date()
+          if ('hidden' in resolvedData && isModerator(session)) {
+            resolvedData.hiddenBy = resolvedData.hidden
+              ? {
+                  connect: {
+                    id: session.moderator.id,
+                  },
+                  // TODO: should support : null
+                }
+              : {
+                  disconnect: true,
+                }
+
+            resolvedData.hiddenAt = resolvedData.hidden ? new Date() : null
+          }
+
+          return resolvedData
+        },
+      },
+    },
+  }),
+
+  Contributor: list({
+    access: {
+      operation: {
+        query: allowAll, // WARNING: public
+        create: adminOnly,
+        update: contributorsOrAbove,
+        delete: adminOnly,
+      },
+      filter: {
+        // contributors can only update themselves
+        update: forUsers({
+          contributor: ({ session }) => ({ id: { equals: session.contributor.id } }),
+          default: unfiltered,
+        }),
+      },
+    },
+    fields: {
+      bio: text(),
+      posts: relationship({
+        ref: 'Post.createdBy',
+        access: readOnlyBy(allowAll), // WARNING: usually you want this to be the same as Posts.createdBy
+        many: true,
+      }),
+      user: relationship({
+        ref: 'User.contributor',
+      }),
+    },
+  }),
+
+  Moderator: list({
+    access: {
+      operation: {
+        query: moderatorsOrAbove,
+        create: adminOnly,
+        update: moderatorsOrAbove,
+        delete: adminOnly,
+      },
+      filter: {
+        // moderators can only update themselves
+        update: forUsers({
+          moderator: ({ session }) => ({ id: { equals: session.moderator.id } }),
+          // otherwise, no filter
+          default: unfiltered,
+        }),
+      },
+    },
+    fields: {
+      hidden: relationship({
+        ref: 'Post.hiddenBy',
+        access: readOnlyBy(allowAll), // WARNING: usually you want this to be the same as Posts.hiddenBy
+        many: true,
+      }),
+      user: relationship({
+        ref: 'User.moderator',
+      }),
+    },
+  }),
+
+  User: list({
+    access: adminOnly,
+    fields: {
+      name: text(),
+      admin: checkbox(),
+      contributor: relationship({
+        ref: 'Contributor.user',
+        db: {
+          foreignKey: true,
+        },
+      }),
+      moderator: relationship({
+        ref: 'Moderator.user',
+        db: {
+          foreignKey: true,
+        },
+      }),
+    },
+  }),
+} satisfies Lists<Session>
+
+===== packages/core/src/fields/types/relationship/index.ts:277-299 =====
+    return fieldType({
+      kind: 'relation',
+      mode: 'one',
+      list: foreignListKey,
+      field: foreignFieldKey,
+      foreignKey: config.db?.foreignKey,
+      extendPrismaSchema: config.db?.extendPrismaSchema,
+    })({
+      ...commonConfig,
+      input: {
+        where: {
+          arg: graphql.arg({ type: foreignListTypes.where }),
+          resolve (value, context, resolve) {
+            return resolve(value)
+          },
+        },
+        uniqueWhere: {
+          arg: graphql.arg({ type: foreignListTypes.uniqueWhere }),
+        },
+
+        create: foreignListTypes.relateTo.one.create && {
+          arg: graphql.arg({ type: foreignListTypes.relateTo.one.create }),
+          async resolve (value, context, resolve) {
+
+===== packages/core/src/fields/types/text/index.ts:68-75 =====
+export function text <ListTypeInfo extends BaseListTypeInfo> (
+  config: TextFieldConfig<ListTypeInfo> = {}
+): FieldTypeFunc<ListTypeInfo> {
+  const {
+    defaultValue: defaultValue_,
+    isIndexed,
+    validation = {}
+  } = config
+
+===== packages/core/src/fields/types/text/index.ts:134-147 =====
+    return fieldType({
+      kind: 'scalar',
+      mode,
+      scalar: 'String',
+      default: (defaultValue === null) ? undefined : { kind: 'literal', value: defaultValue },
+      index: isIndexed === true ? 'index' : isIndexed || undefined,
+      map: config.db?.map,
+      nativeType: config.db?.nativeType,
+      extendPrismaSchema: config.db?.extendPrismaSchema,
+    })({
+      ...config,
+      hooks: mergeFieldHooks({ validate }, config.hooks),
+      input: {
+        uniqueWhere: isIndexed === 'unique' ? { arg: graphql.arg({ type: graphql.String }) } : undefined,
+
+===== packages/core/src/lib/core/access-control.ts:1-24 =====
+import { assertInputObjectType } from 'graphql'
+import {
+  type BaseItem,
+  type BaseListTypeInfo,
+  type CreateListItemAccessControl,
+  type DeleteListItemAccessControl,
+  type FieldAccessControl,
+  type FieldCreateItemAccessArgs,
+  type FieldReadItemAccessArgs,
+  type FieldUpdateItemAccessArgs,
+  type IndividualFieldAccessControl,
+  type KeystoneContext,
+  type ListAccessControl,
+  type ListFilterAccessControl,
+  type ListOperationAccessControl,
+  type UpdateListItemAccessControl,
+} from '../../types'
+import { coerceAndValidateForGraphQLInput } from '../coerceAndValidateForGraphQLInput'
+import { allowAll } from '../../access'
+import { accessDeniedError, accessReturnError, extensionError } from './graphql-errors'
+import type { InitialisedList } from './initialise-lists'
+import { type InputFilter } from './where-inputs'
+
+export function cannotForItem (operation: string, list: InitialisedList) {
+
+===== packages/core/src/lib/core/field-assertions.ts:28-44 =====
+function assertUniqueWhereInputsValid (list: ListForValidation) {
+  for (const [fieldKey, { dbField, input }] of Object.entries(list.fields)) {
+    if (input?.uniqueWhere) {
+      if (dbField.kind !== 'scalar' && dbField.kind !== 'enum' && dbField.kind !== 'relation') {
+        throw new Error(
+          `Only scalar db fields can provide a uniqueWhere input currently but the field at ${list.listKey}.${fieldKey} specifies a uniqueWhere input`
+        )
+      }
+
+      if (dbField.kind !== 'relation' && dbField.index !== 'unique' && fieldKey !== 'id') {
+        throw new Error(
+          `Fields must have a unique index or be the idField to specify a uniqueWhere input but the field at ${list.listKey}.${fieldKey} specifies a uniqueWhere input without a unique index`
+        )
+      }
+    }
+  }
+}
+
+===== packages/core/src/lib/core/filter-order-access.ts:5-48 =====
+export async function checkFilterOrderAccess (
+  things: { fieldKey: string, list: InitialisedList }[],
+  context: KeystoneContext,
+  operation: 'filter' | 'orderBy'
+) {
+  const func = operation === 'filter' ? 'isFilterable' : 'isOrderable'
+  const failures: string[] = []
+  const returnTypeErrors: any[] = []
+  const accessErrors: any[] = []
+  for (const { fieldKey, list } of things) {
+    const field = list.fields[fieldKey]
+    const rule = field.graphql.isEnabled[operation]
+    if (!rule) throw new Error('Assert failed')
+
+    if (typeof rule === 'function') {
+      let result
+      try {
+        result = await rule({ context, session: context.session, listKey: list.listKey, fieldKey })
+      } catch (error: any) {
+        accessErrors.push({ error, tag: `${list.listKey}.${fieldKey}.${func}` })
+        continue
+      }
+      const resultType = typeof result
+
+      // It's important that we don't cast objects to truthy values, as there's a strong chance that the user
+      // has made a mistake.
+      if (resultType !== 'boolean') {
+        returnTypeErrors.push({ tag: `${list.listKey}.${fieldKey}.${func}`, returned: resultType })
+      } else if (!result) {
+        failures.push(`${list.listKey}.${fieldKey}`)
+      }
+    }
+  }
+  if (accessErrors.length) {
+    throw extensionError(func, accessErrors)
+  }
+
+  if (returnTypeErrors.length) {
+    throw accessReturnError(returnTypeErrors)
+  }
+  if (failures.length) {
+    throw filterAccessError({ operation, fieldKeys: failures })
+  }
+}
+
+===== packages/core/src/lib/core/initialise-lists.ts:151-154 =====
+function throwIfNotAFilter (x: unknown, listKey: string, fieldKey: string) {
+  if (['boolean', 'undefined', 'function'].includes(typeof x)) return
+  throw new Error(`Configuration option '${listKey}.${fieldKey}' must be either a boolean value or a function. Received '${x}'.`)
+}
+
+===== packages/core/src/lib/core/initialise-lists.ts:196-240 =====
+function getIsEnabledField (f: FieldConfigType, listKey: string, list: PartiallyInitialisedList1, lists: Record<string, PartiallyInitialisedList1>) {
+  const omit = f.graphql?.omit ?? false
+  const {
+    isFilterable = list.graphql.isEnabled.filter,
+    isOrderable = list.graphql.isEnabled.orderBy,
+  } = f
+
+  // TODO: check types in initConfig
+  throwIfNotAFilter(isFilterable, listKey, 'isFilterable')
+  throwIfNotAFilter(isOrderable, listKey, 'isOrderable')
+
+  if (f.dbField.kind === 'relation') {
+    if (!lists[f.dbField.list].graphql.isEnabled.type) {
+      return {
+        type: false,
+        read: false,
+        create: false,
+        update: false,
+        filter: false,
+        orderBy: false,
+      }
+    }
+  }
+
+  if (typeof omit === 'boolean') {
+    const notOmit = !omit
+    return {
+      type: notOmit,
+      read: notOmit,
+      create: notOmit,
+      update: notOmit,
+      filter: notOmit ? isFilterable : false,
+      orderBy: notOmit ? isOrderable : false,
+    }
+  }
+
+  return {
+    type: true,
+    read: !omit.read,
+    create: !omit.create,
+    update: !omit.update,
+    filter: !omit.read ? isFilterable : false, // prevent filtering if read is false
+    orderBy: !omit.read ? isOrderable : false, // prevent ordering if read is false
+  }
+}
+
+===== packages/core/src/lib/core/initialise-lists.ts:441-475 =====
+        return {
+          ...Object.fromEntries(
+            Object.entries(fields).flatMap(([key, field]) => {
+              if (
+                !field.input?.uniqueWhere?.arg ||
+                !field.graphql.isEnabled.read ||
+                !field.graphql.isEnabled.filter
+              ) {
+                return []
+              }
+
+              // only 1-to-1 relationships can have a uniqueWhere filter on relations
+              if (field.dbField.kind === 'relation') {
+                const remoteField =
+                  listsRef[field.dbField.list].resolvedDbFields[field.dbField.field]
+                if (
+                  field.dbField.mode === 'one' &&
+                  remoteField.kind === 'relation' &&
+                  remoteField.mode === 'one'
+                ) {
+                  return [[key, field.input.uniqueWhere.arg]] as const
+                }
+                return []
+              }
+
+              return [[key, field.input.uniqueWhere.arg]] as const
+            })
+          ),
+          // this is exactly what the id field will add
+          // but this does it more explicitly so that typescript understands
+          id: graphql.arg({ type: graphql.ID }),
+        }
+      },
+    })
+
+
+===== packages/core/src/lib/core/initialise-lists.ts:555-571 =====
+
+    const findManyArgs: FindManyArgs = {
+      where: graphql.arg({
+        type: graphql.nonNull(where),
+        defaultValue: listConfig.isSingleton ? ({ id: { equals: '1' } } as object) : {},
+      }),
+      orderBy: graphql.arg({
+        type: graphql.nonNull(graphql.list(graphql.nonNull(orderBy))),
+        defaultValue: [],
+      }),
+      take,
+      skip: graphql.arg({
+        type: graphql.nonNull(graphql.Int),
+        defaultValue: 0
+      }),
+      cursor: graphql.arg({ type: uniqueWhere }),
+    }
+
+===== packages/core/src/lib/core/mutations/index.ts:1-70 =====
+import type { BaseItem, KeystoneContext } from '../../../types'
+import type { UniquePrismaFilter } from '../../../types/prisma'
+import type { ResolvedDBField } from '../resolve-relationships'
+import type { InitialisedList } from '../initialise-lists'
+import {
+  type IdType,
+  promiseAllRejectWithAllErrors,
+  getDBFieldKeyForFieldOnMultiField,
+} from '../utils'
+import {
+  type InputFilter,
+  type UniqueInputFilter,
+  resolveUniqueWhereInput,
+  resolveWhereInput,
+} from '../where-inputs'
+import { graphql } from '../../../'
+import {
+  accessDeniedError,
+  extensionError,
+  relationshipError,
+  resolverError,
+} from '../graphql-errors'
+import {
+  cannotForItem,
+  getOperationAccess,
+  getAccessFilters,
+  enforceListLevelAccessControl,
+  enforceFieldLevelAccessControl
+} from '../access-control'
+import { checkFilterOrderAccess } from '../filter-order-access'
+import { runSideEffectOnlyHook, validate } from '../hooks'
+
+import { mapUniqueWhereToWhere, traverse } from '../queries/resolvers'
+import {
+  RelationshipErrors,
+  resolveRelateToManyForCreateInput,
+  resolveRelateToManyForUpdateInput,
+} from './nested-mutation-many-input-resolvers'
+import {
+  resolveRelateToOneForCreateInput,
+  resolveRelateToOneForUpdateInput,
+} from './nested-mutation-one-input-resolvers'
+import { Empty } from '../../../types/schema/graphql-ts-schema'
+
+async function getFilteredItem (
+  list: InitialisedList,
+  context: KeystoneContext,
+  uniqueWhere: UniquePrismaFilter,
+  accessFilters: boolean | InputFilter,
+  operation: 'update' | 'delete'
+) {
+  // early exit if they want to exclude everything
+  if (accessFilters === false) {
+    throw accessDeniedError(cannotForItem(operation, list))
+  }
+
+  // merge the filter access control and try to get the item
+  let where = mapUniqueWhereToWhere(uniqueWhere, list)
+
+  await checkFilterOrderAccess([...traverse(list, where as any)], context, 'filter')
+
+  if (typeof accessFilters === 'object') {
+    where = { AND: [where, await resolveWhereInput(accessFilters, list, context)] }
+  }
+
+  const item = await context.prisma[list.listKey].findFirst({ where })
+  if (item !== null) return item
+
+  throw accessDeniedError(cannotForItem(operation, list))
+}
+
+===== packages/core/src/lib/core/mutations/index.ts:176-225 =====
+async function updateSingle (
+  {
+    where,
+    data: inputData
+  }: UpdateInput,
+  list: InitialisedList,
+  context: KeystoneContext,
+  accessFilters: boolean | InputFilter
+) {
+  // validate and resolve the input filter
+  const uniqueWhere = await resolveUniqueWhereInput(where, list, context)
+
+  // filter and item access control - throws an AccessDeniedError if not allowed
+  const item = await getFilteredItem(list, context, uniqueWhere!, accessFilters, 'update')
+
+  // throw an accessDeniedError if not allowed
+  await enforceListLevelAccessControl(
+    context,
+    'update',
+    list,
+    inputData ?? {},
+    item,
+  )
+
+  await enforceFieldLevelAccessControl(
+    context,
+    'update',
+    list,
+    inputData ?? {},
+    item,
+  )
+
+  const { afterOperation, data } = await resolveInputForCreateOrUpdate(
+    list,
+    context,
+    inputData ?? {},
+    item
+  )
+
+  // operation
+  const updatedItem = await context.prisma[list.listKey].update({
+    where: { id: item.id },
+    data,
+  })
+
+  // after operation
+  await afterOperation(updatedItem)
+
+  return updatedItem
+}
+
+===== packages/core/src/lib/core/mutations/index.ts:259-306 =====
+async function deleteSingle (
+  where: UniqueInputFilter,
+  list: InitialisedList,
+  context: KeystoneContext,
+  accessFilters: boolean | InputFilter
+) {
+  // validate and resolve the input filter
+  const uniqueWhere = await resolveUniqueWhereInput(where, list, context)
+
+  // filter and item access control throw an AccessDeniedError if not allowed
+  // apply access.filter.* controls
+  const item = await getFilteredItem(list, context, uniqueWhere!, accessFilters, 'delete')
+
+  await enforceListLevelAccessControl(
+    context,
+    'delete',
+    list,
+    {},
+    item,
+  )
+
+  const hookArgs = {
+    operation: 'delete' as const,
+    listKey: list.listKey,
+    context,
+    item,
+    resolvedData: undefined,
+    inputData: undefined,
+  }
+
+  // hooks
+  await validate({ list, hookArgs })
+
+  // before operation
+  await runSideEffectOnlyHook(list, 'beforeOperation', hookArgs)
+
+  // operation
+  const result = await context.prisma[list.listKey].delete({ where: { id: item.id } })
+
+  // after operation
+  await runSideEffectOnlyHook(list, 'afterOperation', {
+    ...hookArgs,
+    item: undefined,
+    originalItem: item,
+  })
+
+  return result
+}
+
+===== packages/core/src/lib/core/queries/index.ts:21-27 =====
+  const findMany = graphql.field({
+    type: graphql.list(graphql.nonNull(list.graphql.types.output)),
+    args: list.graphql.types.findManyArgs,
+    async resolve (_rootVal, args, context, info) {
+      return queries.findMany(args, list, context, info)
+    },
+  })
+
+===== packages/core/src/lib/core/queries/resolvers.ts:1-59 =====
+import { maybeCacheControlFromInfo } from '@apollo/cache-control-types'
+import { type GraphQLResolveInfo } from 'graphql'
+import type { BaseItem, FindManyArgsValue, KeystoneContext, OrderDirection } from '../../../types'
+import type { PrismaFilter, UniquePrismaFilter } from '../../../types/prisma'
+
+import { getOperationAccess, getAccessFilters } from '../access-control'
+import {
+  type UniqueInputFilter,
+  type InputFilter,
+  resolveUniqueWhereInput,
+  resolveWhereInput,
+} from '../where-inputs'
+
+import { limitsExceededError, userInputError } from '../graphql-errors'
+import type { InitialisedList } from '../initialise-lists'
+import { getDBFieldKeyForFieldOnMultiField } from '../utils'
+import { checkFilterOrderAccess } from '../filter-order-access'
+
+// we want to put the value we get back from the field's unique where resolver into an equals
+// rather than directly passing the value as the filter (even though Prisma supports that), we use equals
+// because we want to disallow fields from providing an arbitrary filter
+export function mapUniqueWhereToWhere(uniqueWhere: UniquePrismaFilter, list: InitialisedList) {
+  const where: PrismaFilter = {}
+  for (const key in uniqueWhere) {
+    if (list.fields[key].dbField.kind === 'relation') {
+      const foreignList = list.lists[list.fields[key].dbField.list]
+      where[key] = mapUniqueWhereToWhere(uniqueWhere[key], foreignList)
+      continue
+    }
+    where[key] = { equals: uniqueWhere[key] }
+  }
+  return where
+}
+
+export function* traverse(
+  list: InitialisedList,
+  inputFilter: InputFilter | UniqueInputFilter
+): Generator<{ fieldKey: string; list: InitialisedList }, void, unknown> {
+  for (const fieldKey in inputFilter) {
+    const value = inputFilter[fieldKey]
+    if (fieldKey === 'OR' || fieldKey === 'AND' || fieldKey === 'NOT') {
+      for (const condition of value) {
+        yield* traverse(list, condition)
+      }
+    } else if (fieldKey === 'some' || fieldKey === 'none' || fieldKey === 'every') {
+      yield* traverse(list, value)
+    } else {
+      yield { fieldKey, list }
+
+      // if it's a relationship, check the nested filters.
+      const field = list.fields[fieldKey]
+      if (field.dbField.kind === 'relation' && value !== null) {
+        const foreignList = list.lists[field.dbField.list]
+
+        yield* traverse(foreignList, value)
+      }
+    }
+  }
+}
+
+===== packages/core/src/lib/core/queries/resolvers.ts:75-150 =====
+export async function findOne (
+  args: { where: UniqueInputFilter },
+  list: InitialisedList,
+  context: KeystoneContext
+) {
+  // check operation permission to pass into single operation
+  const operationAccess = await getOperationAccess(list, context, 'query')
+  if (!operationAccess) return null
+
+  const accessFilters = await getAccessFilters(list, context, 'query')
+  if (accessFilters === false) return null
+
+  // validate and resolve the input filter
+  const uniqueWhere = await resolveUniqueWhereInput(args.where, list, context)
+  const resolvedWhere = mapUniqueWhereToWhere(uniqueWhere, list)
+
+  // findOne requires at least one filter
+  if (Object.keys(resolvedWhere).length === 0) return null
+
+  // check filter access
+  await checkFilterOrderAccess([...traverse(list, args.where)], context, 'filter')
+
+  // apply access control
+  const filter = await accessControlledFilter(list, context, resolvedWhere, accessFilters)
+
+  return await context.prisma[list.listKey].findFirst({ where: filter })
+}
+
+export async function findMany (
+  { where, take, skip, orderBy: rawOrderBy, cursor }: FindManyArgsValue,
+  list: InitialisedList,
+  context: KeystoneContext,
+  info: GraphQLResolveInfo,
+  extraFilter?: PrismaFilter
+): Promise<BaseItem[]> {
+  const maxTake = (list.graphql.types.findManyArgs.take.defaultValue ?? Infinity) as number
+  if ((take ?? Infinity) > maxTake) {
+    throw limitsExceededError({ list: list.listKey, type: 'maxTake', limit: maxTake })
+  }
+
+  // check operation permission to pass into single operation
+  const operationAccess = await getOperationAccess(list, context, 'query')
+  if (!operationAccess) return []
+
+  const accessFilters = await getAccessFilters(list, context, 'query')
+  if (accessFilters === false) return []
+
+  // validate and resolve the input filter
+  const resolvedWhere = await resolveWhereInput(where, list, context)
+
+  // check filter access (TODO: why isn't this using resolvedWhere)
+  await checkFilterOrderAccess([...traverse(list, where)], context, 'filter')
+
+  // WARNING: this checks .isOrderable
+  const orderBy = await resolveOrderBy(rawOrderBy, list, context)
+
+  // apply access control
+  const filter = await accessControlledFilter(list, context, resolvedWhere, accessFilters)
+  const results = await context.prisma[list.listKey].findMany({
+    where: extraFilter === undefined ? filter : { AND: [filter, extraFilter] },
+    orderBy,
+    take: take ?? undefined,
+    skip,
+    cursor: cursor ?? undefined,
+  })
+
+  if (list.cacheHint) {
+    maybeCacheControlFromInfo(info)
+      ?.setCacheHint(list.cacheHint({
+        results,
+        operationName: info.operation.name?.value,
+        meta: false
+      }))
+  }
+  return results
+}
+
+===== packages/core/src/types/next-fields.ts:461-491 =====
+export function fieldType<TDBField extends DBField, ListTypeInfo extends BaseListTypeInfo> (
+  dbField: TDBField
+) {
+  return function fieldTypeWrapper<
+    CreateArg extends graphql.Arg<graphql.InputType> | undefined,
+    UpdateArg extends graphql.Arg<graphql.InputType>,
+    UniqueWhereArg extends graphql.Arg<graphql.NullableInputType, false>,
+    OrderByArg extends graphql.Arg<graphql.NullableInputType, false>,
+    FilterArg extends graphql.Arg<graphql.NullableInputType, false>
+  > (
+    graphQLInfo: FieldTypeWithoutDBField<
+      TDBField,
+      CreateArg,
+      UpdateArg,
+      UniqueWhereArg,
+      OrderByArg,
+      FilterArg,
+      ListTypeInfo
+    >
+  ): NextFieldType<
+    TDBField,
+    CreateArg,
+    UpdateArg,
+    UniqueWhereArg,
+    OrderByArg,
+    FilterArg,
+    ListTypeInfo
+  > {
+    return { ...graphQLInfo, dbField }
+  }
+}

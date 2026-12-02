@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-v5rc-cpwc-cfpr",
+  "summary": "The first patch moved the acme_url allowlist check out of the fetch path (acme_handlers.setup_acme_client_no_retry) and into create_authority only, so the authority update path can still save an arbitrary acme_url.",
+  "bypass_reasons": [
+    {
+      "check": "lemur/authorities/service.py update() (reached from lemur/authorities/views.py Authorities.put) saves the options JSON as sent and never calls _validate_acme_url. After the first patch, the allowlist check runs only in ACMEIssuerPlugin/ACMEHttpIssuerPlugin.create_authority in lemur/plugins/lemur_acme/plugin.py. The first patch also removed the check from AcmeHandler.setup_acme_client_no_retry in acme_handlers.py, so stored URLs are not checked before the fetch.",
+      "bypass": "A non-admin user in the ACME authority's role sends PUT /api/1/authorities/<id> with options containing {\"name\":\"acme_url\",\"value\":\"http://169.254.169.254/latest/meta-data/\"} (or any internal URL). With the default LEMUR_STRICT_ROLE_ENFORCEMENT=False, both the AuthorityPermission and StrictRolePermission checks pass, and the URL is saved with no validation. The next certificate issued through that authority runs setup_acme_client_no_retry, which calls ClientV2.get_directory(directory_url) on the stored URL. That is a server-side request to IMDS or an internal host (SSRF).",
+      "fixed_by": "The second patch changes lemur/authorities/service.py update(): when options is provided, it parses the JSON and calls validate_acme_url (the allowlist check, renamed from _validate_acme_url in lemur/plugins/lemur_acme/plugin.py) on every acme_url option before setting authority.options. A URL that is not https or whose host is not in the allowlist raises InvalidConfiguration."
+    }
+  ]
+}

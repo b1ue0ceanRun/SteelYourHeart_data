@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-wq49-6h5f-gc65",
+  "summary": "The first patch still builds the ORDER BY clause by pasting in the raw orderBy and sortOrder values. Its only defence is a set of regex blocklists, which a bare subquery gets past. The second patch replaces that with allowlists: a fixed list of column names for orderBy, and only ASC or DESC for sortOrder.",
+  "bypass_reasons": [
+    {
+      "check": "fineract-provider OfficeReadPlatformServiceImpl.retrieveAllOffices calls ColumnValidator.validateSqlInjection on orderBy, which applies the DefaultSqlValidator 'column' regex profile and then checks that the parsed operands are real columns. OfficesApiResource.retrieveOffices also runs sqlValidator.validate(orderBy) with the 'main' profile. All of these are blocklist regexes or heuristic operand parsing; none of them requires orderBy to be a plain column name.",
+      "bypass": "An authenticated user with READ_OFFICE permission sends GET /api/v1/offices?orderBy=(SELECT CASE WHEN <condition> THEN <slow expression, e.g. pg_sleep/heavy subquery> ELSE 1 END). This bare subquery contains no quote or parenthesis entry point, no comment, no stacked ';', no 'order by'/'union select' keyword and no 'and/or x=x' tautology, so it matches none of the inject-* or detect-* patterns. The operand parser also fails to reject it. The value is appended verbatim after 'order by' and run by jdbcTemplate.query, which allows time-based blind SQL injection to exfiltrate data. Long-running injected queries can also exhaust the database connection pool and deny service to other users.",
+      "fixed_by": "The second patch changes OfficeReadPlatformServiceImpl.retrieveAllOffices to drop ColumnValidator and call inputValidator.validate(\"office-order-by\", orderBy). The new profile in application.properties allows only ^(id|name(Decorated)?|externalId|hierarchy|openingDate)$, so any value that is not one of these column names is rejected before it reaches the SQL string."
+    },
+    {
+      "check": "OfficeReadPlatformServiceImpl.retrieveAllOffices checks sortOrder only with the same ColumnValidator.validateSqlInjection blocklist (and sqlValidator.validate in OfficesApiResource) before appending it after the ORDER BY expression.",
+      "bypass": "Instead of ASC or DESC, a sortOrder value such as ', (SELECT CASE WHEN ... THEN <slow expression> ELSE 1 END)' adds a second ORDER BY term containing a subquery. It gets past the same regex blocklist and is concatenated into the query, which gives the same blind/time-based injection through the sortOrder parameter.",
+      "fixed_by": "The second patch makes OfficeReadPlatformServiceImpl.retrieveAllOffices accept sortOrder only if it equals 'ASC' or 'DESC' (case-insensitive). Any other value throws InputValidationException before it is appended."
+    }
+  ]
+}

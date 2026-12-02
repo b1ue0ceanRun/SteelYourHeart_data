@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cj5w-8mjf-r5f8",
+  "summary": "The first patch only escaped `\"` and backtick in a `cd \"<path>\"` line that it typed into the terminal shell. The second patch stops sending any shell command and passes the repository path as the terminal's `cwd`, which closes every quoting-based bypass.",
+  "bypass_reasons": [
+    {
+      "check": "src/commandsAndMenu.tsx, gitTerminalCommand execute: the repository path goes inside double quotes as `cd \"<path>\"\\n` and is sent to the terminal's stdin. Only `\"` and backtick are escaped; `$` is not.",
+      "bypass": "A Git repository whose directory name contains `$(<command>)`, for example `$(touch pwned.txt)`. Bash still runs command substitution inside double quotes. When the user opens the repo and clicks Git > Open Git Repository in Terminal, the shell runs `cd \"$(touch pwned.txt)\"` and executes the injected command, so arbitrary commands run as the user.",
+      "fixed_by": "src/commandsAndMenu.tsx, gitTerminalCommand: the stdin `cd` line is removed. The command now calls `terminal:create-new` with `{...args, cwd: gitModel.pathRepository}`, so the path is used as the working directory and the shell never parses it."
+    },
+    {
+      "check": "src/commandsAndMenu.tsx, gitTerminalCommand execute: backslashes in the path are not escaped before the `\"` → `\\\"` replacement.",
+      "bypass": "A directory name containing a backslash right before a double quote (for example `a\\\"; touch pwned; #`) becomes `a\\\\\"` after escaping. The shell reads that as an escaped backslash followed by a real closing quote, so the rest of the name runs as shell commands when the terminal opens.",
+      "fixed_by": "src/commandsAndMenu.tsx, gitTerminalCommand: the path is no longer put into a shell command at all and is passed only as the `cwd` option to `terminal:create-new`."
+    }
+  ]
+}

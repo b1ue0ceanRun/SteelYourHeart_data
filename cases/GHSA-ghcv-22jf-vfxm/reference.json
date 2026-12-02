@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-ghcv-22jf-vfxm",
+  "summary": "The second patch replaces the msg-only strip with a recursive removal of autoEvalCodeOnHTML across the whole incoming message, in Message.php and MessageSQLiteV2.php. MessageSQLite.php keeps the msg-only strip from the first patch, and the second patch does not change it.",
+  "bypass_reasons": [
+    {
+      "check": "plugin/YPTSocket/Message.php and plugin/YPTSocket/MessageSQLiteV2.php, onMessage() default branch: autoEvalCodeOnHTML is removed only from $json['msg'], and only when that field is an array",
+      "bypass": "An anonymous token from getWebSocket.json.php is enough. The attacker sends {msg:\"x\", json:{autoEvalCodeOnHTML:\"<js>\"}, to_users_id:<victim>}. Because msg is a string, is_array() is false and nothing is stripped. msgToUsers_id() then calls msgToResourceId(), which prefers $msg['json'] and sets $obj['msg'] = {autoEvalCodeOnHTML:<js>}. The victim's script.js parseSocketResponse() runs eval(json.msg.autoEvalCodeOnHTML), giving cross-user JavaScript execution. The same works as a broadcast through msgToAll.",
+      "fixed_by": "Message.php and MessageSQLiteV2.php onMessage() now call the new removeAutoEvalCodeOnHTMLRecursive($json) for browser/non-PHP senders. It unsets autoEvalCodeOnHTML at every level of the message, including under the json carrier."
+    },
+    {
+      "check": "plugin/YPTSocket/Message.php and plugin/YPTSocket/MessageSQLiteV2.php, onMessage() default branch: there is no strip of a top-level autoEvalCodeOnHTML key",
+      "bypass": "The attacker omits or empties both msg and json and puts autoEvalCodeOnHTML at the top level of the message. switch($json->msg) falls through to the default case, the msg-only strip does nothing, and msgToResourceId() falls back to $obj['msg'] = $msg (the whole message). The client receives json.msg.autoEvalCodeOnHTML and evals it.",
+      "fixed_by": "removeAutoEvalCodeOnHTMLRecursive($json) also unsets the top-level key, so the whole-message fallback path can no longer carry the payload."
+    }
+  ]
+}

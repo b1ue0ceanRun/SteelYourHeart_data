@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-6wcc-39rp-hh9p",
+  "summary": "The first patch only fixed the string branch of escapeValue by escaping backslashes before doubling quotes. The object and array branch still put raw JSON.stringify output inside a quoted string literal, so the injection still worked through that branch. The second patch sends the serialised JSON back through the escaped string branch. The rest of the second patch (finite-number and Date checks, the bigint branch, the quote-aware placeholder splitting, the fixes for comments and parentheses in raw fragments, and the identifier checks) is hardening or precedence work and does not close any other bypass of the first patch.",
+  "bypass_reasons": [
+    {
+      "check": "packages/clickhouse/src/core/utils.ts, escapeValue(): the final else branch (objects and arrays) still returns `'${JSON.stringify(value)}'` with no escaping. The first patch changed only the string branch.",
+      "bypass": "An attacker passes an object or array parameter whose nested string contains a single quote, e.g. where('meta','eq',{k:\"x' OR 1=1 -- \"}) or an array in the `in` operator. JSON.stringify leaves `'` as is, so the output is WHERE meta = '{\"k\":\"x' OR 1=1 -- \"}'. The quote closes the string literal early and the rest runs as SQL. This goes through substituteParameters, which .where(), the `in` operator and adapter.render()/rawQuery() all call. Schema validation does not stop it: it is skipped when there is no column map, for unvalidated column types such as Map, Array and others, and for column names that contain a dot.",
+      "fixed_by": "packages/clickhouse/src/core/utils.ts, escapeValue(): the else branch now serialises with JSON.stringify, throws if the result is undefined, and returns escapeValue(serialized). The JSON therefore gets the same escaping as any string: backslashes doubled, then single quotes doubled, so nested quotes cannot close the literal."
+    }
+  ]
+}

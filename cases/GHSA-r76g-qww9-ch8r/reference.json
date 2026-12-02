@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-r76g-qww9-ch8r",
+  "summary": "The first patch capped ustrlen at HFSPLUS_MAX_STRLEN (255), which is the right limit for catalog names (struct hfsplus_unistr, unicode[255]). hfsplus_listxattr also calls hfsplus_uni2asc, but it passes an xattr key name (struct hfsplus_attr_unistr) cast to hfsplus_unistr. That type holds only HFSPLUS_ATTR_MAX_STRLEN (127) characters. The second patch passes the cap in as a parameter, so each kind of string is limited to its own size.",
+  "bypass_reasons": [
+    {
+      "check": "fs/hfsplus/unicode.c, hfsplus_uni2asc(): after the first patch, the only length check is `ustrlen > HFSPLUS_MAX_STRLEN` (255). This cap is applied to every caller. It is too large for the xattr key names that fs/hfsplus/xattr.c hfsplus_listxattr() passes in (cast from struct hfsplus_attr_unistr, which holds only 127 UTF-16 units).",
+      "bypass": "A crafted HFS+ image has an attributes-tree record whose key_name.length is between 128 and 255. It passes the 255 cap, so listxattr() → hfsplus_listxattr() → hfsplus_uni2asc() reads past the 127-unit key_name. That runs off the end of the search_key buffer allocated in hfsplus_find_init(), which is sized for the attribute key, and causes a slab-out-of-bounds read (KASAN at unicode.c:186).",
+      "fixed_by": "The second patch makes hfsplus_uni2asc() static and gives it a max_len parameter. It adds wrappers: hfsplus_uni2asc_str() uses HFSPLUS_MAX_STRLEN and is called from dir.c hfsplus_readdir(). hfsplus_uni2asc_xattr_str() uses HFSPLUS_ATTR_MAX_STRLEN (127) and is now called from xattr.c hfsplus_listxattr(). As a result, xattr names are capped at 127 units and can no longer be read past the end of the attribute key buffer."
+    }
+  ]
+}

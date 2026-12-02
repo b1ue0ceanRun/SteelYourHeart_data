@@ -1,0 +1,1009 @@
+The following is a fix for a command injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -673,6 +673,12 @@ pub struct Settings{name} {{"#,
+             Some(v) => lines.push(format!("        deprecated_remove_at: Some({v:?}),")),
+             None => lines.push("        deprecated_remove_at: None,".to_string()),
+         }
++        lines.push(format!(
++            "        global_only: {},",
++            props
++                .get("global_only")
++                .is_some_and(|v| v.as_bool().unwrap())
++        ));
+     };
+     for (name, props) in &settings {
+         let props = props.as_table().unwrap();
+diff --git a/settings.toml b/settings.toml
+--- a/settings.toml
++++ b/settings.toml
+@@ -705,6 +705,7 @@ is trimmed.
+ Example: `op read "op://Private/Forgejo Token/credential"`
+ """
+ env = "MISE_FORGEJO_CREDENTIAL_COMMAND"
++global_only = true
+ type = "String"
+ 
+ [forgejo.fj_cli_tokens]
+@@ -757,6 +758,7 @@ is trimmed.
+ Example: `op read "op://Private/GitHub Token/credential"`
+ """
+ env = "MISE_GITHUB_CREDENTIAL_COMMAND"
++global_only = true
+ type = "String"
+ 
+ [github.gh_cli_tokens]
+@@ -920,6 +922,7 @@ is trimmed.
+ Example: `op read "op://Private/GitLab Token/credential"`
+ """
+ env = "MISE_GITLAB_CREDENTIAL_COMMAND"
++global_only = true
+ type = "String"
+ 
+ [gitlab.glab_cli_tokens]
+diff --git a/src/config/settings.rs b/src/config/settings.rs
+--- a/src/config/settings.rs
++++ b/src/config/settings.rs
+@@ -51,6 +51,7 @@ pub struct SettingsMeta {
+     pub deprecated: Option<&'static str>,
+     pub deprecated_warn_at: Option<&'static str>,
+     pub deprecated_remove_at: Option<&'static str>,
++    pub global_only: bool,
+ }
+ 
+ #[derive(
+@@ -260,6 +261,40 @@ fn normalize_hidden_config_aliases(mut partial: SettingsPartial) -> SettingsPart
+     partial
+ }
+ 
++fn strip_local_only_settings(settings: &mut toml::Table, path: &Path, is_global: bool) {
++    if is_global {
++        return;
++    }
++
++    for key in SETTINGS_META
++        .iter()
++        .filter_map(|(key, meta)| meta.global_only.then_some(*key))
++    {
++        if let Some(value) = remove_nested_toml_value(settings, key)
++            && should_warn_ignored_global_only_value(&value)
++        {
++            warn!(
++                "{key} in non-global config {} is ignored for security reasons",
++                path.display()
++            );
++        }
++    }
++}
++
++fn remove_nested_toml_value(table: &mut toml::Table, key: &str) -> Option<toml::Value> {
++    let mut parts = key.split('.').collect_vec();
++    let last = parts.pop()?;
++    let mut current = table;
++    for part in parts {
++        current = current.get_mut(part)?.as_table_mut()?;
++    }
++    current.remove(last)
++}
++
++fn should_warn_ignored_global_only_value(value: &toml::Value) -> bool {
++    !matches!(value, toml::Value::String(s) if s.is_empty())
++}
++
+ impl Settings {
+     pub fn parse_default_package_line(package: &str) -> Option<String> {
+         let package = package.split('#').next().unwrap_or_default().trim();
+@@ -532,7 +567,11 @@ pub fn add_cli_matches(cli: &Cli) {
+ 
+     pub fn parse_settings_file(path: &Path) -> Result<SettingsPartial> {
+         let raw = file::read_to_string(path)?;
+-        let settings_file: SettingsFile = toml::from_str(&raw)?;
++        let mut raw: toml::Value = toml::from_str(&raw)?;
++        if let Some(settings) = raw.get_mut("settings").and_then(toml::Value::as_table_mut) {
++            strip_local_only_settings(settings, path, crate::config::is_global_config(path));
++        }
++        let settings_file: SettingsFile = raw.try_into()?;
+ 
+         Ok(normalize_hidden_config_aliases(settings_file.settings))
+     }
+@@ -986,6 +1025,79 @@ fn list_by_os_path_separator<C>(input: &str) -> Result<C, std::convert::Infallib
+ mod tests {
+     use super::*;
+ 
++    fn credential_command_settings_table() -> toml::Table {
++        toml::from_str::<toml::Value>(
++            r#"
++            [github]
++            credential_command = "echo github-token"
++
++            [gitlab]
++            credential_command = "echo gitlab-token"
++
++            [forgejo]
++            credential_command = "echo forgejo-token"
++            "#,
++        )
++        .unwrap()
++        .as_table()
++        .unwrap()
++        .clone()
++    }
++
++    fn settings_partial_from_table(settings: toml::Table) -> SettingsPartial {
++        let mut root = toml::Table::new();
++        root.insert("settings".to_string(), toml::Value::Table(settings));
++        let settings_file: SettingsFile = toml::Value::Table(root).try_into().unwrap();
++        settings_file.settings
++    }
++
++    #[test]
++    fn test_parse_settings_file_strips_local_credential_commands() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join(".mise.toml");
++        std::fs::write(
++            &path,
++            r#"
++            [settings.github]
++            credential_command = "echo github-token"
++
++            [settings.gitlab]
++            credential_command = "echo gitlab-token"
++
++            [settings.forgejo]
++            credential_command = "echo forgejo-token"
++            "#,
++        )
++        .unwrap();
++
++        let partial = Settings::parse_settings_file(&path).unwrap();
++
++        assert_eq!(partial.github.credential_command, None);
++        assert_eq!(partial.gitlab.credential_command, None);
++        assert_eq!(partial.forgejo.credential_command, None);
++    }
++
++    #[test]
++    fn test_global_config_preserves_credential_commands() {
++        let path = Path::new("/tmp/global-config.toml");
++        let mut settings = credential_command_settings_table();
++        strip_local_only_settings(&mut settings, path, true);
++        let partial = settings_partial_from_table(settings);
++
++        assert_eq!(
++            partial.github.credential_command.as_deref(),
++            Some("echo github-token")
++        );
++        assert_eq!(
++            partial.gitlab.credential_command.as_deref(),
++            Some("echo gitlab-token")
++        );
++        assert_eq!(
++            partial.forgejo.credential_command.as_deref(),
++            Some("echo forgejo-token")
++        );
++    }
++
+     #[test]
+     fn test_set_by_comma_empty_string() {
+         let result: Result<BTreeSet<String>, _> = set_by_comma("");
+
+===== build.rs:625-746 =====
+    let nested_settings = settings
+        .iter()
+        .filter(|(_, v)| !v.as_table().unwrap().contains_key("type"))
+        .collect::<Vec<_>>();
+    for (child, props) in &nested_settings {
+        lines.push(format!(
+            r#"
+#[derive(Config, Default, Debug, Clone, Serialize)]
+#[config(layer_attr(derive(Clone, Serialize, Default)))]
+#[config(layer_attr(serde(deny_unknown_fields)))]
+pub struct Settings{name} {{"#,
+            name = child.to_upper_camel_case()
+        ));
+
+        for (key, props) in props.as_table().unwrap() {
+            lines.push(props_to_code(key, props));
+        }
+        lines.push("}".to_string());
+    }
+
+    lines.push(
+        r#"
+pub static SETTINGS_META: Lazy<IndexMap<&'static str, SettingsMeta>> = Lazy::new(|| {
+    indexmap!{"#
+            .to_string(),
+    );
+    let push_deprecated_fields = |lines: &mut Vec<String>, props: &toml::Table| {
+        let deprecated = props
+            .get("deprecated")
+            .map(|v| v.as_str().unwrap().to_string());
+        let warn_at = props
+            .get("deprecated_warn_at")
+            .map(|v| v.as_str().unwrap().to_string());
+        let remove_at = props
+            .get("deprecated_remove_at")
+            .map(|v| v.as_str().unwrap().to_string());
+        match deprecated {
+            Some(msg) => lines.push(format!(
+                "        deprecated: Some({}),",
+                raw_string_literal(&msg)
+            )),
+            None => lines.push("        deprecated: None,".to_string()),
+        }
+        match warn_at {
+            Some(v) => lines.push(format!("        deprecated_warn_at: Some({v:?}),")),
+            None => lines.push("        deprecated_warn_at: None,".to_string()),
+        }
+        match remove_at {
+            Some(v) => lines.push(format!("        deprecated_remove_at: Some({v:?}),")),
+            None => lines.push("        deprecated_remove_at: None,".to_string()),
+        }
+        lines.push(format!(
+            "        global_only: {},",
+            props
+                .get("global_only")
+                .is_some_and(|v| v.as_bool().unwrap())
+        ));
+    };
+    for (name, props) in &settings {
+        let props = props.as_table().unwrap();
+        if let Some(type_) = props.get("type").map(|v| v.as_str().unwrap()) {
+            // We could shadow the 'type_' variable, but its a best practice to avoid shadowing.
+            // Thus, we introduce 'meta_type' here.
+            let meta_type = match type_ {
+                "IndexMap<String, String>" => "IndexMap",
+                other => other,
+            };
+            lines.push(format!(
+                r#"    "{name}" => SettingsMeta {{
+        type_: SettingsType::{meta_type},"#,
+            ));
+            if let Some(description) = props.get("description") {
+                let description = description.as_str().unwrap().to_string();
+                lines.push(format!(
+                    "        description: {},",
+                    raw_string_literal(&description)
+                ));
+            }
+            push_deprecated_fields(&mut lines, props);
+            lines.push("    },".to_string());
+        }
+    }
+    for (name, props) in &nested_settings {
+        for (key, props) in props.as_table().unwrap() {
+            let props = props.as_table().unwrap();
+            if let Some(type_) = props.get("type").map(|v| v.as_str().unwrap()) {
+                // We could shadow the 'type_' variable, but its a best practice to avoid shadowing.
+                // Thus, we introduce 'meta_type' here.
+                let meta_type = match type_ {
+                    "IndexMap<String, String>" => "IndexMap",
+                    other => other,
+                };
+                lines.push(format!(
+                    r#"    "{name}.{key}" => SettingsMeta {{
+        type_: SettingsType::{meta_type},"#,
+                ));
+            }
+            if let Some(description) = props.get("description") {
+                let description = description.as_str().unwrap().to_string();
+                lines.push(format!(
+                    "        description: {},",
+                    raw_string_literal(&description)
+                ));
+            }
+            push_deprecated_fields(&mut lines, props);
+            lines.push("    },".to_string());
+        }
+    }
+    lines.push(
+        r#"    }
+});
+    "#
+        .to_string(),
+    );
+
+    // Generate MisercSettings struct for early initialization settings
+    lines.push(
+        r#"
+/// Settings that can be set in .miserc.toml for early initialization.
+/// These settings affect config file discovery and must be loaded before
+/// the main config files are parsed.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+
+===== settings.toml:705-711 =====
+Example: `op read "op://Private/Forgejo Token/credential"`
+"""
+env = "MISE_FORGEJO_CREDENTIAL_COMMAND"
+global_only = true
+type = "String"
+
+[forgejo.fj_cli_tokens]
+
+===== settings.toml:758-764 =====
+Example: `op read "op://Private/GitHub Token/credential"`
+"""
+env = "MISE_GITHUB_CREDENTIAL_COMMAND"
+global_only = true
+type = "String"
+
+[github.gh_cli_tokens]
+
+===== settings.toml:922-928 =====
+Example: `op read "op://Private/GitLab Token/credential"`
+"""
+env = "MISE_GITLAB_CREDENTIAL_COMMAND"
+global_only = true
+type = "String"
+
+[gitlab.glab_cli_tokens]
+
+===== settings.toml:2636-2646 =====
+[unix_default_file_shell_args]
+default = "sh"
+description = "Default shell arguments for Unix to be used for file commands. For example, `sh` for sh."
+env = "MISE_UNIX_DEFAULT_FILE_SHELL_ARGS"
+type = "String"
+
+[unix_default_inline_shell_args]
+default = "sh -c -o errexit"
+description = "Default shell arguments for Unix to be used for inline commands. For example, `sh -c` for sh."
+env = "MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS"
+type = "String"
+
+===== src/cli/token/github.rs:11-14 =====
+pub struct Github {
+    /// GitHub hostname
+    #[clap(default_value = "github.com")]
+    pub(crate) host: String,
+
+===== src/cli/token/github.rs:37-50 =====
+impl Github {
+    pub fn run(self) -> eyre::Result<()> {
+        let resolved = if self.oauth {
+            Some((
+                github::oauth::token(github::oauth::TokenRequest {
+                    host: self.host.clone(),
+                    allow_device_flow: true,
+                    force_refresh: self.refresh,
+                })?,
+                github::TokenSource::GithubOauth,
+            ))
+        } else {
+            github::resolve_token(&self.host)
+        };
+
+===== src/config/config_file/mod.rs:300-306 =====
+pub fn config_trust_root(path: &Path) -> PathBuf {
+    if settings::is_loaded() && Settings::get().paranoid {
+        path.to_path_buf()
+    } else {
+        config_root::config_root(path)
+    }
+}
+
+===== src/config/config_file/mod.rs:422-444 =====
+pub fn is_ignored(path: &Path) -> bool {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if !dirs::IGNORED_CONFIGS.exists() {
+            return;
+        }
+        let mut is_ignored = IS_IGNORED.lock().unwrap();
+        for entry in file::ls(&dirs::IGNORED_CONFIGS).unwrap_or_default() {
+            if let Ok(canonicalized_path) = entry.canonicalize() {
+                is_ignored.insert(canonicalized_path);
+            }
+        }
+    });
+    if let Ok(path) = path.canonicalize() {
+        env::MISE_IGNORED_CONFIG_PATHS
+            .iter()
+            .any(|p| path.starts_with(p))
+            || IS_IGNORED.lock().unwrap().contains(&path)
+    } else {
+        debug!("is_ignored: path canonicalize failed");
+        true
+    }
+}
+
+===== src/config/mod.rs:987-1015 =====
+static LOCAL_CONFIG_FILENAMES: Lazy<IndexSet<&'static str>> = Lazy::new(|| {
+    let mut paths: IndexSet<&'static str> = IndexSet::new();
+    if let Some(o) = &*env::MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES {
+        paths.extend(o.iter().map(|s| s.as_str()));
+    } else {
+        paths.extend([
+            ".tool-versions",
+            &*env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME, // .tool-versions
+        ]);
+    }
+    if !env::MISE_OVERRIDE_CONFIG_FILENAMES.is_empty() {
+        paths.extend(
+            env::MISE_OVERRIDE_CONFIG_FILENAMES
+                .iter()
+                .map(|s| s.as_str()),
+        )
+    } else {
+        paths.extend([
+            ".config/mise/conf.d/*.toml",
+            ".config/mise/config.toml",
+            ".config/mise/mise.toml",
+            ".config/mise.toml",
+            ".mise/config.toml",
+            "mise/config.toml",
+            ".rtx.toml",
+            "mise.toml",
+            &*env::MISE_DEFAULT_CONFIG_FILENAME, // mise.toml
+            ".mise.toml",
+            ".config/mise/config.local.toml",
+
+===== src/config/mod.rs:1047-1063 =====
+pub static DEFAULT_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
+    let mut filenames = LOCAL_CONFIG_FILENAMES
+        .iter()
+        .map(|f| f.to_string())
+        .collect_vec();
+    for env in &*env::MISE_ENV_WITH_AUTO {
+        filenames.extend(env_config_patterns(env));
+    }
+    filenames
+});
+static TOML_CONFIG_FILENAMES: Lazy<Vec<String>> = Lazy::new(|| {
+    DEFAULT_CONFIG_FILENAMES
+        .iter()
+        .filter(|s| s.ends_with(".toml"))
+        .map(|s| s.to_string())
+        .collect()
+});
+
+===== src/config/mod.rs:1086-1113 =====
+pub fn glob(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let mut results = GLOB_RESULTS.lock().unwrap();
+    let key = (dir.to_path_buf(), pattern.to_string());
+    if let Some(glob) = results.get(&key) {
+        return Ok(glob.clone());
+    }
+    let paths = glob::glob(dir.join(pattern).to_string_lossy().as_ref())?
+        .filter_map(|p| p.ok())
+        .collect_vec();
+    results.insert(key, paths.clone());
+    Ok(paths)
+}
+
+pub fn config_files_in_dir(dir: &Path) -> IndexSet<PathBuf> {
+    DEFAULT_CONFIG_FILENAMES
+        .iter()
+        .flat_map(|f| glob(dir, f).unwrap_or_default())
+        .collect()
+}
+
+fn all_dirs() -> Result<Vec<PathBuf>> {
+    file::all_dirs(env::current_dir()?, &env::MISE_CEILING_PATHS)
+}
+
+/// Get all directories in the hierarchy from a starting directory up to ceiling paths
+fn all_dirs_from(start_dir: &Path) -> Result<Vec<PathBuf>> {
+    file::all_dirs(start_dir, &env::MISE_CEILING_PATHS)
+}
+
+===== src/config/mod.rs:1155-1194 =====
+pub fn load_config_paths(config_filenames: &[String], include_ignored: bool) -> Vec<PathBuf> {
+    if Settings::no_config() {
+        return vec![];
+    }
+    let dirs = all_dirs().unwrap_or_default();
+
+    let mut config_files = dirs
+        .iter()
+        .flat_map(|dir| {
+            if !include_ignored
+                && env::MISE_IGNORED_CONFIG_PATHS
+                    .iter()
+                    .any(|p| dir.starts_with(p))
+            {
+                vec![]
+            } else {
+                config_filenames
+                    .iter()
+                    .rev()
+                    .flat_map(|f| glob(dir, f).unwrap_or_default().into_iter().rev())
+                    .collect()
+            }
+        })
+        .collect::<Vec<_>>();
+
+    config_files.extend(global_config_files());
+    config_files.extend(system_config_files());
+
+    config_files
+        .into_iter()
+        .unique_by(|p| file::desymlink_path(p))
+        .filter(|p| {
+            if is_default_config_dir_override_filtered(p) {
+                return false;
+            }
+            include_ignored
+                || !(config_file::is_ignored(&config_trust_root(p)) || config_file::is_ignored(p))
+        })
+        .collect()
+}
+
+===== src/config/mod.rs:1362-1365 =====
+pub fn is_global_config(path: &Path) -> bool {
+    global_config_files().contains(path) || is_system_config(path)
+}
+
+
+===== src/config/mod.rs:1374-1378 =====
+fn is_default_config_dir_override_filtered(path: &Path) -> bool {
+    *env::MISE_CONFIG_DIR_OVERRIDDEN
+        && !global_config_files().contains(path)
+        && path.starts_with(&*env::MISE_DEFAULT_CONFIG_DIR)
+}
+
+===== src/config/mod.rs:1383-1400 =====
+pub fn global_config_files() -> IndexSet<PathBuf> {
+    let mut g = GLOBAL_CONFIG_FILES.lock().unwrap();
+    if let Some(g) = &*g {
+        return g.clone();
+    }
+    if let Some(global_config_file) = &*env::MISE_GLOBAL_CONFIG_FILE {
+        return vec![global_config_file.clone()].into_iter().collect();
+    }
+    let mut config_files = IndexSet::new();
+    if !*env::MISE_USE_TOML {
+        // only add ~/.tool-versions if MISE_CONFIG_FILE is not set
+        // because that's how the user overrides the default
+        config_files.insert(dirs::HOME.join(env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str()));
+    };
+    config_files.extend(config_files_from_dir(&dirs::CONFIG));
+    *g = Some(config_files.clone());
+    config_files
+}
+
+===== src/config/mod.rs:1464-1468 =====
+pub static ALL_TOML_CONFIG_FILES: Lazy<IndexSet<PathBuf>> = Lazy::new(|| {
+    load_config_paths(&TOML_CONFIG_FILENAMES, false)
+        .into_iter()
+        .collect()
+});
+
+===== src/config/settings.rs:47-70 =====
+pub struct SettingsMeta {
+    // pub key: String,
+    pub type_: SettingsType,
+    pub description: &'static str,
+    pub deprecated: Option<&'static str>,
+    pub deprecated_warn_at: Option<&'static str>,
+    pub deprecated_remove_at: Option<&'static str>,
+    pub global_only: bool,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    Default,
+    strum::EnumString,
+    strum::Display,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+
+===== src/config/settings.rs:261-300 =====
+    partial
+}
+
+fn strip_local_only_settings(settings: &mut toml::Table, path: &Path, is_global: bool) {
+    if is_global {
+        return;
+    }
+
+    for key in SETTINGS_META
+        .iter()
+        .filter_map(|(key, meta)| meta.global_only.then_some(*key))
+    {
+        if let Some(value) = remove_nested_toml_value(settings, key)
+            && should_warn_ignored_global_only_value(&value)
+        {
+            warn!(
+                "{key} in non-global config {} is ignored for security reasons",
+                path.display()
+            );
+        }
+    }
+}
+
+fn remove_nested_toml_value(table: &mut toml::Table, key: &str) -> Option<toml::Value> {
+    let mut parts = key.split('.').collect_vec();
+    let last = parts.pop()?;
+    let mut current = table;
+    for part in parts {
+        current = current.get_mut(part)?.as_table_mut()?;
+    }
+    current.remove(last)
+}
+
+fn should_warn_ignored_global_only_value(value: &toml::Value) -> bool {
+    !matches!(value, toml::Value::String(s) if s.is_empty())
+}
+
+impl Settings {
+    pub fn parse_default_package_line(package: &str) -> Option<String> {
+        let package = package.split('#').next().unwrap_or_default().trim();
+
+===== src/config/settings.rs:313-350 =====
+    pub fn get() -> Arc<Self> {
+        Self::try_get().unwrap()
+    }
+    pub fn try_get() -> Result<Arc<Self>> {
+        if let Some(settings) = BASE_SETTINGS.read().unwrap().as_ref() {
+            return Ok(settings.clone());
+        }
+        time!("try_get");
+
+        // Initial pass to obtain cd option
+        let mut sb = Self::builder()
+            .preloaded(normalize_hidden_config_aliases(
+                CLI_SETTINGS.lock().unwrap().clone().unwrap_or_default(),
+            ))
+            .env();
+
+        let mut settings = sb.load()?;
+        if let Some(mut cd) = settings.cd {
+            static ORIG_PATH: Lazy<std::io::Result<PathBuf>> = Lazy::new(env::current_dir);
+            if cd.is_relative() {
+                cd = ORIG_PATH.as_ref()?.join(cd);
+            }
+            env::set_current_dir(cd)?;
+        }
+
+        // Reload settings after current directory option processed
+        sb = Self::builder()
+            .preloaded(normalize_hidden_config_aliases(
+                CLI_SETTINGS.lock().unwrap().clone().unwrap_or_default(),
+            ))
+            .env();
+        for file in Self::all_settings_files() {
+            sb = sb.preloaded(file);
+        }
+        sb = sb.preloaded(DEFAULT_SETTINGS.clone());
+
+        settings = sb.load()?;
+        if !settings.legacy_version_file {
+
+===== src/config/settings.rs:567-591 =====
+
+    pub fn parse_settings_file(path: &Path) -> Result<SettingsPartial> {
+        let raw = file::read_to_string(path)?;
+        let mut raw: toml::Value = toml::from_str(&raw)?;
+        if let Some(settings) = raw.get_mut("settings").and_then(toml::Value::as_table_mut) {
+            strip_local_only_settings(settings, path, crate::config::is_global_config(path));
+        }
+        let settings_file: SettingsFile = raw.try_into()?;
+
+        Ok(normalize_hidden_config_aliases(settings_file.settings))
+    }
+
+    fn all_settings_files() -> Vec<SettingsPartial> {
+        ALL_TOML_CONFIG_FILES
+            .iter()
+            .map(|p| Self::parse_settings_file(p))
+            .filter_map(|cfg| match cfg {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    eprintln!("Error loading settings file: {e}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+===== src/config/settings.rs:774-790 =====
+    pub fn default_inline_shell(&self) -> Result<Vec<String>> {
+        let sa = if cfg!(windows) {
+            &self.windows_default_inline_shell_args
+        } else {
+            &self.unix_default_inline_shell_args
+        };
+        crate::path::split_shell_command(sa)
+    }
+
+    pub fn default_file_shell(&self) -> Result<Vec<String>> {
+        let sa = if cfg!(windows) {
+            &self.windows_default_file_shell_args
+        } else {
+            &self.unix_default_file_shell_args
+        };
+        crate::path::split_shell_command(sa)
+    }
+
+===== src/config/settings.rs:1024-1103 =====
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credential_command_settings_table() -> toml::Table {
+        toml::from_str::<toml::Value>(
+            r#"
+            [github]
+            credential_command = "echo github-token"
+
+            [gitlab]
+            credential_command = "echo gitlab-token"
+
+            [forgejo]
+            credential_command = "echo forgejo-token"
+            "#,
+        )
+        .unwrap()
+        .as_table()
+        .unwrap()
+        .clone()
+    }
+
+    fn settings_partial_from_table(settings: toml::Table) -> SettingsPartial {
+        let mut root = toml::Table::new();
+        root.insert("settings".to_string(), toml::Value::Table(settings));
+        let settings_file: SettingsFile = toml::Value::Table(root).try_into().unwrap();
+        settings_file.settings
+    }
+
+    #[test]
+    fn test_parse_settings_file_strips_local_credential_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mise.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [settings.github]
+            credential_command = "echo github-token"
+
+            [settings.gitlab]
+            credential_command = "echo gitlab-token"
+
+            [settings.forgejo]
+            credential_command = "echo forgejo-token"
+            "#,
+        )
+        .unwrap();
+
+        let partial = Settings::parse_settings_file(&path).unwrap();
+
+        assert_eq!(partial.github.credential_command, None);
+        assert_eq!(partial.gitlab.credential_command, None);
+        assert_eq!(partial.forgejo.credential_command, None);
+    }
+
+    #[test]
+    fn test_global_config_preserves_credential_commands() {
+        let path = Path::new("/tmp/global-config.toml");
+        let mut settings = credential_command_settings_table();
+        strip_local_only_settings(&mut settings, path, true);
+        let partial = settings_partial_from_table(settings);
+
+        assert_eq!(
+            partial.github.credential_command.as_deref(),
+            Some("echo github-token")
+        );
+        assert_eq!(
+            partial.gitlab.credential_command.as_deref(),
+            Some("echo gitlab-token")
+        );
+        assert_eq!(
+            partial.forgejo.credential_command.as_deref(),
+            Some("echo forgejo-token")
+        );
+    }
+
+    #[test]
+    fn test_set_by_comma_empty_string() {
+        let result: Result<BTreeSet<String>, _> = set_by_comma("");
+
+===== src/github.rs:449-456 =====
+fn is_github_release_asset_host(host: &str) -> bool {
+    matches!(
+        host,
+        "objects.githubusercontent.com"
+            | "objects-origin.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+===== src/github.rs:469-476 =====
+fn token_lookup_hosts(host: &str) -> Vec<&str> {
+    let canonical = canonical_token_host(host);
+    if canonical == host {
+        vec![host]
+    } else {
+        vec![canonical, host]
+    }
+}
+
+===== src/github.rs:497-549 =====
+/// Resolve the GitHub token for the given hostname, returning the token and its source.
+///
+/// Priority:
+/// 1. `MISE_GITHUB_ENTERPRISE_TOKEN` env var (non-github.com only)
+/// 2. `MISE_GITHUB_TOKEN` / `GITHUB_API_TOKEN` / `GITHUB_TOKEN` env vars
+/// 3. `credential_command` (if set)
+/// 4. native GitHub OAuth device-flow token (if configured)
+/// 5. `github_tokens.toml` (per-host)
+/// 6. gh CLI token (from `hosts.yml`)
+/// 7. `git credential fill` (if enabled)
+pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
+    let settings = Settings::get();
+
+    if is_github_release_asset_host(host) {
+        return None;
+    }
+
+    let is_ghcom = host == "github.com" || host == "api.github.com";
+    let lookup_hosts = token_lookup_hosts(host);
+
+    // 1. Enterprise token (non-github.com only)
+    if !is_ghcom && let Some(token) = env::MISE_GITHUB_ENTERPRISE_TOKEN.as_deref() {
+        return Some((
+            token.to_string(),
+            TokenSource::EnvVar("MISE_GITHUB_ENTERPRISE_TOKEN"),
+        ));
+    }
+
+    // 2. Standard env vars (checked individually for correct precedence and source reporting)
+    for var_name in &["MISE_GITHUB_TOKEN", "GITHUB_API_TOKEN", "GITHUB_TOKEN"] {
+        if let Some(token) = std::env::var(var_name)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            return Some((token, TokenSource::EnvVar(var_name)));
+        }
+    }
+
+    // 3. credential_command — call once with the canonical host so
+    // `github.com` and `api.github.com` (same instance) share a cache
+    // entry, while `github.com` vs a GHE host stay separate. Walking
+    // `lookup_hosts` here would spawn the helper twice on a single
+    // `resolve_token("api.github.com")` whenever the first call returned
+    // `None`, which manifests as extra password-manager prompts.
+    let credential_command = &settings.github.credential_command;
+    if !credential_command.is_empty()
+        && let Some(canonical) = lookup_hosts.first()
+        && let Some(token) =
+            tokens::get_credential_command_token("github", credential_command, canonical)
+    {
+        return Some((token, TokenSource::CredentialCommand));
+    }
+
+===== src/path.rs:284-293 =====
+pub fn split_shell_command(s: &str) -> eyre::Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        split_shell_command_windows(s)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(shell_words::split(s)?)
+    }
+}
+
+===== src/tokens.rs:67-141 =====
+pub fn get_credential_command_token(provider: &str, cmd: &str, host: &str) -> Option<String> {
+    if credential_command_uses_legacy_host_arg(cmd) {
+        deprecated_at!(
+            "2026.11.0",
+            "2027.11.0",
+            "credential-command-shell-arg",
+            "Use MISE_CREDENTIAL_HOST instead of $1/${{1}} in {provider} credential_command"
+        );
+    }
+
+    let cache_key = format!("{provider}:{host}");
+    let mut cache = CREDENTIAL_COMMAND_CACHE
+        .lock()
+        .expect("CREDENTIAL_COMMAND_CACHE mutex poisoned");
+    if let Some(token) = cache.get(&cache_key) {
+        return token.clone();
+    }
+
+    let path_without_shims = path_env_without_shims();
+    let (program, args) = match credential_command_shell(cmd, host) {
+        Some(command) => command,
+        None => {
+            debug!("{provider} credential_command skipped: default inline shell is empty");
+            cache.insert(cache_key, None);
+            return None;
+        }
+    };
+    let mut command = std::process::Command::new(&program);
+    command.args(&args);
+    // On Windows, route a `cmd /c <credential-command>` through the verbatim
+    // builder so inner double quotes survive (#9355). Other shells and Unix keep
+    // the plain Command::new(program).args(args). The command body is the last
+    // element of args (see credential_command_shell_from).
+    #[cfg(windows)]
+    if let Some((body, flags)) = args.split_last() {
+        if let Some(c) = crate::path::cmd_verbatim_command(&program, flags, body) {
+            command = c;
+        }
+    }
+    let result = command
+        .env("PATH", &path_without_shims)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("MISE_CREDENTIAL_HOST", host)
+        .env("MISE_CREDENTIAL_PROVIDER", provider)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .ok()
+        .and_then(|output| {
+            if !output.status.success() {
+                if let Ok(err) = String::from_utf8(output.stderr)
+                    && !err.trim().is_empty()
+                {
+                    debug!("{provider} credential_command stderr: {}", err.trim());
+                }
+                return None;
+            }
+            String::from_utf8(output.stdout)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    trace!(
+        "{provider} credential_command for {host}: {}",
+        if result.is_some() {
+            "found"
+        } else {
+            "not found"
+        }
+    );
+    cache.insert(cache_key, result.clone());
+    result
+}
+
+===== src/tokens.rs:143-177 =====
+fn credential_command_shell(cmd: &str, host: &str) -> Option<(String, Vec<String>)> {
+    let shell = match Settings::get().default_inline_shell() {
+        Ok(shell) => shell,
+        Err(e) => {
+            debug!("failed to parse default inline shell for credential_command: {e}");
+            return None;
+        }
+    };
+    credential_command_shell_from(&shell, cmd, host)
+}
+
+fn credential_command_shell_from(
+    shell: &[String],
+    cmd: &str,
+    host: &str,
+) -> Option<(String, Vec<String>)> {
+    let (program, shell_args) = shell.split_first()?;
+    let mut args = shell_args.to_vec();
+    args.push(cmd.to_string());
+    if shell_supports_posix_c_arg_passing(program) {
+        args.push("mise-credential-helper".to_string()); // $0
+        args.push(host.to_string()); // deprecated $1 compatibility
+    }
+    Some((program.to_string(), args))
+}
+
+fn shell_supports_posix_c_arg_passing(program: &str) -> bool {
+    const SHELLS: &[&str] = &["ash", "bash", "dash", "ksh", "sh", "zsh"];
+    let basename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = match basename.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => basename,
+    };
+    SHELLS.iter().any(|shell| stem.eq_ignore_ascii_case(shell))
+}

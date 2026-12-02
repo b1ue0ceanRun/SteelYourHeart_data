@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-8wc8-hf36-mjh9",
+  "summary": "The first patch moved symlink confinement into ScopedFs.guard/within. It left two gaps. The main one is that within() treats a dangling symlink as safe. The second is that Remove and RemoveAll never call guard. The second patch closes both.",
+  "bypass_reasons": [
+    {
+      "check": "files/scoped.go, ScopedFs.within (called by guard() from OpenFile, Create, MkdirAll, Rename and the other wrappers). When EvalSymlinks returns ErrNotExist, it walks up to the lexical parent (filepath.Dir) and checks that directory. It never asks whether the path itself is a symlink. The first patch's own comment says this case is 'best-effort'.",
+      "bypass": "A dangling symlink inside the user's scope, e.g. /scope/evil -> /outside/pwned.txt where the target does not exist yet. EvalSymlinks fails with not-exist, the walk-up checks the in-scope parent /scope, and guard passes. stat() also returns the symlink FileInfo without error, so resourcePostHandler treats the file as existing. A user with Create+Modify then sends POST/PUT /api/resources/evil?override=true, or POST/PATCH /api/tus/evil. writeFile/tus calls ScopedFs.OpenFile(O_RDWR|O_CREATE|O_TRUNC), and the OS follows the link. Result: a new file with attacker-controlled content is created at any path outside the scope that the process can write to. A relative dangling link placed under an escaping directory symlink (/scope/m -> /outside, /outside/evil -> ../escaped) works the same way.",
+      "fixed_by": "files/scoped.go, within(): when the path does not exist, it now calls os.Lstat on it. If the path is a symlink, it reads the link with os.Readlink and follows it one level. A relative target is resolved against EvalSymlinks(Dir(link)), the link's real directory, not its lexical parent. Each hop is re-checked, up to maxSymlinkHops (255). Only a non-symlink path still walks up to its parent. The final resolved target must lie under the scope root, so a write through a dangling escaping link gets ErrPermission. New tests cover both the absolute and the relative/symlinked-directory cases."
+    },
+    {
+      "check": "files/scoped.go, ScopedFs.Remove and ScopedFs.RemoveAll. Unlike every other ScopedFs method, these pass straight to the BasePathFs without calling guard().",
+      "bypass": "A path whose ancestor is a directory symlink pointing outside the scope, e.g. /scope/link -> /outside. RemoveAll(\"/link/victim.txt\") is lexically inside the base, so BasePathFs allows it, and the OS follows the symlinked ancestor. This deletes /outside/victim.txt, so a scoped user can delete files outside their scope, which is one of the delete-type operations the original remediation said must be confined. The second patch's test calls this the symlink-following delete escape (GHSA-hq4g-mpch-f9vp). The material doesn't show the exact HTTP route that reaches the unguarded call.",
+      "fixed_by": "files/scoped.go: Remove and RemoveAll now call s.guard(name) before delegating, so an ancestor symlink that escapes the scope is rejected with ErrPermission. Regression tests check that the rejection happens and that deleting an in-scope file still works."
+    }
+  ]
+}

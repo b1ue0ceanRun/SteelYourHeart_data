@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-hw8r-x6gr-5gjp",
+  "summary": "The first patch compares the raw computed property value against a Set of blocked names. Set.has checks for an exact match and doesn't convert values to strings, but obj[prop] does. So a property name wrapped in an array gets past the check and still reaches 'constructor'. The second patch converts the property to a string first, so the check sees the same key that gets accessed.",
+  "bypass_reasons": [
+    {
+      "check": "src/Safe-Script.js (and the dist builds), SafeEval.evalMemberExpression: `if (!Object.hasOwn(obj, prop) && BLOCKED_PROTO_PROPERTIES.has(prop))` runs on the raw `prop` from `SafeEval.evalAst(ast.property)` for computed access, and that value isn't always a string.",
+      "bypass": "Computed access with a non-string key, e.g. an ArrayExpression literal: `''[['constructor']][['constructor']](code)`. `BLOCKED_PROTO_PROPERTIES.has(['constructor'])` is false because the array isn't the string 'constructor', so the check passes. `obj[prop]` then converts the array to the string 'constructor' and returns String, then Function. The Function constructor check in evalCallExpression was commented out by the first patch, so calling Function with attacker code and then invoking the result gives arbitrary code execution in eval='safe' mode. Payload: `$..[?(p=\"...process.mainModule.require('child_process').execSync(...)\";a=''[['constructor']][['constructor']](p);a())]`. The same trick also reaches __proto__, __defineGetter__ and __defineSetter__.",
+      "fixed_by": "src/Safe-Script.js, SafeEval.evalMemberExpression: `prop` is now computed as `String(ast.computed ? SafeEval.evalAst(ast.property) : ast.property.name)`. Object.hasOwn and BLOCKED_PROTO_PROPERTIES.has now check the same string key that obj[prop] uses, so ['constructor'] becomes 'constructor' and is blocked. String() also throws if the value's toString returns something that isn't a string."
+    }
+  ]
+}

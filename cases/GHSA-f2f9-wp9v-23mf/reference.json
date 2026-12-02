@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-f2f9-wp9v-23mf",
+  "summary": "The first patch blocked shell metacharacters in user names with a denylist in tramp-user-regexp. It also added $VAR expansion for user names in tramp-dissect-file-name. The denylist misses some metacharacters and control characters, and the expanded value is never checked again. The second patch extends the denylist and re-checks the user and host names after dissection.",
+  "bypass_reasons": [
+    {
+      "check": "lisp/net/tramp.el, tramp-user-regexp (the user-name denylist used by tramp-file-name-structure / tramp-dissect-file-name)",
+      "bypass": "The first patch's denylist only excludes /\\^$?*:;|[]{}()<>`'\" and blanks. It still allows '&', '!', '#', ',' and control characters such as newline. A crafted remote file name like /ssh:foo&touch${IFS}pwned@host:/ therefore matches as a valid user name. That user string is concatenated into the login arguments, which reach the local shell, so '&' (or an embedded newline) runs an attacker-chosen command. This is the OS command injection the bypass report describes.",
+      "fixed_by": "lisp/net/tramp.el, tramp-user-regexp: the denylist now also excludes '!', '#', '&', ',' and the 'control' character class. Combined with the new re-check in tramp-dissect-file-name, user names containing these characters are rejected."
+    },
+    {
+      "check": "lisp/net/tramp.el, tramp-dissect-file-name (the $VAR expansion of the user name added by the first patch)",
+      "bypass": "The first patch lets the user part be written as $NAME and replaces it with (getenv NAME). The value is substituted after the regexp match and is never checked against tramp-user-regexp. If that environment variable holds shell metacharacters, for example 'x;cmd' or '$(cmd)', they reach the shell-built login command even though the file name itself passed the regexp.",
+      "fixed_by": "lisp/net/tramp.el, tramp-dissect-file-name: after dissection, a non-empty user is checked again with tramp-user-regexp. The name is also rejected if user@domain still contains a literal '$', and the function signals 'Not a valid user name'."
+    },
+    {
+      "check": "lisp/net/tramp.el, tramp-dissect-file-name (host name and %NAME% patterns were not checked)",
+      "bypass": "The first patch never checked the host part, or %NAME% patterns in the user or host, after parsing. A literal '$' in the host, or a %VAR% pattern in the user, domain or host, can reach the local command line. On Windows, cmd.exe expands %VAR% patterns, so they are not inert.",
+      "fixed_by": "lisp/net/tramp.el, tramp-dissect-file-name: a non-empty host must match tramp-host-regexp and must not contain '$'. When the new tramp-allow-double-percent variable is nil (its default on windows-nt), %...% patterns are rejected in the user/domain and the host. lisp/net/tramp-archive.el adds a connection-local profile that allows them only for archive file names."
+    }
+  ]
+}

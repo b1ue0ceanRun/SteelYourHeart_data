@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-f2m9-wcf4-cwwx",
+  "summary": "The first patch tightened permissions only in get_or_create_tmp_dir. Two sibling helpers still made shared temp directories writable by other users. The second patch changes both of them to 0o750.",
+  "bypass_reasons": [
+    {
+      "check": "mlflow/utils/file_utils.py, get_or_create_nfs_tmp_dir(): in the non-Databricks-REPL branch it still runs os.chmod(tmp_nfs_dir, 0o777) after tempfile.mkdtemp(dir=nfs_root_dir). The first patch changed only get_or_create_tmp_dir.",
+      "bypass": "When NFS is in use (for example on Databricks, where it is on by default, or with spark_udf should_use_nfs), any local or NFS-sharing user can write into the world-writable MLflow NFS temp directory. That includes the models/ cache and the downloaded model directories under it. The attacker can swap or plant model artifacts such as cloudpickle-serialized Python model files, and the code runs when MLflow loads them with cloudpickle.load().",
+      "fixed_by": "The second patch changes mlflow/utils/file_utils.py get_or_create_nfs_tmp_dir() to call os.chmod(tmp_nfs_dir, 0o750). Group members can only read and enter the directory, and others have no access."
+    },
+    {
+      "check": "mlflow/pyfunc/__init__.py, _create_model_downloading_tmp_dir(): it still runs os.chmod(tmp_model_dir, 0o770) on each model download directory it creates with mkdtemp under <tmp or nfs root>/models.",
+      "bypass": "Any user in the owner's group can write into the model download directory. That user can tamper with or replace the downloaded model artifacts, such as cloudpickle pickles, before Spark UDF or pyfunc loading deserializes them, and gets arbitrary code execution.",
+      "fixed_by": "The second patch changes mlflow/pyfunc/__init__.py _create_model_downloading_tmp_dir() to call os.chmod(tmp_model_dir, 0o750). The group loses write access."
+    }
+  ]
+}

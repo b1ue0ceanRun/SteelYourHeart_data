@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-65h7-9wrw-629c",
+  "summary": "The second patch is diffed against an intermediate 2.4.0 state. That version had already added IPv4-mapped IPv6 decoding and `redirects: 0` on top of the first patch. The second patch moves that logic into the new `src/ssrf.ts` and adds DNS resolution, connection pinning, per-hop redirect checks and a guarded `fromURL`. Measured against the first patch, all of the gaps below are closed by the code in the second patch.",
+  "bypass_reasons": [
+    {
+      "check": "src/generator.ts, `buildRefParserOptions` → http `canRead` / `isBlockedHost`: only the literal `parsed.hostname` string is matched against `BLOCKED_HOSTNAME_PATTERNS`. The hostname is never resolved through DNS, and json-schema-ref-parser's default HTTP `read` then fetches it.",
+      "bypass": "An external `$ref` that uses a DNS name resolving to an internal address, e.g. `http://127.0.0.1.nip.io:<port>/schema.json` or any attacker-controlled name pointing at 169.254.169.254 or RFC 1918 space. The name matches no pattern, so `canRead` returns true and the resolver makes a backend request to loopback or a private service during `initialize()`. Setting `allowedHosts` does not help if the name is on the list. A DNS-rebinding race also works: the record can change between any check and the connect.",
+      "fixed_by": "src/ssrf.ts plus the generator's http resolver now has a custom `read` that calls `safeFetch(file.url, {followRedirects:false, ssrf: refOpts})`. `safeFetch` calls `assertUrlSafe`, which resolves the name with `dns.promises.lookup({all:true})` and rejects if any resolved address `isBlockedAddress`. It fails closed on resolver errors and on empty results. `nodePinnedTransport` / `makePinnedLookup` then pin the socket to the validated IP, so the connection cannot be rebound."
+    },
+    {
+      "check": "src/generator.ts, `buildRefParserOptions` http resolver: `canRead` checks only the initial URL, and ref-parser's default HTTP reader follows up to 5 redirects without calling `canRead` again.",
+      "bypass": "An external `$ref` to a host that passes the filter (allowed, or a non-blocked name) and replies with 302 `Location: http://127.0.0.1:<port>/...` or `http://169.254.169.254/...`. The resolver follows the redirect to the internal target and returns its body as schema content.",
+      "fixed_by": "The http resolver sets `redirects: 0`, and the custom `read` uses `safeFetch` with `followRedirects:false`. That transport issues requests with `redirect: 'manual'` and never follows a redirect on its own. When `safeFetch` does follow redirects (the `fromURL` path), it runs `assertUrlSafe` again on every hop, so a 3xx to an internal target is refused."
+    },
+    {
+      "check": "src/generator.ts, `BLOCKED_HOSTNAME_PATTERNS` / `isBlockedHost`: the patterns match only dotted-quad IPv4 strings plus a few IPv6 prefixes. IPv4-mapped IPv6 hostnames are not normalized, and some ranges are missing: CGNAT, fc00::/7, multicast, reserved, and 0.0.0.0/8 apart from 0.0.0.0.",
+      "bypass": "External `$ref` URLs such as `http://[::ffff:127.0.0.1]:<port>/` or `http://[::ffff:7f00:1]:<port>/`; `new URL` turns both into `[::ffff:7f00:1]`. `http://[::ffff:a9fe:a9fe]/` reaches the metadata endpoint the same way. None of these match a pattern, so the request reaches loopback, private or metadata IPv4 through the v6 mapping.",
+      "fixed_by": "`src/ssrf.ts` `isBlockedAddress` calls `decodeIpv4MappedIpv6` and checks the embedded IPv4 with `isBlockedIpv4`, which uses numeric octets and covers the full set of non-public ranges. `isBlockedIpv6` covers ::, ::1, fc00::/7, fe80::/10, fec0::/10 and ff00::/8. Both `canRead` (via `isBlockedHostname`) and `assertUrlSafe` use these checks."
+    },
+    {
+      "check": "src/generator.ts, `OpenAPIToolGenerator.fromURL`: the first patch guards only `$ref` dereferencing. The initial spec URL is fetched with plain `fetch(url, {redirect:'follow'})`, with no host, IP or redirect checks.",
+      "bypass": "Passing an internal URL (e.g. `http://169.254.169.254/...` or `http://127.0.0.1:<port>/`) to `fromURL`, or a public URL that redirects to an internal one, makes the server fetch the internal resource. FrontMCP's OpenAPI adapter forwards this URL, so it can come from untrusted input.",
+      "fixed_by": "`fromURL` now calls `safeFetch(url, {..., followRedirects, ssrf: normalizeSsrfOptions(options.refResolution)})`. The spec URL therefore gets the same protocol, allow-list, DNS-resolution, pinning and per-hop redirect checks."
+    }
+  ]
+}

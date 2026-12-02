@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-vrcc-3ch7-hppw",
+  "summary": "The first patch guarded only the standalone parseArray, the top-level property loop in UrlencodedBodyDecoder, and MultipartBodyDecoder. The method urlValuesDecoder.parseArray (used for query parameters and for urlencoded body properties reached through decodeSchemaConstructs) and the array branch of buildResObj (deepObject) still read a nil Items. The second patch adds nil-Items guards to both.",
+  "bypass_reasons": [
+    {
+      "check": "openapi3filter/req_resp_decoder.go, (*urlValuesDecoder).parseArray, reached through DecodeArray when decoding query parameters: no check for nil Items",
+      "bypass": "An OpenAPI 3.1 spec with a query parameter of `type: array` and no `items`, which doc.Validate accepts. A request such as `GET /q?ids=1&ids=2` goes through ValidateRequest → decodeStyledParameter → urlValuesDecoder.DecodeArray → parseArray. That calls d.parseValue(v, schemaRef.Value.Items) with a nil SchemaRef, and parseValue dereferences schema.Value, causing a nil-pointer panic.",
+      "fixed_by": "The second patch adds `if schemaRef.Value.Items == nil || schemaRef.Value.Items.Value == nil { return nil, errors.New(\"array items schema is required for decoding\") }` at the start of (*urlValuesDecoder).parseArray, so the request now fails with a clean error."
+    },
+    {
+      "check": "openapi3filter/req_resp_decoder.go, buildResObj array branch (deepObject query parameters): no check for nil Items before recursing",
+      "bypass": "A deepObject query parameter whose object schema has an array property without `items`. A request such as `GET /o?filter[tags][0]=a` goes through makeObject → buildResObj. The array branch calls buildResObj(params, mapKeys, strconv.Itoa(i), schema.Value.Items) with a nil schema, and the recursive call dereferences schema.Value, causing a panic.",
+      "fixed_by": "The second patch adds a check at the start of the `schema.Value.Type.Is(\"array\")` case in buildResObj. If Items or Items.Value is nil, it returns a ParseError (Kind: KindOther, Reason \"array items schema is required\") instead of recursing."
+    },
+    {
+      "check": "openapi3filter/req_resp_decoder.go, UrlencodedBodyDecoder: the first patch's guard only checks top-level schema.Value.Properties, not properties inside allOf/anyOf/oneOf sub-schemas",
+      "bypass": "A urlencoded request body whose schema puts the array property without `items` inside an allOf (or anyOf/oneOf) sub-schema. The top-level property loop never sees it, so the new guard is skipped. decodeSchemaConstructs then walks the sub-schema and calls decodeProperty → urlValuesDecoder.DecodeArray → parseArray with nil Items. A body such as `tags=a&tags=b` triggers the panic.",
+      "fixed_by": "The same nil-Items guard added to (*urlValuesDecoder).parseArray closes this path. Every decodeProperty call that reaches array decoding goes through that function, so the request no longer panics."
+    }
+  ]
+}

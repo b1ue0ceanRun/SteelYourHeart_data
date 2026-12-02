@@ -1,0 +1,196 @@
+id,repository,vcs,first_patch,vulnerability_class,cwe,severity,published,language,reference_bypass_reasons,detection_lines,patch_review_lines,detection_chars,patch_review_chars
+GHSA-23pq-j2qq-jh57,https://plugins.svn.wordpress.org/wpfunnels,svn,r3389604,authorization bypass,863,MODERATE,2026-09-04,PHP,2,527,620,19062,23373
+GHSA-255j-qw47-wjh5,craftcms/cms,git,7359d18d46389ffac86c2af1e0cd59e37c298857,code injection,470,HIGH,2026-01-05,PHP,3,287,339,10303,12432
+GHSA-2892-38r6-x4ff,https://plugins.svn.wordpress.org/database-backup,svn,r3247917,path traversal,22,HIGH,2025-03-01,PHP,1,367,846,10733,27750
+GHSA-29hq-23m2-2j47,Sync-in/server,git,80eebf3f9ceefe8b416714cfaf0f319637839afb,information disclosure,208,MODERATE,2026-09-22,TypeScript,4,212,252,9195,11060
+GHSA-29pj-957v-52mc,thephpleague/commonmark,git,43207253ea5f14867c77c697cd3838c446cadcea,cross-site scripting (XSS),692,MODERATE,2026-08-06,PHP,2,628,740,23211,28047
+GHSA-2fp4-5v5c-4448,sentriz/gonic,git,6dd71e6a3c966867ef8c900d359a7df75789f410,path traversal,22,HIGH,2026-06-26,Go,3,774,819,19873,21976
+GHSA-2hch-c97c-g99x,WWBN/AVideo,git,384ef2548093f4cbb1bfac00f1f429fe57fab853,server-side request forgery (SSRF),918,HIGH,2026-05-05,PHP,2,1000,1289,38585,49756
+GHSA-2jwh-9rmr-j4xf,AsyncHttpClient/async-http-client,git,d5a83362f7aed81b93ebca559746ac9be0f95425,authentication bypass,287,MODERATE,2026-10-08,Java,2,512,581,21713,25163
+GHSA-2xwm-4h2q-ggfx,open-webui/open-webui,git,27fb20c13a4bf8501f7a485abe0654eb5880980d,authorization bypass,863,MODERATE,2026-07-24,Python,1,785,875,29348,32877
+GHSA-339m-4qw5-j2g3,tendenci/tendenci,git,783d0ccc8f1f4c57c35786a58612b71b2e46a484,unsafe deserialization,502,MODERATE,2026-01-21,Python,1,349,432,13315,16867
+GHSA-33m5-hqp9-97pw,craftcms/cms,git,56f19523878a0b8c22eeb4ba77075d551a83a675,authorization bypass,862,HIGH,2026-05-06,PHP,1,447,531,15618,19271
+GHSA-37m5-m4q3-fc6x,froxlor/froxlor,git,b34829262dc32818b37f6a1eabb426d0b277a86b,CRLF injection,74,HIGH,2026-06-03,PHP,4,621,854,18560,24695
+GHSA-3fc8-2r3f-8wrg,lobehub/lobe-chat,git,465665a735556669ee30446c7ea9049a20cc7c37,server-side request forgery (SSRF),918,MODERATE,2024-09-23,TypeScript,3,37,79,1117,2414
+GHSA-3p6r-x275-5x98,apache/cxf,git,cc0ef249b7cba0be484c62b17445372d31fcea10,denial of service,400,HIGH,2026-08-06,Java,1,309,448,12821,20425
+GHSA-3q9r-p662-5j8m,traefik/traefik,git,5e1de225847184dbb250718cd0e9639bfffa5287,header injection,345,MODERATE,2026-08-06,Go,1,759,1303,27096,48375
+GHSA-3wr7-993q-jrff,corazawaf/coraza,git,5427c501b2fea6ae1305903efef01b3049224a58,parser differential,20,MODERATE,2026-10-08,Go,1,2670,3988,98169,154006
+GHSA-43wv-69rq-rx33,https://plugins.svn.wordpress.org/themify-builder,svn,r3355757,cross-site scripting (XSS),79,MODERATE,2025-09-24,PHP,2,367,650,18612,36996
+GHSA-48p8-g2fx-3wwm,argoproj/argo-workflows,git,2727f3f701677d467dfb5e053c57237cbc752c3c,authorization bypass,284,HIGH,2026-08-13,Go,3,1729,1869,70926,76785
+GHSA-49j8-gcx6-2f92,https://plugins.svn.wordpress.org/wp-import-export-lite,svn,r3587811,server-side request forgery (SSRF),918,MODERATE,2026-09-16,PHP,2,875,1384,32835,53100
+GHSA-4c3q-x735-j3r5,node-modules/compressing,git,ce1c0131c401c071c77d5a1425bf8c88cfc16361,path traversal,59,HIGH,2026-04-17,JavaScript,2,202,271,6916,9835
+GHSA-4hxc-9384-m385,h3js/h3,git,7791538e15ca22437307c06b78fa155bb73632a6,CRLF injection,74,MODERATE,2026-03-20,TypeScript,2,40,86,1209,2689
+GHSA-4jhw-j7jr-j479,ansible/ansible,git,a20a52701402a12f91396549df04ac55809f68e9,path traversal,59,HIGH,2026-10-09,Python,1,82,151,4210,8387
+GHSA-525j-95gf-766f,gtsteffaniak/filebrowser,git,dbcfba993b851f87cfe21a80f2a2e943efb1a08e,information disclosure,200,HIGH,2026-03-09,Go,1,434,448,16656,17485
+GHSA-54cp-27ww-4fm3,ONLYOFFICE/sdkjs,git,1caa66755913a080d983df0078cfb98806c0f4fe,sandbox escape,79,MODERATE,2024-09-09,JavaScript,2,126,145,3685,4821
+GHSA-56g6-5g9j-wjc3,ArtifexSoftware/ghostpdl,git,55f587dd039282316f512e1bea64218fd991f934,path traversal,24,MODERATE,2025-04-26,C/C++,1,110,158,3192,4948
+GHSA-56m6-8q75-f2rw,ImageMagick/ImageMagick,git,d1bf6bcf357fef944280263892dadf84fbb2211d,authorization bypass,367,MODERATE,2026-07-24,C/C++,1,1165,1407,36256,45286
+GHSA-584p-f93j-wpgc,verbb/formie,git,cd29f3d7f70502939bd96bbf77953b0813f839f7,authorization bypass,639,HIGH,2026-09-23,PHP,1,754,847,29795,33583
+GHSA-5f2f-4p6w-4m29,impress-org/givewp,git,29eaaf52b6bc77f995a5d547c47e3e786ec4720e,unsafe deserialization,502,CRITICAL,2025-01-11,PHP,2,111,166,3372,5947
+GHSA-5gj4-9gm7-2fx2,corazawaf/coraza,git,5f577a548aeb9ca836122df4258f93ef6cfab38a,parser differential,20,MODERATE,2026-10-08,Go,2,355,502,13132,21041
+GHSA-5gvw-p9qm-jgwh,FasterXML/jackson-databind,git,721fa07ebbd4aab4a659a1a68940878315c3e341,authorization bypass,863,MODERATE,2026-07-21,Java,1,1471,1489,62624,63932
+GHSA-5h3f-q97h-ccvc,patriksimek/vm2,git,ab4ee7d803e8c80155e9eb3672226bddbca4aa9c,sandbox escape,863,CRITICAL,2026-10-05,JavaScript,2,1643,1684,57885,60784
+GHSA-5h65-jx66-j7p5,lm-sys/FastChat,git,ff664260a5c99d29b57de6489bb0fee1f04b11ca,denial of service,400,MODERATE,2026-04-20,Python,3,181,194,6068,6711
+GHSA-5jgf-p345-68v8,fastify/fast-uri,git,01db48010f594b98f7b323be18b393791c66ed1d,parser differential,436,HIGH,2026-09-02,JavaScript,2,419,432,12273,12983
+GHSA-5v4m-g3m7-229m,https://plugins.svn.wordpress.org/chained-quiz,svn,r3362561,authorization bypass,639,MODERATE,2025-09-18,PHP,2,227,386,8980,16340
+GHSA-65h7-9wrw-629c,agentfront/mcp-from-openapi,git,79312472f9744f2406af9f07c971f6a1ad92b4ff,server-side request forgery (SSRF),918,HIGH,2026-09-11,TypeScript,4,400,629,11159,18739
+GHSA-65pc-fj4g-8rjx,kjd/idna,git,5beb28b9dd77912c0dd656d8b0fdba3eb80222e7,denial of service,1333,MODERATE,2026-05-19,Python,3,4473,6918,85551,129066
+GHSA-68m5-5w2h-h837,frangoteam/FUXA,git,b44dd3f4ec8aa394fb058f99c9115c535f0e3aa4,path traversal,184,HIGH,2026-02-10,TypeScript,2,543,696,24107,31498
+GHSA-6g2f-w7g3-77vf,decolua/9router,git,992f4db4a0d858bcc86b4786f2abab117a6ccdf8,authorization bypass,290,HIGH,2026-07-02,JavaScript,2,319,472,11815,18228
+GHSA-6hg6-v5c8-fphq,apache/logging-log4j2,git,3b93748497e1adbbd027fda8a5e7268ec5d0d578,signature verification bypass,297,MODERATE,2026-04-10,Java,1,754,946,30563,39822
+GHSA-6hx8-3wjj-gr8g,Pylons/webob,git,2b9fbedafb31180c910cf8526e9ea72b4603d0bc,open redirect,601,MODERATE,2026-08-27,Python,2,309,334,9092,10380
+GHSA-6r3q-mjv7-xr8m,corazawaf/coraza,git,146c2f79f39ad16f13787e7d67ad400f8d8cb9a3,denial of service,693,HIGH,2026-10-06,Go,1,1275,1936,48970,77265
+GHSA-6r8w-jhg7-gpr9,https://plugins.svn.wordpress.org/wp-datepicker,svn,r3071975,authorization bypass,862,HIGH,2024-05-02,PHP,1,673,1438,16074,35724
+GHSA-6rpr-h6cv-7xm2,https://plugins.svn.wordpress.org/link-library,svn,r3493970,server-side request forgery (SSRF),918,MODERATE,2026-09-25,PHP,1,509,531,22821,24083
+GHSA-6wcc-39rp-hh9p,hypequery/hypequery,git,2dc1df7bae9a67d71d242fac5df76853db99f649,SQL injection,89,CRITICAL,2026-07-28,TypeScript,1,36,50,1240,1898
+GHSA-74qm-9qc5-ff4g,netty/netty,git,bd6214fe1c3bae1d42aad6e372657b5b2c1f5105,denial of service,,HIGH,2026-09-18,Java,1,511,583,18334,21733
+GHSA-7526-j432-6ppp,filebrowser/filebrowser,git,b6a4fb1f27f4d894b384c0f3acacda276d1338a5,authorization bypass,269,HIGH,2026-04-08,Go,1,483,500,13128,13863
+GHSA-75h4-c557-j89r,froxlor/froxlor,git,9e8f32f1e86016733b603b50c31b97f472e8dabc,path traversal,59,HIGH,2026-04-16,PHP,2,1821,2014,64695,73685
+GHSA-7fv3-hq52-c73p,https://plugins.svn.wordpress.org/wp-user-avatar,svn,r3345295,template injection,94,MODERATE,2026-08-16,PHP,2,710,1080,31851,58023
+GHSA-7gfh-x38p-prh3,shepherdwind/velocity.js,git,b9a030d02a579b31ada6670a82acc03d308d35fc,prototype pollution,94,CRITICAL,2026-07-24,TypeScript,4,632,797,16217,20586
+GHSA-7xr2-q9vf-x4r5,openclaw/openclaw,git,125f4071bcbc0de32e769940d07967db47f09d3d,path traversal,61,MODERATE,2026-03-26,TypeScript,2,789,1127,23849,34749
+GHSA-86w9-cpqp-85rv,digitalbazaar/forge,git,af094e69c60ac5f7b29f2b1957c53ae5e12fd4a0,signature verification bypass,347,HIGH,2026-09-03,JavaScript,2,566,807,22480,33521
+GHSA-87m4-826x-3crx,PHPOffice/PhpSpreadsheet,git,93c94eb31d59b8248b1d510e1fb5f2f46bc77dce,unsafe deserialization,502,CRITICAL,2026-06-08,PHP,1,185,293,7029,11916
+GHSA-8hhj-q97q-8vh4,elementor/elementor,git,f0b53e26d28fc286626478da41ddfb0cd3365247,cross-site scripting (XSS),79,MODERATE,2024-09-11,PHP,2,682,823,20402,27662
+GHSA-8m46-hm8p-v8rj,torvalds/linux,git,2bfe15c5261212130f1a71f32a300bcf426443d4,authorization bypass,,HIGH,2025-07-25,C/C++,1,289,314,7630,8450
+GHSA-8mc5-53m5-3qj2,apache/tomcat,git,152c14885d45f5e0a8b59bd9f93c289cfe20ce30,authentication bypass,20,MODERATE,2026-04-09,Java,1,869,1016,35192,41495
+GHSA-8w8g-wq8h-fq33,jelmer/dulwich,git,fdf31e308c1cdbca813b470029ae09d64e09840e,path traversal,59,HIGH,2026-10-02,Python,1,447,465,16215,17155
+GHSA-8wc8-hf36-mjh9,filebrowser/filebrowser,git,7c2c0a11b31b2bb214d741005a0b02b1764208b3,path traversal,22,MODERATE,2026-07-20,Go,2,1324,1937,32370,51989
+GHSA-8wpc-h4q6-8fxv,nearform/fast-jwt,git,4e5b5708b6a9bfa5b06b5b10f888084b754c740d,signature verification bypass,20,HIGH,2026-10-08,JavaScript,1,490,505,15017,15556
+GHSA-8x9c-rmqh-456c,twigphp/Twig,git,447d0b2331e01b8fc6e08119ac984e1ef50caef9,sandbox escape,693,MODERATE,2026-06-30,PHP,2,1454,2219,45979,73981
+GHSA-92mv-8f8w-wq52,traefik/traefik,git,584144100524277829f26219baaab29a53b8134f,header injection,178,HIGH,2026-03-04,Go,1,508,797,15881,25209
+GHSA-94p4-4cq8-9g67,gitpython-developers/GitPython,git,8ac5a30519b6f4af85398b9b9d7064ff4d452da2,information disclosure,200,HIGH,2026-07-24,Python,2,258,383,9879,15003
+GHSA-982q-x59v-3xjj,https://plugins.svn.wordpress.org/backup-backup,svn,r3012745,command injection,77,HIGH,2026-08-05,PHP,1,817,1313,31036,53237
+GHSA-985r-q3qp-299h,thorsten/phpMyFAQ,git,e3927a31b23ed142b92e195512dd8e04675010de,authorization bypass,832,HIGH,2026-06-26,PHP,3,325,395,13189,17368
+GHSA-9cr9-25q5-8prj,MervinPraison/PraisonAI,git,68cc9427ffca2f5f844051f8b90f94367bcd5689,path traversal,200,HIGH,2026-05-29,Python,3,1185,1724,41175,62910
+GHSA-9f46-w24h-69w4,QuantumNous/new-api,git,1f8ae6e65a716be8fb04cece9398138ee818127c,server-side request forgery (SSRF),918,HIGH,2025-11-24,Go,3,1798,2735,60379,91780
+GHSA-9fjp-q3c4-6w3j,parse-community/parse-server,git,f44e3061471c9d527b7c0894bbd86f1823de52c4,denial of service,674,HIGH,2026-03-20,JavaScript,1,1365,1496,43697,49941
+GHSA-9gq4-2485-q63q,cri-o/cri-o,git,41dca27cb53bca3c9255287f53e241b9d3bfd7de,CRLF injection,116,HIGH,2026-07-15,Go,1,95,109,2723,3355
+GHSA-9mc4-rqmq-h467,python/cpython,git,3612d8f51741b11f36f8fb0494d79086bac9390a,path traversal,22,HIGH,2026-06-23,Python,1,1046,1562,41189,64067
+GHSA-9pwp-p2rw-34f5,torvalds/linux,git,8e4ed3cf1642df0c4456443d865cff61a9598aa8,memory corruption,476,MODERATE,2024-12-27,C/C++,1,208,270,7808,10925
+GHSA-9rm7-3qhh-h2mc,square/wire,git,47d5b0dba53935d5332cd41a80a353b3fc90e7b0,denial of service,190,HIGH,2026-09-17,Kotlin,2,242,303,9019,12299
+GHSA-c4hq-vq7x-9xjf,https://plugins.svn.wordpress.org/beaver-builder-lite-version,svn,r3301699,unrestricted file upload,434,HIGH,2025-06-20,PHP,3,293,417,9861,13966
+GHSA-c78w-2q4r-68r7,MervinPraison/PraisonAI,git,2adfe7e8323f6deec66925cf15a885b6238895e9,authorization bypass,862,HIGH,2026-10-08,Python,3,927,1390,33640,53673
+GHSA-c964-568j-vxx7,redis/redis,git,b9dde6fc25dec6191b18374335a076a7b31e3d02,memory corruption,415,HIGH,2026-07-25,C/C++,1,829,958,32325,38269
+GHSA-cg3x-89rc-x9mw,apache/airflow,git,8defa759f9f569d1fe8bc2d6de9c0bb957ec505b,information disclosure,200,MODERATE,2026-06-01,Python,2,471,568,18778,23190
+GHSA-cg7w-rg45-pc59,pydantic/pydantic-ai,git,e64d2bf82839a02d4fad98736ff9a87fdb5bf1ca,server-side request forgery (SSRF),918,MODERATE,2026-06-26,Python,2,280,380,10983,15687
+GHSA-cgcg-q9jh-5pr2,keystonejs/keystone,git,0b29faf032c5e747099945881c78a8330915afe7,authorization bypass,863,MODERATE,2026-03-19,TypeScript,1,829,1143,25759,39262
+GHSA-cj5w-8mjf-r5f8,jupyterlab/jupyterlab-git,git,bcd0d469bbc997b34b9d11246b179d32253ce04d,command injection,78,HIGH,2025-04-04,TypeScript,2,28,45,802,1470
+GHSA-cmwh-pvxp-8882,cure53/DOMPurify,git,88d842099e600708cf523f39ecda54535c1bce6b,cross-site scripting (XSS),471,MODERATE,2026-06-18,TypeScript,2,1192,1539,44565,59003
+GHSA-cpwx-vrp4-4pq7,pallets/jinja,git,48b0687e05a5466a91cd5812d604fa37ad0943b4,sandbox escape,1336,MODERATE,2025-03-05,Python,1,456,590,15750,20657
+GHSA-cq2x-2xjr-vm5v,https://plugins.svn.wordpress.org/otp-login,svn,r3216953,authentication bypass,307,CRITICAL,2026-05-27,PHP,2,388,985,19781,51839
+GHSA-cqp8-fcvh-x7r3,pydantic/pydantic-ai,git,d398bc9d39aecca6530fa7486a410d5cce936301,server-side request forgery (SSRF),918,MODERATE,2026-05-21,Python,4,687,1188,26025,45598
+GHSA-cr29-67c6-8878,netty/netty,git,1782e8c2060a244c4d4e6f9d9112d5517ca05120,CRLF injection,93,HIGH,2026-09-18,Java,1,145,218,5444,8885
+GHSA-cvq5-hhx3-f99p,kyverno/kyverno,git,e0ba4de4f1e0ca325066d5095db51aec45b1407b,authorization bypass,863,HIGH,2026-04-16,Go,2,608,798,19206,25704
+GHSA-f2f9-wp9v-23mf,emacs-mirror/emacs,git,f3e7104d05bdb8e32ba13bf75604108ad88536dc,command injection,184,HIGH,2026-10-11,Emacs Lisp,3,1870,2111,74353,86032
+GHSA-f2m9-wcf4-cwwx,mlflow/mlflow,git,1d7c8d4cf0a67d407499a8a4ffac387ea4f8194a,insecure file permission,378,HIGH,2026-05-18,Python,2,80,97,3634,4500
+GHSA-f2q5-6mx7-q9qq,spatie/browsershot,git,f791ce0ae8dd99367dbfa30588ee31e1196e1728,path traversal,20,MODERATE,2025-02-05,PHP,3,26,45,752,1464
+GHSA-f755-xp6r-8q84,apache/camel,git,107e8c279cf9bf488843e33fb6333cc2d7f37c67,unsafe deserialization,502,HIGH,2026-07-06,Java,2,555,827,24384,37277
+GHSA-f75m-4rx3-qhq8,themehunk/zita-site-library,git,4b1c9d5498bda7e3f37c6e4b4960d2e69317e990,authorization bypass,862,MODERATE,2024-06-25,PHP,1,669,870,21609,29732
+GHSA-f8fg-pg57-v4j8,thephpleague/commonmark,git,43207253ea5f14867c77c697cd3838c446cadcea,cross-site scripting (XSS),79,HIGH,2026-09-01,PHP,2,898,1010,30584,35420
+GHSA-fgw5-hp8f-xfhc,istio/istio,git,7eac0d5cf481ef6e91b96fd5026e81906ac451c3,server-side request forgery (SSRF),918,MODERATE,2026-04-16,Go,4,439,544,16099,20026
+GHSA-fq95-v8xc-jm3v,fabiolb/fabio,git,2da39251aef61eb34cfe547be9e8dc42459d2584,header injection,290,MODERATE,2026-09-22,Go,3,374,426,10283,11802
+GHSA-fqj9-7f6j-j2hx,https://plugins.svn.wordpress.org/wp-plugin-info-card,svn,r3279411,cross-site scripting (XSS),79,MODERATE,2025-06-03,PHP,1,379,453,13117,16849
+GHSA-frvj-c5qp-xj4w,open-webui/open-webui,git,03547759179672d216d2e1376dd1ae4fdad76a94,path traversal,22,HIGH,2026-07-24,Python,1,32,52,1346,2321
+GHSA-fwjq-xwfj-gv75,openclaw/openclaw,git,fdbcfced844e52fedc9dea304415bccc537dbf96,authorization bypass,863,MODERATE,2026-04-07,TypeScript,2,893,959,29888,32891
+GHSA-fxqj-rqcc-2cmp,postcss/postcss,git,95663d3eb7ba26f4854dd19d3b4f4425760cf56c,path traversal,200,MODERATE,2026-08-03,TypeScript,1,260,317,7071,8774
+GHSA-g4qj-5vxv-wggf,apache/airflow,git,81657f905b8472065130a7c6ea74b0dbe7e5c63c,information disclosure,200,MODERATE,2026-08-12,Python,1,80,119,4158,6456
+GHSA-g74g-rg72-j2p3,jdx/mise,git,15e97c48bfb0ef835f49d6ce50b41b5653550869,command injection,284,HIGH,2026-10-15,Rust,2,820,1009,27314,33634
+GHSA-g77f-483m-m79j,keycloak/keycloak,git,9697e1aa5d1ec58d759e4119fb02b876b3392845,path traversal,22,MODERATE,2026-09-09,Java,1,344,525,16508,26950
+GHSA-gch2-phqh-fg9q,orval-labs/orval,git,9e5d93533904936678ba93b5d20f6bca176a4e1e,code injection,84,CRITICAL,2026-01-30,TypeScript,1,507,553,13029,14527
+GHSA-gg64-xxr9-qhjp,gogs/gogs,git,591810e405ddc02fe38023cea1fd28b29ed5b4e6,path traversal,78,CRITICAL,2026-02-06,Go,3,482,586,15294,19150
+GHSA-ghcv-22jf-vfxm,WWBN/AVideo,git,c08694bf6264eb4decceb78c711baee2609b4efd,cross-site scripting (XSS),94,HIGH,2026-05-05,PHP,2,508,692,22449,31948
+GHSA-gjgj-4946-rqm5,https://plugins.svn.wordpress.org/motopress-appointment-lite,svn,r3583168,authorization bypass,639,MODERATE,2026-09-02,JavaScript,1,1018,1577,28574,46515
+GHSA-gqvv-2mrq-wpjv,honojs/hono,git,b470278920fffcfd6d76002755d6db53db827679,path traversal,22,MODERATE,2026-09-08,TypeScript,2,448,515,14524,16958
+GHSA-gw25-m53r-qh88,siyuan-note/siyuan,git,bb481e1290c4a34255652ede85a546504505d2a7,authorization bypass,22,MODERATE,2026-09-03,Go,1,192,223,5213,6232
+GHSA-gx7g-q2xr-xm5f,https://plugins.svn.wordpress.org/login-with-phone-number,svn,r3113234,authorization bypass,269,HIGH,2024-09-16,PHP,1,329,487,17509,29841
+GHSA-h246-wpgf-vmq5,0xJacky/nginx-ui,git,23d1934099b05b2a01589b48129dc3d3159d91c2,authentication bypass,862,HIGH,2026-10-09,Go,3,2716,4204,74942,121223
+GHSA-h29v-hj44-q8cv,authorizerdev/authorizer,git,6d9bef1aaba3f867f8c769b93eb7fc80e4e7b0a2,open redirect,601,CRITICAL,2026-07-10,Go,3,1307,1503,47040,54408
+GHSA-h445-49j7-8jw7,torvalds/linux,git,7997eff82828304b780dc0a39707e1946d6f1ebf,denial of service,401,MODERATE,2024-04-28,C/C++,1,767,873,21107,24550
+GHSA-h47f-gmjp-m7rr,oscal-compass/compliance-trestle,git,53de5e75332888ea54f5da41d4c7859bb1d608e1,server-side request forgery (SSRF),184,HIGH,2026-08-12,Python,3,508,812,22552,36152
+GHSA-h665-fh45-xq6r,dovecot/core,git,d0f67b52914565a35f3817335ab9633cb291513c,denial of service,400,MODERATE,2026-05-12,C/C++,1,597,744,15599,20216
+GHSA-h7mw-gpvr-xq4m,cure53/DOMPurify,git,c361baa18dbdcb3344a41110f4c48ad85bf48f80,cross-site scripting (XSS),183,MODERATE,2026-04-22,TypeScript,1,1281,1322,35135,36564
+GHSA-hc76-7mpc-qjqh,ImageMagick/ImageMagick,git,81129f79ad622ff4c1d729828a34ab0f49ec89f6,cross-site scripting (XSS),116,MODERATE,2026-07-24,C/C++,1,543,668,18372,24022
+GHSA-hp3c-vfpm-q4f7,n8n-io/n8n,git,f73fae6fe7fc34907bba102648a9997186aa4385,SQL injection,89,MODERATE,2026-04-29,TypeScript,2,1100,1635,28999,45510
+GHSA-hr2q-hp5q-x767,withastro/astro,git,6ee63bfac4856f21b4d4633021b3d2ee059e553f,header injection,918,MODERATE,2025-11-13,TypeScript,4,1184,1468,37686,48506
+GHSA-hw8r-x6gr-5gjp,JSONPath-Plus/JSONPath,git,73ad72e5ee788d8287dea6e8283a3f16f63c9eb8,sandbox escape,94,HIGH,2025-02-15,JavaScript,1,1599,1800,48964,56882
+GHSA-j432-4w3j-3w8j,WWBN/AVideo,git,40872e5296169b71b51c109d6d8aaa6cee6707b0,server-side request forgery (SSRF),918,HIGH,2026-04-14,PHP,1,512,541,20854,22726
+GHSA-j989-533p-q6pg,https://plugins.svn.wordpress.org/stop-spammer-registrations-plugin,svn,r3436357,cross-site request forgery (CSRF),352,MODERATE,2026-01-28,PHP,1,832,1544,35661,72043
+GHSA-jj9x-pjq2-f55m,tornadoweb/tornado,git,24a2d96ea115f663b223887deb0060f13974c104,header injection,113,MODERATE,2026-09-15,Python,1,185,222,8217,10292
+GHSA-jqq5-8px3-9m6m,ImageMagick/ImageMagick,git,f86452a8aea37bf2b4bd36127f836dcc5f138b38,memory corruption,193,MODERATE,2026-05-21,C/C++,2,332,390,9488,12092
+GHSA-jr45-8vmc-qm54,nodejs/undici,git,85a240551c9feb8b8a0ecc56c84b2b3015add8a9,information disclosure,436,MODERATE,2026-08-03,JavaScript,2,426,516,13850,17037
+GHSA-m4wx-m65x-ghrr,patriksimek/vm2,git,46cbbdde4e19b743974c942278080231004146ca,sandbox escape,913,CRITICAL,2026-05-29,JavaScript,4,499,640,29056,38884
+GHSA-m63r-m9jh-3vc6,WWBN/AVideo,git,2375eb5e0a6d3cbcfb05377657d0820a7d470b1d,path traversal,22,MODERATE,2026-04-14,PHP,1,474,504,19204,20596
+GHSA-m675-2p33-xv9g,caddyserver/caddy,git,7c28c0c07ac70a8960a166c7126150a408ba7464,parser differential,176,HIGH,2026-05-18,Go,2,392,543,12359,15996
+GHSA-m7r8-6q9j-m2hc,WWBN/AVideo,git,3ae02fa240939dbefc5949d64f05790fd25d728d,cross-site scripting (XSS),79,MODERATE,2026-04-14,PHP,1,826,856,24157,25292
+GHSA-mv93-w799-cj2w,gitpython-developers/GitPython,git,c417af469f9aa3da8dfef78f996c0fb8c5d1f4c2,CRLF injection,20,HIGH,2026-05-08,Python,4,255,308,9699,11856
+GHSA-mvf2-f6gm-w987,nearform/fast-jwt,git,15a6e92c9adb39acde41a9b11cec0cbde8ad763b,signature verification bypass,20,CRITICAL,2026-04-02,JavaScript,2,363,446,10241,13318
+GHSA-mvwx-582f-56r7,pyload/pyload,git,5f4f0fa5fed3520e57f2cb5a1053e3654c082eea,path traversal,22,MODERATE,2026-04-08,Python,1,845,1121,27185,37300
+GHSA-p4m3-mgmm-c664,siyuan-note/siyuan,git,bb481e1290c4a34255652ede85a546504505d2a7,path traversal,1188,HIGH,2026-07-10,Go,3,780,811,20448,21460
+GHSA-pcf2-g46w-wp92,torvalds/linux,git,d6b478666ffa6d2c25386d78bf1c4640d4da305e,memory corruption,,HIGH,2025-12-24,C/C++,1,450,489,12087,13312
+GHSA-pjwx-r37v-7724,langchain-ai/langchain,git,5ec0fa69de31bbe3d76e4cf9cd65a6accb8466c8,unsafe deserialization,502,HIGH,2026-05-08,Python,3,1727,2836,62711,107954
+GHSA-pmc9-f5qr-2pcr,siyuan-note/siyuan,git,d68bd5a79391742b3cb2e14d892bdd9997064927,cross-site scripting (XSS),79,MODERATE,2026-03-10,Go,1,186,291,4831,8131
+GHSA-pp6r-c7gq-g5pr,apache/kyuubi,git,6d844ea02ef810543dfaf169ac7a49a54c0a846b,path traversal,22,HIGH,2026-07-31,Scala,1,298,320,11606,12848
+GHSA-prr9-9mp4-5gp2,go-gitea/gitea,git,685b62c60fc595e3612a85f0895471876db56292,authorization bypass,200,MODERATE,2026-07-21,Go,1,537,566,16437,17484
+GHSA-pv2j-rghr-v5r9,MervinPraison/PraisonAI,git,179cab02dbec0c1e9b601507a65908e079876004,sandbox escape,693,MODERATE,2026-06-18,Python,1,1423,2118,51355,79838
+GHSA-q339-8rmv-2mhv,ruby/ruby,git,b3507bf147ff47e331da36ba7c8e6b700c513633,unsafe deserialization,693,HIGH,2026-04-24,Ruby,1,184,206,6543,7313
+GHSA-q6rr-fm2g-g5x8,scriban/scriban,git,dde661d36bb6b06414546c6b1272fc1b517078c9,denial of service,770,MODERATE,2026-06-26,C#,1,2367,3629,130182,190016
+GHSA-q86m-qjpm-vqcw,apache/camel,git,66715d3feb4ba15df30cffe437e45efeedfba10d,NoSQL injection,943,HIGH,2026-07-06,Java,2,224,407,10618,19514
+GHSA-q9pg-jj6x-j9p6,go-gitea/gitea,git,1eced4a7c099459af42412bb32a83241650c0f8f,authorization bypass,200,MODERATE,2026-07-21,Go,1,447,552,13305,16637
+GHSA-qc4c-hrmc-4f78,Admidio/admidio,git,228048b86ff6f8b6278bee0917cc678c3f4f4e82,authorization bypass,639,MODERATE,2026-05-29,PHP,2,510,570,19745,22087
+GHSA-qqvm-66q4-vf5c,FlowiseAI/Flowise,git,643ebf533550460d7688f9e636174885ba2bb5cf,server-side request forgery (SSRF),918,MODERATE,2026-04-16,TypeScript,8,659,970,25697,38090
+GHSA-qr67-gv47-xwwh,ronf/asyncssh,git,2af2382cce946c959a378a62f257af253dc4ab51,path traversal,22,MODERATE,2026-08-26,Python,3,832,855,29826,30740
+GHSA-qrwv-895c-pv4v,mainwp/mainwp-child,git,288b919df427019406f833018f4807ac09824fa6,authentication bypass,862,HIGH,2024-12-13,PHP,1,2313,3778,98802,167270
+GHSA-qvjj-29qf-hp7p,patriksimek/vm2,git,d9a1fde8ec5a5a9c9e5a69bf91d703950859d744,sandbox escape,693,CRITICAL,2026-05-05,JavaScript,4,939,1296,26994,37681
+GHSA-r47g-fvhr-h676,cure53/DOMPurify,git,3207638b45859f2809f8641cafa35cab15649ec9,cross-site scripting (XSS),1321,MODERATE,2026-06-15,JavaScript,1,830,887,23051,25553
+GHSA-r4vp-3vw6-r2x5,oscal-compass/compliance-trestle,git,7d107b3ac53caca7bde97a6278b23cd739d94525,path traversal,22,HIGH,2026-09-24,Python,3,540,663,23731,29667
+GHSA-r553-m4fv-5v97,axllent/mailpit,git,136bdde953966f27f572105f43c9ecdf95a91253,denial of service,770,MODERATE,2026-08-20,Go,1,416,509,14873,18365
+GHSA-r5mx-6wc6-7h9w,mickhansen/dottie.js,git,7d3aee1c9c3c842720506e131de7e181e5c8db68,prototype pollution,1321,MODERATE,2026-02-26,JavaScript,2,216,238,6147,6978
+GHSA-r6x4-923q-g947,jpadilla/pyjwt,git,95791b1759b8aa4f2203575d344d5c78564cdc81,signature verification bypass,347,HIGH,2026-09-29,Python,2,718,958,26472,36842
+GHSA-r76g-qww9-ch8r,torvalds/linux,git,94458781aee6045bd3d0ad4b80b02886b9e2219b,memory corruption,125,HIGH,2025-10-28,C/C++,1,574,593,13447,14087
+GHSA-r7wm-3cxj-wff9,FasterXML/jackson-core,git,b0c428e6f993e1b5ece5c1c3cb2523e887cd52cf,denial of service,770,HIGH,2026-07-21,Java,2,625,848,26192,36240
+GHSA-r95x-qfjj-fjj2,authlib/authlib,git,3be08468201a7766a93012ce149ea12822cab096,open redirect,601,MODERATE,2026-05-13,Python,2,214,241,8522,9980
+GHSA-rg3h-x3jw-7jm5,MervinPraison/PraisonAI,git,0accebb2e3c3ec2fca66bbea0444fb7a35f0b4ef,SQL injection,89,HIGH,2026-04-17,Python,10,187,215,6931,8480
+GHSA-rg84-frxc-rfcx,torvalds/linux,git,e057b94772328221405b067c3a85fe479b915dc8,sandbox escape,,HIGH,2026-09-17,C/C++,1,344,397,9727,11643
+GHSA-rh28-mqj4-8x59,xwiki/xwiki-platform,git,7f8825537c9523ccb5051abd78014d156f9791c8,information disclosure,359,HIGH,2026-05-26,XML,2,442,483,21463,23886
+GHSA-rmxw-pq4x-3fvh,patrickhener/goshs,git,f212c4f4a126556bab008f79758e21a839ef2c0f,authorization bypass,862,HIGH,2026-07-28,Go,2,1019,1179,26581,31960
+GHSA-v2j5-22fr-j62r,AsyncHttpClient/async-http-client,git,83e552e64cabab2119addb6b47f7c6482997c94e,authentication bypass,346,HIGH,2026-10-08,Java,3,964,1189,47954,60561
+GHSA-v2qm-5wxj-qhj7,open-webui/open-webui,git,d06e6d6ddc520f6e91244264a38457da87f73247,cross-site scripting (XSS),116,HIGH,2026-06-17,Python,2,318,354,11059,12397
+GHSA-v3f3-cmj4-cvj9,verbb/formie,git,06cadcf18aa103e9ecb8db35dff5698745af3233,authorization bypass,862,HIGH,2026-09-23,PHP,2,1139,1481,37567,49367
+GHSA-v48m-jwvg-42cg,https://plugins.svn.wordpress.org/gamipress,svn,r3593749,authorization bypass,200,MODERATE,2026-10-14,PHP,1,821,1063,26867,38307
+GHSA-v5rc-cpwc-cfpr,Netflix/lemur,git,c8a64888a6e2fd792d65c8a63de3410e72a1cc69,server-side request forgery (SSRF),918,HIGH,2026-08-18,Python,1,434,525,17776,21325
+GHSA-v6pj-gxxw-phfw,mariadb-corporation/mariadb-connector-nodejs,git,9275245b0c510bb4689e4c41735d6d690490b183,SQL injection,89,HIGH,2026-10-08,JavaScript,3,267,285,8276,8850
+GHSA-v8h7-rr48-vmmv,netty/netty,git,2f2e437f10267277d0369eb1f81be89dd4654168,CRLF injection,444,MODERATE,2026-05-05,Java,2,520,731,20183,30585
+GHSA-v8vj-cv27-hjv8,langchain-ai/langchain,git,4c97a10bd0d9385cfee234a63b5bd826a295e483,sandbox escape,749,CRITICAL,2024-02-26,Python,1,380,393,14825,15525
+GHSA-vc8f-x9pp-wf5p,locutusjs/locutus,git,042af9ca7fde2ff599120783e720a17f335bb01c,prototype pollution,1321,MODERATE,2026-03-27,JavaScript,1,171,237,4784,7503
+GHSA-vcv2-r9jh-99m5,ruvnet/agentic-flow,git,98ea0ba0de3e1a082c242101ad6a309264b3cd5d,command injection,78,HIGH,2026-06-19,TypeScript,9,728,1108,24384,40142
+GHSA-vfx2-hv2g-xj5f,angular/angular-cli,git,f086eccc36d10cf01c426e35864bc32e1e292323,open redirect,601,MODERATE,2026-03-19,TypeScript,1,1136,1209,37704,40056
+GHSA-vg7j-7cwx-8wgw,Automattic/mongoose,git,33679bcf8ca43d74e3e8ecd4cc224826772d805b,NoSQL injection,94,CRITICAL,2025-01-15,JavaScript,2,366,423,11718,13984
+GHSA-vm8q-m57g-pff3,django/django,git,ccdade1a0262537868d7ca64374de3d957ca50c5,denial of service,1333,MODERATE,2024-03-15,Python,1,448,495,14992,16738
+GHSA-vmph-pw37-x65f,filebrowser/filebrowser,git,1e03feadb550e4414b5589a6a8df57f538efba15,authorization bypass,200,MODERATE,2026-08-14,Go,1,168,191,4330,4997
+GHSA-vpfx-pxqw-2w79,WWBN/AVideo,git,d9cdc702481a626b15f814f6093f1e2a9c20d375,authorization bypass,204,MODERATE,2026-05-18,PHP,1,215,284,8066,11054
+GHSA-vr7m-c6v4-8cx8,apache/airflow,git,b3306f15cdb58c241989a31d795c2c84e685283e,authentication bypass,613,MODERATE,2026-06-01,Python,1,691,976,25851,37550
+GHSA-vrcc-3ch7-hppw,getkin/kin-openapi,git,30e292371a89ca6d1f91a9553e0aa518b49f838d,denial of service,476,HIGH,2026-10-15,Go,3,571,605,18420,20281
+GHSA-vvf7-6rmr-m29q,dgraph-io/dgraph,git,0b73e611c14b436e9fd516c1ae56a47b46888fb1,information disclosure,200,CRITICAL,2026-04-24,Go,1,513,596,15883,18954
+GHSA-vvgp-rfg2-7rr6,FasterXML/jackson-databind,git,1f5a1037b1e9e05920e755cb35f198bcd46667e4,server-side request forgery (SSRF),918,MODERATE,2026-09-28,Java,1,27,41,1321,2215
+GHSA-wc3f-xc32-435f,WWBN/AVideo,git,25c8ab90269e3a01fb4cf205b40a373487f022e1,command injection,78,HIGH,2026-06-23,PHP,1,30,45,1428,2411
+GHSA-wg4w-wr5q-6vjc,pheditor/pheditor,git,e538f05b6faec99e5b23726bc9c17d6b57774297,command injection,78,HIGH,2026-07-16,PHP,3,80,93,3561,4260
+GHSA-wh29-fq99-4ww5,manwar/CGI--Simple,git,11da64d9ba985e3307bc9f6a1fbe44b013a8777a,CRLF injection,113,HIGH,2025-08-29,Perl,2,173,265,6264,10223
+GHSA-wmvm-9vqv-5qpp,langchain-ai/langchain,git,de9a6cdf163ed00adaf2e559203ed0a9ca2f1de7,sandbox escape,276,HIGH,2024-06-16,Python,1,275,312,10845,12356
+GHSA-wq49-6h5f-gc65,apache/fineract,git,a022a51189e584ea8466d26c61ed1a8c568e6989,SQL injection,89,HIGH,2026-07-15,Java,2,714,1609,32519,72135
+GHSA-wrgg-c9rw-j78f,apache/zookeeper,git,d12aba599233b0fcba0b9b945ed3d2f45d4016f0,authorization bypass,862,HIGH,2026-09-16,Java,2,1246,1670,49483,69493
+GHSA-wrjc-x8rr-h8h6,remix-run/react-router,git,02e65a55daa6f9c0aa88d0de8732330e0b449dad,open redirect,601,MODERATE,2026-07-23,TypeScript,3,787,876,23532,26514
+GHSA-wrr5-99h5-gq57,go-gitea/gitea,git,d6d3c96e6555fc91b3e2ef21f4d8d7475564bb3e,authorization bypass,863,HIGH,2026-06-17,Go,8,2032,2434,74889,92822
+GHSA-wvpp-8hx9-p66j,gitpython-developers/GitPython,git,e8d0fbf774d1f6baa3b481adfe48bd262e43b453,command injection,88,HIGH,2026-08-07,Python,1,55,78,2270,3563
+GHSA-ww5h-9m49-7xx4,nearform/fast-jwt,git,597c4b6e6af3bd823f624debdaa7f57fa92b1e2d,signature verification bypass,347,CRITICAL,2026-10-08,JavaScript,2,334,403,9943,12988
+GHSA-wwhq-w58m-w29c,caddyserver/caddy,git,7e83775e3adea8b8da72fea3b159207bd71000dd,template injection,917,MODERATE,2026-05-19,Go,2,413,481,12335,15053
+GHSA-x2ff-v5v8-m75m,open-webui/open-webui,git,33e4e0dcc43afcca80f9c635d762cdc76c768ba9,authorization bypass,862,HIGH,2026-07-24,Python,1,596,657,25997,29092
+GHSA-x2gq-fcjj-cxqr,siyuan-note/siyuan,git,3542530c505f13aa3fbd0343627409ca6c000dd2,authorization bypass,863,HIGH,2026-09-26,Go,5,430,605,14159,20310
+GHSA-x3gf-fc58-4mvj,qemu/qemu,git,98e77e3dd8dd6e7aa9a7dffa60f49c8c8a49d4e3,memory corruption,122,HIGH,2026-06-19,C/C++,2,454,480,15502,16592
+GHSA-x44h-65qv-cw74,MervinPraison/PraisonAI,git,179cab02dbec0c1e9b601507a65908e079876004,server-side request forgery (SSRF),350,HIGH,2026-08-25,Python,2,1329,2024,47423,75926
+GHSA-x46m-7mvp-6fvq,libsndfile/libsndfile,git,9a829113c88a51e57c1e46473e90609e4b7df151,memory corruption,190,HIGH,2026-04-29,C/C++,2,513,544,14485,15998
+GHSA-x965-fc75-jpqh,patriksimek/vm2,git,7e3faaf550f4ab975bf4cdde183fcec49b056d8e,sandbox escape,693,CRITICAL,2026-10-05,JavaScript,4,2427,3147,109887,151673
+GHSA-xcmw-grxf-wjhj,MervinPraison/PraisonAI,git,0f689671f619fc47153b80ed60fbe0c29061a4ef,code injection,94,HIGH,2026-05-06,Python,3,731,961,30069,41377
+GHSA-xrqc-7xgx-c9vh,argoproj/argo-workflows,git,5659ad9b641fcf52c04ed594cd6493f9170f6011,path traversal,23,HIGH,2025-12-09,Go,2,92,115,2653,3737
+GHSA-xw54-c3mx-9pm3,Admidio/admidio,git,d37ca6b27b9674238e58491cf7ba292e66898f15,authorization bypass,1281,MODERATE,2026-05-29,PHP,3,220,236,10644,11410
+GHSA-xw9q-2mv6-9fr8,fedify-dev/fedify,git,30f9cf4a175704a04c874f3ea88414c5f1e00b28,server-side request forgery (SSRF),1286,HIGH,2026-07-14,TypeScript,3,163,272,5737,9777

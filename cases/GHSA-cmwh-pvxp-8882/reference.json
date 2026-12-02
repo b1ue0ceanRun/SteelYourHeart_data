@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cmwh-pvxp-8882",
+  "summary": "The first patch's clone-guard lives only in _parseConfig. sanitize() skips that function after setConfig(), so hooks still mutate the shared allowlists. The second patch moves the guard into sanitize() for both config paths.",
+  "bypass_reasons": [
+    {
+      "check": "src/purify.ts, _parseConfig clone-guard for ALLOWED_ATTR (hooks.uponSanitizeAttribute.length > 0 && ALLOWED_ATTR === DEFAULT_ALLOWED_ATTR) together with DOMPurify.sanitize's `if (!SET_CONFIG) { _parseConfig(cfg); }`. The guard never runs on the persistent-config path.",
+      "bypass": "The app calls DOMPurify.setConfig({...}), which sets SET_CONFIG = true, and registers an uponSanitizeAttribute hook that sets data.allowedAttributes['onerror'] = true only for elements with data-trusted=\"1\". Later sanitize() calls skip _parseConfig, so the hook receives the live shared ALLOWED_ATTR. One trusted render permanently allows onerror (or onclick, srcdoc, formaction, etc.) on every element. Later attacker input such as <img src=x onerror=alert(1)> without the marker passes _isValidAttribute and keeps the event handler, which is stored XSS. The leak survives removeAllHooks(), a per-call FORBID_ATTR is ignored, and only clearConfig() resets it.",
+      "fixed_by": "src/purify.ts (and dist), DOMPurify.setConfig / DOMPurify.sanitize: setConfig() now saves the original sets in SET_CONFIG_ALLOWED_TAGS and SET_CONFIG_ALLOWED_ATTR (clearConfig() resets them). On the SET_CONFIG path, sanitize() first restores ALLOWED_TAGS and ALLOWED_ATTR from those saved copies. Then, on both config paths, it clones ALLOWED_ATTR whenever an uponSanitizeAttribute hook is registered, so hook widening stays within the current call. The guard was removed from _parseConfig."
+    },
+    {
+      "check": "src/purify.ts, _parseConfig clone-guard for ALLOWED_TAGS (uponSanitizeElement or uponSanitizeAttribute hooks && ALLOWED_TAGS === DEFAULT_ALLOWED_TAGS). Like the ALLOWED_ATTR guard, it is skipped by sanitize() when SET_CONFIG is true.",
+      "bypass": "With setConfig() active, an uponSanitizeElement hook that conditionally sets data.allowedTags['script'] = true (or iframe/object) writes into the shared persistent ALLOWED_TAGS. Later untrusted input then keeps <script> and other dangerous elements for the rest of the instance's lifetime.",
+      "fixed_by": "src/purify.ts DOMPurify.sanitize: ALLOWED_TAGS is restored from SET_CONFIG_ALLOWED_TAGS on the persistent path and cloned before each walk whenever any uponSanitizeElement or uponSanitizeAttribute hook is registered."
+    }
+  ]
+}

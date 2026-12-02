@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-prr9-9mp4-5gp2",
+  "summary": "The first patch added the HasOrgOrUserVisible check only inside the ListPublicMembers and IsPublicMember handlers. The second patch moves that check into route-level reqOrgVisible() middleware on both the /members and /public_members groups. That change also protects ListMembers, the handler the first patch missed. GET /orgs/{org}/members/{username} (IsMember) is not counted as a separate gap: for a non-member it falls through to the /public_members check that is already protected. DELETE on the same path already requires org ownership.",
+  "bypass_reasons": [
+    {
+      "check": "routers/api/v1/org/member.go, ListMembers (GET /orgs/{org}/members): the visibility check HasOrgOrUserVisible was never added, and the /members route group in routers/api/v1/api.go had no reqOrgVisible() middleware.",
+      "bypass": "Any logged-in user who is not a member of a private (or limited-visibility) organization can call GET /api/v1/orgs/{privateorg}/members with their own token. The request only needs reqToken(), so ListMembers runs and calls listMembers, which returns HTTP 200 with the org's member list (at least the public members; the bypass report says all members). This is the same disclosure the first patch blocked on /public_members, reached through a different endpoint.",
+      "fixed_by": "routers/api/v1/api.go, Routes(): the second patch adds reqOrgVisible() to the m.Group(\"/members\", ...) group (and to the /public_members group). Users who cannot see the org now get a 404 before ListMembers, IsMember or DeleteMember run. The per-handler checks the first patch added are removed because the middleware now covers them."
+    }
+  ]
+}

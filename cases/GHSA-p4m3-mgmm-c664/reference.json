@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-p4m3-mgmm-c664",
+  "summary": "The first patch only hardened /export/: it added an IsSubPath(exportBaseDir) check and blocked *.db and *.log in IsSensitivePath. The /assets/*path route in publish mode still decodes the path a second time and has no containment or denylist check. The second patch closes that route in three ways.",
+  "bypass_reasons": [
+    {
+      "check": "kernel/model/assets.go, GetAssetAbsPath: a fallback calls url.PathUnescape a second time. kernel/server/serve.go, serveAssets, calls it with no check that the path stays inside the assets directory.",
+      "bypass": "An unauthenticated request to the publish listener, such as GET /assets/%252e%252e/%252e%252e/conf/conf.json. Gin decodes the path once, giving a literal '%2e%2e' that path.Join and path.Clean leave alone. The direct lookup fails, so the fallback decodes it again into '..'. getAssetAbsPath then resolves to WorkspaceDir/conf/conf.json. Other files reachable the same way are temp/siyuan.db, temp/blocktree.db and siyuan.log. They are served with http.ServeFile, whose containsDotDot guard passes because URL.Path still holds '%2e%2e' rather than '..'.",
+      "fixed_by": "kernel/model/assets.go, GetAssetAbsPath: the url.PathUnescape fallback is removed, so the path is decoded only once. kernel/server/serve.go, serveAssets: the retry that re-encoded the path with url.PathEscape is removed, and any lookup failure now returns 404."
+    },
+    {
+      "check": "kernel/model/publish_access.go, CheckAbsPathAccessableByPublishAccess: any absPath outside util.DataDir falls through to 'return true'.",
+      "bypass": "Once the double decode resolves to a file outside DataDir but still inside WorkspaceDir (conf/, temp/*.db, *.log), the publish-access gate allows it for an anonymous publish visitor, so the sensitive file is served.",
+      "fixed_by": "kernel/model/publish_access.go: the final 'return true' becomes 'return false', so paths outside DataDir are denied to non-admin publish visitors."
+    },
+    {
+      "check": "kernel/server/serve.go, serveAssets: the IsSensitivePath denylist is not applied. The first patch only uses it in serveExport.",
+      "bypass": "On /assets/, a resolved path such as WorkspaceDir/conf/conf.json or a *.db or *.log file is never checked against the denylist, so it is served even though the same path is blocked on /export/.",
+      "fixed_by": "kernel/server/serve.go, serveAssets: adds an util.IsSensitivePath(p) check that returns 403 before any thumbnail, SVG or raw file is served."
+    }
+  ]
+}

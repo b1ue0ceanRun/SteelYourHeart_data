@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-68m5-5w2h-h837",
+  "summary": "The first patch's protection is a single-pass regex strip, replace(new RegExp('../','g'), ''), added to /api/download and /api/logs. Nested sequences such as '....//' become '../' after the strip, so traversal still works. The second patch replaces the strip with normalize-and-containment checks in server/api/path-helper.js. That patch also hardens upload, resources/remove, report delete and removeWidget, but the first patch never touched those endpoints, so they are not counted as bypasses of it.",
+  "bypass_reasons": [
+    {
+      "check": "server/api/command/index.js, GET /api/download handler: req.query.name.replace(new RegExp('../','g'), '') followed by path.join(runtime.settings.reportsDir, fileName)",
+      "bypass": "An admin passes a nested traversal name with cmd=REPORT-DOWNLOAD, e.g. name=....//....//....//etc/passwd. The single-pass strip removes only the inner '../' of each '....//', which leaves '../../../etc/passwd'. path.join then resolves outside reportsDir, and res.sendFile returns an arbitrary file, so the local file inclusion still works. On Windows, '..\\' is never stripped and also works.",
+      "fixed_by": "server/api/command/index.js now picks the base directory (reportsDir, or cwd/reportsDir) and calls resolveWithin(reportBase, req.query.name) from the new server/api/path-helper.js. That call rejects absolute paths, NUL bytes, any '..' segment left after path.normalize, and any resolved path whose path.relative from the base starts with '..'. It returns 400 invalid_path instead of serving the file."
+    },
+    {
+      "check": "server/api/diagnose/index.js, GET /api/logs handler: req.query.file.replace(new RegExp('../','g'), '') followed by path.join(logPath, logFileName)",
+      "bypass": "An admin requests /api/logs?file=....//....//....//etc/passwd (or uses '..\\' on Windows). The single-pass strip leaves a working '../' chain, and res.download returns files outside the log directory.",
+      "fixed_by": "server/api/diagnose/index.js now computes requestedName = normalizeRelativePath(req.query.file) (default 'fuxa.log') and then resolveWithin(logPath, requestedName). It returns 400 invalid_path if either check fails, so any '..' segment, absolute path, or path that escapes logPath is rejected before res.download."
+    }
+  ]
+}

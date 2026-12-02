@@ -1,0 +1,1936 @@
+The following is a fix for a denial of service vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable denial of service vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/coraza.conf-recommended b/coraza.conf-recommended
+--- a/coraza.conf-recommended
++++ b/coraza.conf-recommended
+@@ -58,6 +58,20 @@ SecRule URI_PARSE_ERROR "@eq 1" \
+ # Configures the maximum JSON recursion depth limit Coraza will accept.
+ SecRequestBodyJsonDepthLimit 1024
+ 
++# Maximum number of arguments Coraza will parse per request, across the query
++# string, the path and the request body. Arguments beyond the limit are
++# dropped, which is why rules 200004 and 200005 below reject a request that
++# reaches it: silently dropped arguments are invisible to every ARGS rule.
++# Keep this as low as the applications behind Coraza allow.
++#
++# For JSON bodies, this same flag can also trip below the configured count:
++# the flattened form of a JSON body is capped at a multiple of the body's own
++# size, so a body whose fields share a few very long parent keys across many
++# leaves can hit that cap first. That is expected -- it bounds memory that the
++# argument count alone can't see -- but if legitimate JSON traffic denies here
++# without the argument count itself looking high, that byte cap is why.
++# SecArgumentsLimit 1000
++
+ # Maximum request body size (bytes) Coraza will accept for buffering. When
+ # supporting file uploads, this value has to be as large as the largest
+ # file that should be accepted.
+@@ -98,6 +112,18 @@ SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+     "id:'200003',phase:2,t:none,log,deny,status:400, \
+     msg:'Multipart request body failed strict validation.'"
+ 
++# Rejects requests when the argument limit has been reached and arguments
++# were silently dropped. Without this rule, an attacker can flood a request
++# with filler parameters to push a malicious payload past the limit,
++# causing it to be invisible to all ARGS-targeted rules.
++#
++SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
++    "id:'200004',phase:1,t:none,log,deny,status:400, \
++    msg:'Argument limit reached; request rejected (GET/PATH args)'"
++SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
++    "id:'200005',phase:2,t:none,log,deny,status:400, \
++    msg:'Argument limit reached; request rejected (POST args)'"
++
+ 
+ # -- Response body handling --------------------------------------------------
+ 
+diff --git a/experimental/plugins/plugintypes/bodyprocessor.go b/experimental/plugins/plugintypes/bodyprocessor.go
+--- a/experimental/plugins/plugintypes/bodyprocessor.go
++++ b/experimental/plugins/plugintypes/bodyprocessor.go
+@@ -23,6 +23,9 @@ type BodyProcessorOptions struct {
+ 	DirMode fs.FileMode
+ 	// RequestBodyRecursionLimit is the maximum recursion level accepted in a body processor
+ 	RequestBodyRecursionLimit int
++	// ArgumentLimit is the maximum number of arguments accepted per collection.
++	// When exceeded, additional arguments are dropped and ArgumentsLimitReached is set.
++	ArgumentLimit int
+ }
+ 
+ // BodyProcessor interface is used to create
+diff --git a/experimental/plugins/plugintypes/transaction.go b/experimental/plugins/plugintypes/transaction.go
+--- a/experimental/plugins/plugintypes/transaction.go
++++ b/experimental/plugins/plugintypes/transaction.go
+@@ -116,4 +116,5 @@ type TransactionVariables interface {
+ 	ArgsGetNames() collection.Keyed
+ 	ArgsPostNames() collection.Keyed
+ 	MultipartStrictError() collection.Single
++	ArgumentsLimitReached() collection.Single
+ }
+diff --git a/internal/bodyprocessors/json.go b/internal/bodyprocessors/json.go
+--- a/internal/bodyprocessors/json.go
++++ b/internal/bodyprocessors/json.go
+@@ -12,6 +12,7 @@
+ 	"github.com/tidwall/gjson"
+ 
+ 	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
++	"github.com/corazawaf/coraza/v3/internal/collections"
+ )
+ 
+ type jsonBodyProcessor struct{}
+@@ -29,11 +30,14 @@ func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.Tran
+ 	ss := s.String()
+ 	// Process with recursion limit
+ 	col := v.ArgsPost()
+-	data, err := readJSON(ss, bpo.RequestBodyRecursionLimit)
++	data, truncated, err := readJSON(ss, bpo.RequestBodyRecursionLimit, bpo.ArgumentLimit)
+ 	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+ 	for key, value := range data {
+ 		col.SetIndex(key, 0, value)
+ 	}
++	if truncated {
++		v.ArgumentsLimitReached().(*collections.Single).Set("1")
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -50,7 +54,7 @@ func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.Tran
+ 
+ const ignoreJSONRecursionLimit = -1
+ 
+-func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.TransactionVariables, _ plugintypes.BodyProcessorOptions) error {
++func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.TransactionVariables, bpo plugintypes.BodyProcessorOptions) error {
+ 	// Read the entire body to store it and process it
+ 	s := strings.Builder{}
+ 	if _, err := io.Copy(&s, reader); err != nil {
+@@ -59,11 +63,14 @@ func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.Tra
+ 	ss := s.String()
+ 	// Process with no recursion limit as we don't have a directive for response body
+ 	col := v.ResponseArgs()
+-	data, err := readJSON(ss, ignoreJSONRecursionLimit)
++	data, truncated, err := readJSON(ss, ignoreJSONRecursionLimit, bpo.ArgumentLimit)
+ 	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+ 	for key, value := range data {
+ 		col.SetIndex(key, 0, value)
+ 	}
++	if truncated {
++		v.ArgumentsLimitReached().(*collections.Single).Set("1")
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -78,19 +85,54 @@ func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.Tra
+ 	return nil
+ }
+ 
+-func readJSON(s string, maxRecursion int) (map[string]string, error) {
+-	res := make(map[string]string)
++// readJSON flattens s into a map[string]string, stopping once argumentLimit
++// entries have been collected (argumentLimit <= 0 means no limit). Without
++// this, a small body decoding to a wide flat structure (e.g. a JSON array of
++// millions of scalars) grows this map -- and, through it, ARGS_POST/
++// RESPONSE_ARGS -- without bound regardless of SecArgumentsLimit, exhausting
++// memory on a single request. See [ADVISORY-ID].
++// flattenBytesFactor bounds the flattened form relative to the body that
++// produced it. SecArgumentsLimit counts entries, not bytes, and the flattened
++// key is the full path rewritten for every leaf, so memory grows with
++// depth x leaves while the entry count grows only with leaves. A body that
++// stays comfortably under the argument limit can therefore still retain many
++// times its own size: a 34 KB body of long paths measured 1.6 MB of keys at
++// 999 arguments, roughly 48x, with no limit reached and no flag set.
++//
++// The factor is a judgement call rather than a derived number. Eight leaves
++// room for genuinely nested documents -- measured well under 2x on ordinary
++// API payloads -- while stopping the amplification well before it matters.
++const flattenBytesFactor = 8
++
++// flattenBytesFloor keeps small bodies unaffected, where a few long keys can
++// legitimately outweigh the input.
++const flattenBytesFloor = 4096
++
++func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string]string, truncated bool, err error) {
++	res = make(map[string]string)
+ 	key := []byte("json")
+ 
++	byteBudget := len(s) * flattenBytesFactor
++	if byteBudget < flattenBytesFloor {
++		byteBudget = flattenBytesFloor
++	}
++
++	// The walk runs before the validity check on purpose: a body with a valid
++	// prefix still populates ARGS on a best-effort basis, which rules can act
++	// on even though an error is returned (see the best-effort tests, and
++	// corazawaf/coraza#1615). What that ordering must not do is spend
++	// unbounded time and memory flattening a body that is about to be
++	// rejected -- byteBudget is what keeps that walk short.
+ 	json := gjson.Parse(s)
+-	err := readItems(json, key, maxRecursion, res)
++	usedBytes := 0
++	truncated, err = readItems(json, key, maxRecursion, argumentLimit, byteBudget, &usedBytes, res)
+ 	if err != nil {
+-		return res, err
++		return res, truncated, err
+ 	}
+ 	if !gjson.Valid(s) {
+-		return res, errors.New("invalid JSON")
++		return res, truncated, errors.New("invalid JSON")
+ 	}
+-	return res, nil
++	return res, truncated, nil
+ }
+ 
+ // Transform JSON to a map[string]string
+@@ -100,15 +142,31 @@ func readJSON(s string, maxRecursion int) (map[string]string, error) {
+ // Example output: map[string]string{"json.data.name": "John", "json.data.age": "30", "json.items.0": "1", "json.items.1": "2", "json.items.2": "3"}
+ // Example input: [{"data": {"name": "John", "age": 30}, "items": [1,2,3]}]
+ // Example output: map[string]string{"json.0.data.name": "John", "json.0.data.age": "30", "json.0.items.0": "1", "json.0.items.1": "2", "json.0.items.2": "3"}
+-func readItems(json gjson.Result, objKey []byte, maxRecursion int, res map[string]string) error {
++func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit int, byteBudget int, usedBytes *int, res map[string]string) (truncated bool, err error) {
++	if byteBudget > 0 && *usedBytes >= byteBudget {
++		// The flattened form has outgrown its budget; see flattenBytesFactor.
++		return true, nil
++	}
++	if argumentLimit > 0 && len(res) >= argumentLimit {
++		// Already at the configured SecArgumentsLimit: every recursive call
++		// rechecks this up front, so once the limit is hit no further level
++		// does any more work, regardless of how deeply nested the remainder
++		// of the structure is.
++		return true, nil
++	}
+ 	arrayLen := 0
+ 	var iterationError error
++	iterationTruncated := false
+ 	if maxRecursion == 0 {
+ 		// We reached the limit of nesting we want to handle. This protects against
+ 		// DoS attacks using deeply nested JSON structures (e.g., {"a":{"a":{"a":...}}}).
+-		return errors.New("max recursion reached while reading json object")
++		return false, errors.New("max recursion reached while reading json object")
+ 	}
+ 	json.ForEach(func(key, value gjson.Result) bool {
++		if argumentLimit > 0 && len(res) >= argumentLimit {
++			iterationTruncated = true
++			return false
++		}
+ 		// Avoid string concatenation to maintain a single buffer for key aggregation.
+ 		prevParentLength := len(objKey)
+ 		objKey = append(objKey, '.')
+@@ -123,7 +181,9 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, res map[strin
+ 		switch value.Type {
+ 		case gjson.JSON:
+ 			// call recursively with one less item to avoid doing infinite recursion
+-			iterationError = readItems(value, objKey, maxRecursion-1, res)
++			var nestedTruncated bool
++			nestedTruncated, iterationError = readItems(value, objKey, maxRecursion-1, argumentLimit, byteBudget, usedBytes, res)
++			iterationTruncated = iterationTruncated || nestedTruncated
+ 			if iterationError != nil {
+ 				return false
+ 			}
+@@ -138,15 +198,36 @@ func readItems(json gjson.Result, objKey []byte, maxRecursion int, res map[strin
+ 			val = value.Raw
+ 		}
+ 
++		// Checked per leaf, not only on entry to readItems: a wide object is
++		// walked entirely inside one ForEach, so a guard at the top of the
++		// function is never re-evaluated while these writes accumulate.
++		if byteBudget > 0 && *usedBytes+len(objKey)+len(val) > byteBudget {
++			iterationTruncated = true
++			objKey = objKey[:prevParentLength]
++			return false
++		}
++
+ 		res[string(objKey)] = val
++		*usedBytes += len(objKey) + len(val)
+ 		objKey = objKey[:prevParentLength]
+ 
+ 		return true
+ 	})
+ 	if arrayLen > 0 {
+-		res[string(objKey)] = strconv.Itoa(arrayLen)
++		// This write happens after ForEach has returned, so neither guard
++		// inside the callback covers it. Without the check an entry escapes
++		// the cap for every array level -- 1024 nested arrays in a 2 KB body
++		// yield 1025 arguments -- and, because the flag stayed false, the
++		// deny rule never fires and the request is allowed.
++		if argumentLimit > 0 && len(res) >= argumentLimit {
++			iterationTruncated = true
++		} else {
++			lenStr := strconv.Itoa(arrayLen)
++			res[string(objKey)] = lenStr
++			*usedBytes += len(objKey) + len(lenStr)
++		}
+ 	}
+-	return iterationError
++	return iterationTruncated, iterationError
+ }
+ 
+ func init() {
+diff --git a/internal/bodyprocessors/urlencoded.go b/internal/bodyprocessors/urlencoded.go
+--- a/internal/bodyprocessors/urlencoded.go
++++ b/internal/bodyprocessors/urlencoded.go
+@@ -23,11 +23,17 @@ func (*urlencodedBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.T
+ 	}
+ 
+ 	b := buf.String()
+-	values := urlutil.ParseQuery(b, '&')
++	// ParseQuery itself stops once options.ArgumentLimit total pairs have
++	// been parsed (see [ADVISORY-ID]): the copy below never needs to
++	// re-enforce the cap, since values can never hold more than the limit.
++	values, truncated := urlutil.ParseQuery(b, '&', options.ArgumentLimit)
+ 	argsCol := v.ArgsPost()
+ 	for k, vs := range values {
+ 		argsCol.Set(k, vs)
+ 	}
++	if truncated {
++		v.ArgumentsLimitReached().(*collections.Single).Set("1")
++	}
+ 	v.RequestBody().(*collections.Single).Set(b)
+ 	v.RequestBodyLength().(*collections.Single).Set(strconv.Itoa(len(b)))
+ 	return nil
+diff --git a/internal/collections/map.go b/internal/collections/map.go
+--- a/internal/collections/map.go
++++ b/internal/collections/map.go
+@@ -18,6 +18,10 @@ type Map struct {
+ 	isCaseSensitive bool
+ 	data            map[string][]keyValue
+ 	variable        variables.RuleVariable
++	// totalValues tracks TotalValues incrementally so it stays O(1) to read;
++	// summing len(values) across every key on each call made checkArgumentLimit
++	// (called once per Add) quadratic in the number of distinct keys.
++	totalValues int
+ }
+ 
+ var _ collection.Map = &Map{}
+@@ -150,6 +154,7 @@ func (c *Map) Add(key string, value string) {
+ 		key = strings.ToLower(key)
+ 	}
+ 	c.data[key] = append(c.data[key], aVal)
++	c.totalValues++
+ }
+ 
+ // Sets the value of a key with the array of strings passed. If the key already exists, it will be overwritten.
+@@ -159,6 +164,7 @@ func (c *Map) Set(key string, values []string) {
+ 		key = strings.ToLower(key)
+ 	}
+ 	dataSlice, exists := c.data[key]
++	oldLen := len(dataSlice)
+ 	if !exists || cap(dataSlice) < len(values) {
+ 		dataSlice = make([]keyValue, len(values))
+ 	} else {
+@@ -168,6 +174,7 @@ func (c *Map) Set(key string, values []string) {
+ 		dataSlice[i] = keyValue{key: originalKey, value: v}
+ 	}
+ 	c.data[key] = dataSlice
++	c.totalValues += len(values) - oldLen
+ }
+ 
+ // SetIndex sets the value of a key at the specified index. If the key already exists, it will be overwritten.
+@@ -182,8 +189,10 @@ func (c *Map) SetIndex(key string, index int, value string) {
+ 	switch {
+ 	case len(values) == 0:
+ 		c.data[key] = []keyValue{av}
++		c.totalValues++
+ 	case len(values) <= index:
+ 		c.data[key] = append(c.data[key], av)
++		c.totalValues++
+ 	default:
+ 		c.data[key][index] = av
+ 	}
+@@ -197,6 +206,7 @@ func (c *Map) Remove(key string) {
+ 	if len(c.data) == 0 {
+ 		return
+ 	}
++	c.totalValues -= len(c.data[key])
+ 	delete(c.data, key)
+ }
+ 
+@@ -210,6 +220,7 @@ func (c *Map) Reset() {
+ 	for k := range c.data {
+ 		delete(c.data, k)
+ 	}
++	c.totalValues = 0
+ }
+ 
+ // Format updates the passed strings.Builder with the formatted map key/values.
+@@ -237,11 +248,22 @@ func (c *Map) String() string {
+ 	return res.String()
+ }
+ 
+-// Len returns the number of key/value pairs in the map.
++// Len returns the number of distinct keys in the map. A key holding several
++// values (via repeated Add calls) is counted once -- use TotalValues to count
++// every individual value instead.
+ func (c *Map) Len() int {
+ 	return len(c.data)
+ }
+ 
++// TotalValues returns the total number of individual values across every key
++// in the map, unlike Len which only counts distinct keys. O(1): the count is
++// maintained incrementally by Add/Set/SetIndex/Remove/Reset rather than
++// recomputed here, since checkArgumentLimit calls this once per value added
++// and a per-call walk over every distinct key made that quadratic.
++func (c *Map) TotalValues() int {
++	return c.totalValues
++}
++
+ // keyValue stores the case preserved original key and value
+ // of the variable
+ type keyValue struct {
+diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
+--- a/internal/corazawaf/transaction.go
++++ b/internal/corazawaf/transaction.go
+@@ -316,6 +316,8 @@ func (tx *Transaction) Collection(idx variables.RuleVariable) collection.Collect
+ 		return tx.variables.timeWday
+ 	case variables.TimeYear:
+ 		return tx.variables.timeYear
++	case variables.ArgumentsLimitReached:
++		return tx.variables.argumentsLimitReached
+ 	}
+ 
+ 	return collections.Noop
+@@ -759,19 +761,23 @@ func (tx *Transaction) ProcessConnection(client string, cPort int, server string
+ 	tx.variables.serverPort.Set(p2)
+ }
+ 
+-// ExtractGetArguments transforms an url encoded string to a map and creates ARGS_GET
++// ExtractGetArguments transforms an url encoded string to a map and creates ARGS_GET.
++// Arguments are processed in the order they appear in the URI to ensure deterministic
++// behavior when the argument limit is reached.
+ func (tx *Transaction) ExtractGetArguments(uri string) {
+-	data := urlutil.ParseQuery(uri, '&')
+-	for k, vs := range data {
+-		for _, v := range vs {
+-			tx.AddGetRequestArgument(k, v)
+-		}
++	pairs, truncated := urlutil.ParseQueryOrdered(uri, '&', tx.WAF.ArgumentLimit)
++	for _, kv := range pairs {
++		tx.AddGetRequestArgument(kv.Key, kv.Value)
++	}
++	if truncated {
++		tx.variables.argumentsLimitReached.Set("1")
+ 	}
+ }
+ 
+ // AddGetRequestArgument
+ func (tx *Transaction) AddGetRequestArgument(key string, value string) {
+ 	if tx.checkArgumentLimit(tx.variables.argsGet) {
++		tx.variables.argumentsLimitReached.Set("1")
+ 		tx.debugLogger.Warn().Msg("skipping get request argument, over limit")
+ 		return
+ 	}
+@@ -781,6 +787,7 @@ func (tx *Transaction) AddGetRequestArgument(key string, value string) {
+ // AddPostRequestArgument
+ func (tx *Transaction) AddPostRequestArgument(key string, value string) {
+ 	if tx.checkArgumentLimit(tx.variables.argsPost) {
++		tx.variables.argumentsLimitReached.Set("1")
+ 		tx.debugLogger.Warn().Msg("skipping post request argument, over limit")
+ 		return
+ 	}
+@@ -790,19 +797,27 @@ func (tx *Transaction) AddPostRequestArgument(key string, value string) {
+ // AddPathRequestArgument
+ func (tx *Transaction) AddPathRequestArgument(key string, value string) {
+ 	if tx.checkArgumentLimit(tx.variables.argsPath) {
++		tx.variables.argumentsLimitReached.Set("1")
+ 		tx.debugLogger.Warn().Msg("skipping path request argument, over limit")
+ 		return
+ 	}
+ 	tx.variables.argsPath.Add(key, value)
+ }
+ 
++// checkArgumentLimit reports whether c already holds ArgumentLimit values.
++// It counts every individual value (TotalValues), not distinct keys (Len):
++// Map.Add appends repeated-key values into the same map entry without
++// growing Len, so a flood of identical keys ("a=1&a=1&a=1...") never tripped
++// this check when it compared against Len, no matter how large it grew. See
++// [ADVISORY-ID].
+ func (tx *Transaction) checkArgumentLimit(c *collections.NamedCollection) bool {
+-	return c.Len() >= tx.WAF.ArgumentLimit
++	return c.TotalValues() >= tx.WAF.ArgumentLimit
+ }
+ 
+ // AddResponseArgument
+ func (tx *Transaction) AddResponseArgument(key string, value string) {
+-	if tx.variables.responseArgs.Len() >= tx.WAF.ArgumentLimit {
++	if tx.variables.responseArgs.TotalValues() >= tx.WAF.ArgumentLimit {
++		tx.variables.argumentsLimitReached.Set("1")
+ 		tx.debugLogger.Warn().Msg("skipping response argument, over limit")
+ 		return
+ 	}
+@@ -1135,6 +1150,7 @@ func (tx *Transaction) ProcessRequestBody() (*types.Interruption, error) {
+ 		Mime:                      mimeType,
+ 		StoragePath:               tx.WAF.UploadDir,
+ 		RequestBodyRecursionLimit: tx.WAF.RequestBodyJsonDepthLimit,
++		ArgumentLimit:             tx.WAF.ArgumentLimit,
+ 	}); err != nil {
+ 		tx.debugLogger.Error().Err(err).Msg("Failed to process request body")
+ 		tx.generateRequestBodyError(err)
+@@ -1364,7 +1380,9 @@ func (tx *Transaction) ProcessResponseBody() (*types.Interruption, error) {
+ 		}
+ 
+ 		tx.debugLogger.Debug().Str("body_processor", bp).Msg("Attempting to process response body")
+-		if err := b.ProcessResponse(reader, tx.Variables(), plugintypes.BodyProcessorOptions{}); err != nil {
++		if err := b.ProcessResponse(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
++			ArgumentLimit: tx.WAF.ArgumentLimit,
++		}); err != nil {
+ 			tx.debugLogger.Error().Err(err).Msg("Failed to process response body")
+ 			tx.generateResponseBodyError(err)
+ 		}
+@@ -1842,6 +1860,7 @@ type TransactionVariables struct {
+ 	uniqueID                 *collections.Single
+ 	urlencodedError          *collections.Single
+ 	uriParseError            *collections.Single
++	argumentsLimitReached    *collections.Single
+ 	xml                      *collections.Map
+ 	resBodyError             *collections.Single
+ 	resBodyErrorMsg          *collections.Single
+@@ -1862,6 +1881,7 @@ func NewTransactionVariables() *TransactionVariables {
+ 	v := &TransactionVariables{}
+ 	v.urlencodedError = collections.NewSingle(variables.UrlencodedError)
+ 	v.uriParseError = collections.NewSingle(variables.URIParseError)
++	v.argumentsLimitReached = collections.NewSingle(variables.ArgumentsLimitReached)
+ 	v.responseContentType = collections.NewSingle(variables.ResponseContentType)
+ 	v.uniqueID = collections.NewSingle(variables.UniqueID)
+ 	v.filesCombinedSize = collections.NewSingle(variables.FilesCombinedSize)
+@@ -1979,6 +1999,10 @@ func (v *TransactionVariables) URIParseError() collection.Single {
+ 	return v.uriParseError
+ }
+ 
++func (v *TransactionVariables) ArgumentsLimitReached() collection.Single {
++	return v.argumentsLimitReached
++}
++
+ func (v *TransactionVariables) ResponseContentType() collection.Single {
+ 	return v.responseContentType
+ }
+@@ -2530,6 +2554,9 @@ func (v *TransactionVariables) All(f func(v variables.RuleVariable, col collecti
+ 	if !f(variables.TimeYear, v.timeYear) {
+ 		return
+ 	}
++	if !f(variables.ArgumentsLimitReached, v.argumentsLimitReached) {
++		return
++	}
+ }
+ 
+ type formattable interface {
+diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
+--- a/internal/corazawaf/waf.go
++++ b/internal/corazawaf/waf.go
+@@ -265,6 +265,7 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
+ 	tx.variables.filesCombinedSize.Set("0")
+ 	tx.variables.urlencodedError.Set("0")
+ 	tx.variables.uriParseError.Set("0")
++	tx.variables.argumentsLimitReached.Set("0")
+ 	tx.variables.fullRequestLength.Set("0")
+ 	tx.variables.multipartDataAfter.Set("0")
+ 	tx.variables.outboundDataError.Set("0")
+diff --git a/internal/url/url.go b/internal/url/url.go
+--- a/internal/url/url.go
++++ b/internal/url/url.go
+@@ -7,14 +7,33 @@
+ 	"strings"
+ )
+ 
+-// ParseQuery parses the URL-encoded query string and returns the corresponding map.
++// KeyValue holds a single parsed key-value pair in parse order.
++type KeyValue struct {
++	Key   string
++	Value string
++}
++
++// ParseQuery parses the URL-encoded query string and returns the corresponding
++// map, plus whether parsing stopped early because limit was reached (limit <= 0
++// means no limit). Stopping the parse itself, rather than only capping what a
++// caller later copies out of the result, matters because building the full
++// map is what actually spends the memory: a query string with millions of
++// pairs (repeated key or not) would otherwise allocate for every single one
++// of them before any caller-side limit ever got a chance to run. See
++// [ADVISORY-ID]. limit counts total pairs parsed, not distinct keys, so
++// it isn't fooled by many values crammed under one repeated key either.
+ // It takes separators as parameter, for example: & or ; or &;
+-func ParseQuery(query string, separator byte) map[string][]string {
+-	return doParseQuery(query, separator, true)
++func ParseQuery(query string, separator byte, limit int) (result map[string][]string, truncated bool) {
++	return doParseQuery(query, separator, true, limit)
+ }
+ 
+-func doParseQuery(query string, separator byte, urlUnescape bool) map[string][]string {
+-	m := make(map[string][]string)
++// ParseQueryOrdered parses the URL-encoded query string and returns key-value
++// pairs in the order they appear in the input, plus whether parsing stopped
++// early because limit was reached (limit <= 0 means no limit; see ParseQuery
++// for why the parse itself, not just a later copy, is what needs to stop).
++// The order is important for deterministic behavior when an argument limit
++// is enforced.
++func ParseQueryOrdered(query string, separator byte, limit int) (result []KeyValue, truncated bool) {
+ 	for query != "" {
+ 		key := query
+ 		if i := strings.IndexByte(key, separator); i >= 0 {
+@@ -25,6 +44,43 @@ func doParseQuery(query string, separator byte, urlUnescape bool) map[string][]s
+ 		if key == "" {
+ 			continue
+ 		}
++		// Checked after the empty-key skip, right before a pair is actually
++		// added: checking above it would report truncation for a trailing
++		// separator once the limit was reached, even though nothing more was
++		// going to be dropped (e.g. "a=1&b=2&&" with limit=2).
++		if limit > 0 && len(result) >= limit {
++			return result, true
++		}
++		value := ""
++		if i := strings.IndexByte(key, '='); i >= 0 {
++			key, value = key[:i], key[i+1:]
++		}
++		key = queryUnescape(key)
++		value = queryUnescape(value)
++		result = append(result, KeyValue{Key: key, Value: value})
++	}
++	return result, false
++}
++
++func doParseQuery(query string, separator byte, urlUnescape bool, limit int) (m map[string][]string, truncated bool) {
++	m = make(map[string][]string)
++	total := 0
++	for query != "" {
++		key := query
++		if i := strings.IndexByte(key, separator); i >= 0 {
++			key, query = key[:i], key[i+1:]
++		} else {
++			query = ""
++		}
++		if key == "" {
++			continue
++		}
++		// See the matching comment in ParseQueryOrdered: checked after the
++		// empty-key skip so a trailing separator at the limit doesn't report
++		// truncation for a pair that was never going to be added.
++		if limit > 0 && total >= limit {
++			return m, true
++		}
+ 		value := ""
+ 		if i := strings.IndexByte(key, '='); i >= 0 {
+ 			key, value = key[:i], key[i+1:]
+@@ -34,8 +90,9 @@ func doParseQuery(query string, separator byte, urlUnescape bool) map[string][]s
+ 			value = queryUnescape(value)
+ 		}
+ 		m[key] = append(m[key], value)
++		total++
+ 	}
+-	return m
++	return m, false
+ }
+ 
+ // queryUnescape is a non-strict version of net/url.QueryUnescape.
+diff --git a/internal/variables/variables.go b/internal/variables/variables.go
+--- a/internal/variables/variables.go
++++ b/internal/variables/variables.go
+@@ -717,4 +717,7 @@
+ 	// url.ParseRequestURI (e.g. it contains raw control bytes). QUERY_STRING
+ 	// and ARGS_GET are populated from a best-effort split on "?" in that case.
+ 	URIParseError
++	// ArgumentsLimitReached is set to 1 when the number of arguments
++	// exceeds the configured SecArgumentsLimit and arguments were dropped.
++	ArgumentsLimitReached
+ )
+diff --git a/internal/variables/variablesmap.gen.go b/internal/variables/variablesmap.gen.go
+--- a/internal/variables/variablesmap.gen.go
++++ b/internal/variables/variablesmap.gen.go
+@@ -226,6 +226,8 @@ func (v RuleVariable) Name() string {
+ 		return "IP"
+ 	case URIParseError:
+ 		return "URI_PARSE_ERROR"
++	case ArgumentsLimitReached:
++		return "ARGUMENTS_LIMIT_REACHED"
+ 
+ 	default:
+ 		return "INVALID_VARIABLE"
+@@ -411,6 +413,7 @@ func (v RuleVariable) CanBeSelected() bool {
+ 	"USERID":                           Userid,
+ 	"IP":                               IP,
+ 	"URI_PARSE_ERROR":                  URIParseError,
++	"ARGUMENTS_LIMIT_REACHED":          ArgumentsLimitReached,
+ }
+ 
+ var errUnknownVariable = errors.New("unknown variable")
+diff --git a/types/variables/variables.go b/types/variables/variables.go
+--- a/types/variables/variables.go
++++ b/types/variables/variables.go
+@@ -221,6 +221,8 @@
+ 	TimeYear = variables.TimeYear
+ 	// URIParseError is set to 1 when the request URI could not be parsed
+ 	URIParseError = variables.URIParseError
++	// ArgumentsLimitReached is set to 1 when arguments were dropped due to SecArgumentsLimit
++	ArgumentsLimitReached = variables.ArgumentsLimitReached
+ )
+ 
+ // Parse returns the byte interpretation
+
+===== coraza.conf-recommended:58-77 =====
+# Configures the maximum JSON recursion depth limit Coraza will accept.
+SecRequestBodyJsonDepthLimit 1024
+
+# Maximum number of arguments Coraza will parse per request, across the query
+# string, the path and the request body. Arguments beyond the limit are
+# dropped, which is why rules 200004 and 200005 below reject a request that
+# reaches it: silently dropped arguments are invisible to every ARGS rule.
+# Keep this as low as the applications behind Coraza allow.
+#
+# For JSON bodies, this same flag can also trip below the configured count:
+# the flattened form of a JSON body is capped at a multiple of the body's own
+# size, so a body whose fields share a few very long parent keys across many
+# leaves can hit that cap first. That is expected -- it bounds memory that the
+# argument count alone can't see -- but if legitimate JSON traffic denies here
+# without the argument count itself looking high, that byte cap is why.
+# SecArgumentsLimit 1000
+
+# Maximum request body size (bytes) Coraza will accept for buffering. When
+# supporting file uploads, this value has to be as large as the largest
+# file that should be accepted.
+
+===== coraza.conf-recommended:106-135 =====
+# Enforces strict validation by default for what is accepted in the
+# multipart/form-data request body. If the rule below proves to be
+# too strict consider changing it to detection-only.
+# Do NOT remove it, as it will catch many evasion attempts.
+#
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+    "id:'200003',phase:2,t:none,log,deny,status:400, \
+    msg:'Multipart request body failed strict validation.'"
+
+# Rejects requests when the argument limit has been reached and arguments
+# were silently dropped. Without this rule, an attacker can flood a request
+# with filler parameters to push a malicious payload past the limit,
+# causing it to be invisible to all ARGS-targeted rules.
+#
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
+    "id:'200004',phase:1,t:none,log,deny,status:400, \
+    msg:'Argument limit reached; request rejected (GET/PATH args)'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" \
+    "id:'200005',phase:2,t:none,log,deny,status:400, \
+    msg:'Argument limit reached; request rejected (POST args)'"
+
+
+# -- Response body handling --------------------------------------------------
+
+# Allows Coraza to access response bodies. Without this, Coraza
+# can not see response content looking for errors and data leakage issues.
+#
+# Note that enabling this directive increases both
+# memory consumption and response latency.
+#
+
+===== experimental/plugins/plugintypes/bodyprocessor.go:11-35 =====
+// BodyProcessorOptions are used by BodyProcessors to provide some settings
+// like a path to store temporary files.
+// Implementations may ignore the options.
+type BodyProcessorOptions struct {
+	// Mime is the type of the body, it may contain parameters
+	// like charset, boundary, etc.
+	Mime string
+	// StoragePath is the path where the body will be stored
+	StoragePath string
+	// FileMode is the mode of the file that will be created
+	FileMode fs.FileMode
+	// DirMode is the mode of the directory that will be created
+	DirMode fs.FileMode
+	// RequestBodyRecursionLimit is the maximum recursion level accepted in a body processor
+	RequestBodyRecursionLimit int
+	// ArgumentLimit is the maximum number of arguments accepted per collection.
+	// When exceeded, additional arguments are dropped and ArgumentsLimitReached is set.
+	ArgumentLimit int
+}
+
+// BodyProcessor interface is used to create
+// body processors for different content-types.
+// They are able to read the body, force a collection.
+// Hook to some variable and return data based on special
+// expressions like XPATH, JQ, etc.
+
+===== experimental/plugins/plugintypes/transaction.go:40-120 =====
+// TransactionVariables has pointers to all the variables of the transaction
+type TransactionVariables interface {
+	// All iterates over all the variables in this TransactionVariables, invoking f for each.
+	// Results are passed in no defined order. If f returns false, iteration stops.
+	All(f func(v variables.RuleVariable, col collection.Collection) bool)
+
+	// Simple Variables
+	UrlencodedError() collection.Single
+	ResponseContentType() collection.Single
+	UniqueID() collection.Single
+	ArgsCombinedSize() collection.Collection
+	FilesCombinedSize() collection.Single
+	FullRequestLength() collection.Single
+	InboundDataError() collection.Single
+	MatchedVar() collection.Single
+	MatchedVarName() collection.Single
+	MultipartDataAfter() collection.Single
+	MultipartPartHeaders() collection.Map
+	OutboundDataError() collection.Single
+	QueryString() collection.Single
+	RemoteAddr() collection.Single
+	RemoteHost() collection.Single
+	RemotePort() collection.Single
+	RequestBodyError() collection.Single
+	RequestBodyErrorMsg() collection.Single
+	RequestBodyProcessorError() collection.Single
+	RequestBodyProcessorErrorMsg() collection.Single
+	RequestBodyProcessor() collection.Single
+	RequestBasename() collection.Single
+	RequestBody() collection.Single
+	RequestBodyLength() collection.Single
+	RequestFilename() collection.Single
+	RequestLine() collection.Single
+	RequestMethod() collection.Single
+	RequestProtocol() collection.Single
+	RequestURI() collection.Single
+	RequestURIRaw() collection.Single
+	ResponseBody() collection.Single
+	ResponseArgs() collection.Map
+	ResponseContentLength() collection.Single
+	ResponseProtocol() collection.Single
+	ResponseStatus() collection.Single
+	ResponseBodyProcessor() collection.Single
+	ServerAddr() collection.Single
+	ServerName() collection.Single
+	ServerPort() collection.Single
+	HighestSeverity() collection.Single
+	StatusLine() collection.Single
+	Env() collection.Map
+	TX() collection.Map
+	Rule() collection.Map
+	Duration() collection.Single
+	Args() collection.Keyed
+	ArgsGet() collection.Map
+	ArgsPost() collection.Map
+	ArgsPath() collection.Map
+	FilesTmpNames() collection.Map
+	Geo() collection.Map
+	Files() collection.Map
+	RequestCookies() collection.Map
+	RequestHeaders() collection.Map
+	ResponseHeaders() collection.Map
+	MultipartName() collection.Map
+	MatchedVarsNames() collection.Keyed
+	MultipartFilename() collection.Map
+	MatchedVars() collection.Map
+	FilesSizes() collection.Map
+	FilesNames() collection.Map
+	FilesTmpContent() collection.Map
+	ResponseHeadersNames() collection.Keyed
+	RequestHeadersNames() collection.Keyed
+	RequestCookiesNames() collection.Keyed
+	XML() collection.Map
+	RequestXML() collection.Map
+	ResponseXML() collection.Map
+	ArgsNames() collection.Keyed
+	ArgsGetNames() collection.Keyed
+	ArgsPostNames() collection.Keyed
+	MultipartStrictError() collection.Single
+	ArgumentsLimitReached() collection.Single
+}
+
+===== internal/bodyprocessors/json.go:1-18 =====
+// Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package bodyprocessors
+
+import (
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/tidwall/gjson"
+
+	"github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes"
+	"github.com/corazawaf/coraza/v3/internal/collections"
+)
+
+type jsonBodyProcessor struct{}
+
+===== internal/bodyprocessors/json.go:22-233 =====
+func (js *jsonBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.TransactionVariables, bpo plugintypes.BodyProcessorOptions) error {
+	// Read the entire body into memory for two purposes:
+	// 1. Store raw JSON in TX variables for operators like @validateSchema
+	// 2. Parse and flatten for ARGS_POST collection
+	s := strings.Builder{}
+	if _, err := io.Copy(&s, reader); err != nil {
+		return err
+	}
+	ss := s.String()
+	// Process with recursion limit
+	col := v.ArgsPost()
+	data, truncated, err := readJSON(ss, bpo.RequestBodyRecursionLimit, bpo.ArgumentLimit)
+	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+	for key, value := range data {
+		col.SetIndex(key, 0, value)
+	}
+	if truncated {
+		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Store the raw JSON in the TX variable for validateSchema
+	// This is needed because RequestBody is a Single interface without a Set method
+	if txVar := v.TX(); txVar != nil {
+		// Store the content type and raw body
+		txVar.Set("json_request_body", []string{ss})
+	}
+
+	return nil
+}
+
+const ignoreJSONRecursionLimit = -1
+
+func (js *jsonBodyProcessor) ProcessResponse(reader io.Reader, v plugintypes.TransactionVariables, bpo plugintypes.BodyProcessorOptions) error {
+	// Read the entire body to store it and process it
+	s := strings.Builder{}
+	if _, err := io.Copy(&s, reader); err != nil {
+		return err
+	}
+	ss := s.String()
+	// Process with no recursion limit as we don't have a directive for response body
+	col := v.ResponseArgs()
+	data, truncated, err := readJSON(ss, ignoreJSONRecursionLimit, bpo.ArgumentLimit)
+	// The collection is populated before checking the error to still perform a best effort inspection of the payload
+	for key, value := range data {
+		col.SetIndex(key, 0, value)
+	}
+	if truncated {
+		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Store the raw JSON in the TX variable for validateSchema
+	// This is needed because ResponseBody is a Single interface without a Set method
+	if txVar := v.TX(); txVar != nil && v.ResponseBody() != nil {
+		// Store the content type and raw body
+		txVar.Set("json_response_body", []string{ss})
+	}
+
+	return nil
+}
+
+// readJSON flattens s into a map[string]string, stopping once argumentLimit
+// entries have been collected (argumentLimit <= 0 means no limit). Without
+// this, a small body decoding to a wide flat structure (e.g. a JSON array of
+// millions of scalars) grows this map -- and, through it, ARGS_POST/
+// RESPONSE_ARGS -- without bound regardless of SecArgumentsLimit, exhausting
+// memory on a single request. See [ADVISORY-ID].
+// flattenBytesFactor bounds the flattened form relative to the body that
+// produced it. SecArgumentsLimit counts entries, not bytes, and the flattened
+// key is the full path rewritten for every leaf, so memory grows with
+// depth x leaves while the entry count grows only with leaves. A body that
+// stays comfortably under the argument limit can therefore still retain many
+// times its own size: a 34 KB body of long paths measured 1.6 MB of keys at
+// 999 arguments, roughly 48x, with no limit reached and no flag set.
+//
+// The factor is a judgement call rather than a derived number. Eight leaves
+// room for genuinely nested documents -- measured well under 2x on ordinary
+// API payloads -- while stopping the amplification well before it matters.
+const flattenBytesFactor = 8
+
+// flattenBytesFloor keeps small bodies unaffected, where a few long keys can
+// legitimately outweigh the input.
+const flattenBytesFloor = 4096
+
+func readJSON(s string, maxRecursion int, argumentLimit int) (res map[string]string, truncated bool, err error) {
+	res = make(map[string]string)
+	key := []byte("json")
+
+	byteBudget := len(s) * flattenBytesFactor
+	if byteBudget < flattenBytesFloor {
+		byteBudget = flattenBytesFloor
+	}
+
+	// The walk runs before the validity check on purpose: a body with a valid
+	// prefix still populates ARGS on a best-effort basis, which rules can act
+	// on even though an error is returned (see the best-effort tests, and
+	// corazawaf/coraza#1615). What that ordering must not do is spend
+	// unbounded time and memory flattening a body that is about to be
+	// rejected -- byteBudget is what keeps that walk short.
+	json := gjson.Parse(s)
+	usedBytes := 0
+	truncated, err = readItems(json, key, maxRecursion, argumentLimit, byteBudget, &usedBytes, res)
+	if err != nil {
+		return res, truncated, err
+	}
+	if !gjson.Valid(s) {
+		return res, truncated, errors.New("invalid JSON")
+	}
+	return res, truncated, nil
+}
+
+// Transform JSON to a map[string]string
+// This function is recursive and will call itself for nested objects.
+// The limit in recursion is defined by maxItems.
+// Example input: {"data": {"name": "John", "age": 30}, "items": [1,2,3]}
+// Example output: map[string]string{"json.data.name": "John", "json.data.age": "30", "json.items.0": "1", "json.items.1": "2", "json.items.2": "3"}
+// Example input: [{"data": {"name": "John", "age": 30}, "items": [1,2,3]}]
+// Example output: map[string]string{"json.0.data.name": "John", "json.0.data.age": "30", "json.0.items.0": "1", "json.0.items.1": "2", "json.0.items.2": "3"}
+func readItems(json gjson.Result, objKey []byte, maxRecursion int, argumentLimit int, byteBudget int, usedBytes *int, res map[string]string) (truncated bool, err error) {
+	if byteBudget > 0 && *usedBytes >= byteBudget {
+		// The flattened form has outgrown its budget; see flattenBytesFactor.
+		return true, nil
+	}
+	if argumentLimit > 0 && len(res) >= argumentLimit {
+		// Already at the configured SecArgumentsLimit: every recursive call
+		// rechecks this up front, so once the limit is hit no further level
+		// does any more work, regardless of how deeply nested the remainder
+		// of the structure is.
+		return true, nil
+	}
+	arrayLen := 0
+	var iterationError error
+	iterationTruncated := false
+	if maxRecursion == 0 {
+		// We reached the limit of nesting we want to handle. This protects against
+		// DoS attacks using deeply nested JSON structures (e.g., {"a":{"a":{"a":...}}}).
+		return false, errors.New("max recursion reached while reading json object")
+	}
+	json.ForEach(func(key, value gjson.Result) bool {
+		if argumentLimit > 0 && len(res) >= argumentLimit {
+			iterationTruncated = true
+			return false
+		}
+		// Avoid string concatenation to maintain a single buffer for key aggregation.
+		prevParentLength := len(objKey)
+		objKey = append(objKey, '.')
+		if key.Type == gjson.String {
+			objKey = append(objKey, key.Str...)
+		} else {
+			objKey = strconv.AppendInt(objKey, int64(key.Num), 10)
+			arrayLen++
+		}
+
+		var val string
+		switch value.Type {
+		case gjson.JSON:
+			// call recursively with one less item to avoid doing infinite recursion
+			var nestedTruncated bool
+			nestedTruncated, iterationError = readItems(value, objKey, maxRecursion-1, argumentLimit, byteBudget, usedBytes, res)
+			iterationTruncated = iterationTruncated || nestedTruncated
+			if iterationError != nil {
+				return false
+			}
+			objKey = objKey[:prevParentLength]
+			return true
+		case gjson.String:
+			val = value.Str
+		case gjson.Null:
+			val = ""
+		default:
+			// For all other types, raw JSON is what we need
+			val = value.Raw
+		}
+
+		// Checked per leaf, not only on entry to readItems: a wide object is
+		// walked entirely inside one ForEach, so a guard at the top of the
+		// function is never re-evaluated while these writes accumulate.
+		if byteBudget > 0 && *usedBytes+len(objKey)+len(val) > byteBudget {
+			iterationTruncated = true
+			objKey = objKey[:prevParentLength]
+			return false
+		}
+
+		res[string(objKey)] = val
+		*usedBytes += len(objKey) + len(val)
+		objKey = objKey[:prevParentLength]
+
+		return true
+	})
+	if arrayLen > 0 {
+		// This write happens after ForEach has returned, so neither guard
+		// inside the callback covers it. Without the check an entry escapes
+		// the cap for every array level -- 1024 nested arrays in a 2 KB body
+		// yield 1025 arguments -- and, because the flag stayed false, the
+		// deny rule never fires and the request is allowed.
+		if argumentLimit > 0 && len(res) >= argumentLimit {
+			iterationTruncated = true
+		} else {
+			lenStr := strconv.Itoa(arrayLen)
+			res[string(objKey)] = lenStr
+			*usedBytes += len(objKey) + len(lenStr)
+		}
+	}
+	return iterationTruncated, iterationError
+}
+
+func init() {
+
+===== internal/bodyprocessors/urlencoded.go:19-40 =====
+func (*urlencodedBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.TransactionVariables, options plugintypes.BodyProcessorOptions) error {
+	buf := new(strings.Builder)
+	if _, err := io.Copy(buf, reader); err != nil {
+		return err
+	}
+
+	b := buf.String()
+	// ParseQuery itself stops once options.ArgumentLimit total pairs have
+	// been parsed (see [ADVISORY-ID]): the copy below never needs to
+	// re-enforce the cap, since values can never hold more than the limit.
+	values, truncated := urlutil.ParseQuery(b, '&', options.ArgumentLimit)
+	argsCol := v.ArgsPost()
+	for k, vs := range values {
+		argsCol.Set(k, vs)
+	}
+	if truncated {
+		v.ArgumentsLimitReached().(*collections.Single).Set("1")
+	}
+	v.RequestBody().(*collections.Single).Set(b)
+	v.RequestBodyLength().(*collections.Single).Set(strconv.Itoa(len(b)))
+	return nil
+}
+
+===== internal/collections/map.go:16-29 =====
+// Map is a default collection.Map.
+type Map struct {
+	isCaseSensitive bool
+	data            map[string][]keyValue
+	variable        variables.RuleVariable
+	// totalValues tracks TotalValues incrementally so it stays O(1) to read;
+	// summing len(values) across every key on each call made checkArgumentLimit
+	// (called once per Add) quadratic in the number of distinct keys.
+	totalValues int
+}
+
+var _ collection.Map = &Map{}
+
+// NewMap creates a new Map. By default, the Map key is case insensitive.
+
+===== internal/collections/map.go:150-213 =====
+// Add adds a new key-value pair to the map.
+func (c *Map) Add(key string, value string) {
+	aVal := keyValue{key: key, value: value}
+	if !c.isCaseSensitive {
+		key = strings.ToLower(key)
+	}
+	c.data[key] = append(c.data[key], aVal)
+	c.totalValues++
+}
+
+// Sets the value of a key with the array of strings passed. If the key already exists, it will be overwritten.
+func (c *Map) Set(key string, values []string) {
+	originalKey := key
+	if !c.isCaseSensitive {
+		key = strings.ToLower(key)
+	}
+	dataSlice, exists := c.data[key]
+	oldLen := len(dataSlice)
+	if !exists || cap(dataSlice) < len(values) {
+		dataSlice = make([]keyValue, len(values))
+	} else {
+		dataSlice = dataSlice[:len(values)] // Reuse existing slice with the same length
+	}
+	for i, v := range values {
+		dataSlice[i] = keyValue{key: originalKey, value: v}
+	}
+	c.data[key] = dataSlice
+	c.totalValues += len(values) - oldLen
+}
+
+// SetIndex sets the value of a key at the specified index. If the key already exists, it will be overwritten.
+func (c *Map) SetIndex(key string, index int, value string) {
+	originalKey := key
+	if !c.isCaseSensitive {
+		key = strings.ToLower(key)
+	}
+	values := c.data[key]
+	av := keyValue{key: originalKey, value: value}
+
+	switch {
+	case len(values) == 0:
+		c.data[key] = []keyValue{av}
+		c.totalValues++
+	case len(values) <= index:
+		c.data[key] = append(c.data[key], av)
+		c.totalValues++
+	default:
+		c.data[key][index] = av
+	}
+}
+
+// Remove removes a key/value from the map.
+func (c *Map) Remove(key string) {
+	if !c.isCaseSensitive {
+		key = strings.ToLower(key)
+	}
+	if len(c.data) == 0 {
+		return
+	}
+	c.totalValues -= len(c.data[key])
+	delete(c.data, key)
+}
+
+// Name returns the name of the map/collection.
+
+===== internal/collections/map.go:218-226 =====
+// Reset removes all key/value pairs from the map.
+func (c *Map) Reset() {
+	for k := range c.data {
+		delete(c.data, k)
+	}
+	c.totalValues = 0
+}
+
+// Format updates the passed strings.Builder with the formatted map key/values.
+
+===== internal/collections/map.go:244-269 =====
+// String returns a string representation of the map key/values.
+func (c *Map) String() string {
+	res := strings.Builder{}
+	c.Format(&res)
+	return res.String()
+}
+
+// Len returns the number of distinct keys in the map. A key holding several
+// values (via repeated Add calls) is counted once -- use TotalValues to count
+// every individual value instead.
+func (c *Map) Len() int {
+	return len(c.data)
+}
+
+// TotalValues returns the total number of individual values across every key
+// in the map, unlike Len which only counts distinct keys. O(1): the count is
+// maintained incrementally by Add/Set/SetIndex/Remove/Reset rather than
+// recomputed here, since checkArgumentLimit calls this once per value added
+// and a per-call walk over every distinct key made that quadratic.
+func (c *Map) TotalValues() int {
+	return c.totalValues
+}
+
+// keyValue stores the case preserved original key and value
+// of the variable
+type keyValue struct {
+
+===== internal/corazawaf/transaction.go:309-330 =====
+	case variables.TimeMin:
+		return tx.variables.timeMin
+	case variables.TimeMon:
+		return tx.variables.timeMon
+	case variables.TimeSec:
+		return tx.variables.timeSec
+	case variables.TimeWday:
+		return tx.variables.timeWday
+	case variables.TimeYear:
+		return tx.variables.timeYear
+	case variables.ArgumentsLimitReached:
+		return tx.variables.argumentsLimitReached
+	}
+
+	return collections.Noop
+}
+
+// Interrupt sets the interruption for the transaction.
+// It complies with DetectionOnly definition which requires that disruptive actions are not executed.
+// Depending on the RuleEngine mode:
+// If On: it immediately interrupts the transaction and generates a response.
+// If DetectionOnly: it keeps track of what the interruption would have been if the engine was "On",
+
+===== internal/corazawaf/transaction.go:754-830 =====
+	// }else{
+	// 	tx.Variables.VARIABLE_REMOTE_HOST.Set(client)
+	// }
+
+	tx.variables.remoteAddr.Set(client)
+	tx.variables.remotePort.Set(p)
+	tx.variables.serverAddr.Set(server)
+	tx.variables.serverPort.Set(p2)
+}
+
+// ExtractGetArguments transforms an url encoded string to a map and creates ARGS_GET.
+// Arguments are processed in the order they appear in the URI to ensure deterministic
+// behavior when the argument limit is reached.
+func (tx *Transaction) ExtractGetArguments(uri string) {
+	pairs, truncated := urlutil.ParseQueryOrdered(uri, '&', tx.WAF.ArgumentLimit)
+	for _, kv := range pairs {
+		tx.AddGetRequestArgument(kv.Key, kv.Value)
+	}
+	if truncated {
+		tx.variables.argumentsLimitReached.Set("1")
+	}
+}
+
+// AddGetRequestArgument
+func (tx *Transaction) AddGetRequestArgument(key string, value string) {
+	if tx.checkArgumentLimit(tx.variables.argsGet) {
+		tx.variables.argumentsLimitReached.Set("1")
+		tx.debugLogger.Warn().Msg("skipping get request argument, over limit")
+		return
+	}
+	tx.variables.argsGet.Add(key, value)
+}
+
+// AddPostRequestArgument
+func (tx *Transaction) AddPostRequestArgument(key string, value string) {
+	if tx.checkArgumentLimit(tx.variables.argsPost) {
+		tx.variables.argumentsLimitReached.Set("1")
+		tx.debugLogger.Warn().Msg("skipping post request argument, over limit")
+		return
+	}
+	tx.variables.argsPost.Add(key, value)
+}
+
+// AddPathRequestArgument
+func (tx *Transaction) AddPathRequestArgument(key string, value string) {
+	if tx.checkArgumentLimit(tx.variables.argsPath) {
+		tx.variables.argumentsLimitReached.Set("1")
+		tx.debugLogger.Warn().Msg("skipping path request argument, over limit")
+		return
+	}
+	tx.variables.argsPath.Add(key, value)
+}
+
+// checkArgumentLimit reports whether c already holds ArgumentLimit values.
+// It counts every individual value (TotalValues), not distinct keys (Len):
+// Map.Add appends repeated-key values into the same map entry without
+// growing Len, so a flood of identical keys ("a=1&a=1&a=1...") never tripped
+// this check when it compared against Len, no matter how large it grew. See
+// [ADVISORY-ID].
+func (tx *Transaction) checkArgumentLimit(c *collections.NamedCollection) bool {
+	return c.TotalValues() >= tx.WAF.ArgumentLimit
+}
+
+// AddResponseArgument
+func (tx *Transaction) AddResponseArgument(key string, value string) {
+	if tx.variables.responseArgs.TotalValues() >= tx.WAF.ArgumentLimit {
+		tx.variables.argumentsLimitReached.Set("1")
+		tx.debugLogger.Warn().Msg("skipping response argument, over limit")
+		return
+	}
+	tx.variables.responseArgs.Add(key, value)
+}
+
+// ProcessURI Performs the analysis on the URI and all the query string variables.
+// This method should be called at very beginning of a request process, it is
+// expected to be executed prior to the virtual host resolution, when the
+// connection arrives on the server.
+
+===== internal/corazawaf/transaction.go:1143-1163 =====
+	}
+
+	tx.debugLogger.Debug().
+		Str("body_processor", rbp).
+		Msg("Attempting to process request body")
+
+	if err := bodyprocessor.ProcessRequest(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
+		Mime:                      mimeType,
+		StoragePath:               tx.WAF.UploadDir,
+		RequestBodyRecursionLimit: tx.WAF.RequestBodyJsonDepthLimit,
+		ArgumentLimit:             tx.WAF.ArgumentLimit,
+	}); err != nil {
+		tx.debugLogger.Error().Err(err).Msg("Failed to process request body")
+		tx.generateRequestBodyError(err)
+		tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
+		return tx.interruption, nil
+	}
+
+	tx.WAF.Rules.Eval(types.PhaseRequestBody, tx)
+	return tx.interruption, nil
+}
+
+===== internal/corazawaf/transaction.go:1373-1395 =====
+
+	if bp := tx.variables.resBodyProcessor.Get(); bp != "" {
+		b, err := bodyprocessors.GetBodyProcessor(bp)
+		if err != nil {
+			tx.generateResponseBodyError(errors.New("invalid body processor"))
+			tx.WAF.Rules.Eval(types.PhaseResponseBody, tx)
+			return tx.interruption, err
+		}
+
+		tx.debugLogger.Debug().Str("body_processor", bp).Msg("Attempting to process response body")
+		if err := b.ProcessResponse(reader, tx.Variables(), plugintypes.BodyProcessorOptions{
+			ArgumentLimit: tx.WAF.ArgumentLimit,
+		}); err != nil {
+			tx.debugLogger.Error().Err(err).Msg("Failed to process response body")
+			tx.generateResponseBodyError(err)
+		}
+	} else {
+		buf := new(strings.Builder)
+		length, err := io.Copy(buf, reader)
+		if err != nil {
+			return tx.interruption, err
+		}
+		tx.variables.responseContentLength.Set(strconv.FormatInt(length, 10))
+
+===== internal/corazawaf/transaction.go:1853-1894 =====
+	resBodyProcessor         *collections.Single
+	rule                     *collections.Map
+	serverAddr               *collections.Single
+	serverName               *collections.Single
+	serverPort               *collections.Single
+	statusLine               *collections.Single
+	tx                       *collections.Map
+	uniqueID                 *collections.Single
+	urlencodedError          *collections.Single
+	uriParseError            *collections.Single
+	argumentsLimitReached    *collections.Single
+	xml                      *collections.Map
+	resBodyError             *collections.Single
+	resBodyErrorMsg          *collections.Single
+	resBodyProcessorError    *collections.Single
+	resBodyProcessorErrorMsg *collections.Single
+	time                     *collections.Single
+	timeDay                  *collections.Single
+	timeEpoch                *collections.Single
+	timeHour                 *collections.Single
+	timeMin                  *collections.Single
+	timeMon                  *collections.Single
+	timeSec                  *collections.Single
+	timeWday                 *collections.Single
+	timeYear                 *collections.Single
+}
+
+func NewTransactionVariables() *TransactionVariables {
+	v := &TransactionVariables{}
+	v.urlencodedError = collections.NewSingle(variables.UrlencodedError)
+	v.uriParseError = collections.NewSingle(variables.URIParseError)
+	v.argumentsLimitReached = collections.NewSingle(variables.ArgumentsLimitReached)
+	v.responseContentType = collections.NewSingle(variables.ResponseContentType)
+	v.uniqueID = collections.NewSingle(variables.UniqueID)
+	v.filesCombinedSize = collections.NewSingle(variables.FilesCombinedSize)
+	v.fullRequestLength = collections.NewSingle(variables.FullRequestLength)
+	v.inboundDataError = collections.NewSingle(variables.InboundDataError)
+	v.matchedVar = collections.NewSingle(variables.MatchedVar)
+	v.matchedVarName = collections.NewSingle(variables.MatchedVarName)
+	v.multipartDataAfter = collections.NewSingle(variables.MultipartDataAfter)
+	v.outboundDataError = collections.NewSingle(variables.OutboundDataError)
+	v.queryString = collections.NewSingle(variables.QueryString)
+
+===== internal/corazawaf/transaction.go:1992-2015 =====
+}
+
+func (v *TransactionVariables) UrlencodedError() collection.Single {
+	return v.urlencodedError
+}
+
+func (v *TransactionVariables) URIParseError() collection.Single {
+	return v.uriParseError
+}
+
+func (v *TransactionVariables) ArgumentsLimitReached() collection.Single {
+	return v.argumentsLimitReached
+}
+
+func (v *TransactionVariables) ResponseContentType() collection.Single {
+	return v.responseContentType
+}
+
+func (v *TransactionVariables) UniqueID() collection.Single {
+	return v.uniqueID
+}
+
+func (v *TransactionVariables) ArgsCombinedSize() collection.Collection {
+	return v.argsCombinedSize
+
+===== internal/corazawaf/transaction.go:2547-2569 =====
+	}
+	if !f(variables.TimeSec, v.timeSec) {
+		return
+	}
+	if !f(variables.TimeWday, v.timeWday) {
+		return
+	}
+	if !f(variables.TimeYear, v.timeYear) {
+		return
+	}
+	if !f(variables.ArgumentsLimitReached, v.argumentsLimitReached) {
+		return
+	}
+}
+
+type formattable interface {
+	Format(res *strings.Builder)
+}
+
+func (v *TransactionVariables) format(res *strings.Builder) {
+	v.All(func(_ variables.RuleVariable, col collection.Collection) bool {
+		if f, ok := col.(formattable); ok {
+			f.Format(res)
+
+===== internal/corazawaf/waf.go:196-283 =====
+// NewTransactionWithID Creates a new initialized transaction for this WAF instance
+// Using the specified ID
+func (w *WAF) newTransaction(opts Options) *Transaction {
+	tx := w.txPool.Get().(*Transaction)
+	tx.id = opts.ID
+	tx.context = opts.Context
+	tx.matchedRules = []types.MatchedRule{}
+	tx.interruption = nil
+	tx.detectionOnlyInterruption = nil
+	tx.Logdata = "" // Deprecated, this variable is not used. Logdata for each matched rule is stored in the MatchData field.
+	tx.SkipAfter = ""
+	tx.AuditEngine = w.AuditEngine
+	tx.AuditLogParts = w.AuditLogParts
+	tx.AuditLogFormat = w.AuditLogFormat
+	tx.ForceRequestBodyVariable = false
+	tx.RequestBodyAccess = w.RequestBodyAccess
+	tx.RequestBodyLimit = w.RequestBodyLimit
+	tx.ForceResponseBodyVariable = false
+	tx.ResponseBodyAccess = w.ResponseBodyAccess
+	tx.ResponseBodyLimit = w.ResponseBodyLimit
+	tx.RuleEngine = w.RuleEngine
+	tx.HashEngine = false
+	tx.HashEnforcement = false
+	tx.lastPhase = 0
+	tx.ruleRemoveByID = nil
+	tx.ruleRemoveByIDRanges = nil
+	tx.ruleRemoveTargetByID = map[int][]ruleVariableParams{}
+	tx.Skip = 0
+	tx.AllowType = 0
+	tx.Capture = false
+	tx.stopWatches = map[types.RulePhase]int64{}
+	tx.WAF = w
+	tx.debugLogger = w.Logger.With(debuglog.Str("tx_id", tx.id))
+	tx.Timestamp = time.Now().UnixNano()
+	tx.audit = false
+
+	// Always non-nil if buffers / collections were already initialized, so we don't do any of them
+	// based on the presence of RequestBodyBuffer.
+	if tx.requestBodyBuffer == nil {
+		// if no requestBodyInMemoryLimit has been set we default to the requestBodyLimit
+		requestBodyInMemoryLimit := w.RequestBodyLimit
+		if w.requestBodyInMemoryLimit != nil {
+			requestBodyInMemoryLimit = *w.requestBodyInMemoryLimit
+		}
+
+		tx.requestBodyBuffer = NewBodyBuffer(types.BodyBufferOptions{
+			TmpPath:     w.TmpDir,
+			MemoryLimit: requestBodyInMemoryLimit,
+			Limit:       w.RequestBodyLimit,
+		})
+
+		tx.responseBodyBuffer = NewBodyBuffer(types.BodyBufferOptions{
+			TmpPath: w.TmpDir,
+			// the response body is just buffered in memory. Therefore, Limit and MemoryLimit are equal.
+			MemoryLimit: w.ResponseBodyLimit,
+			Limit:       w.ResponseBodyLimit,
+		})
+
+		tx.variables = *NewTransactionVariables()
+		tx.transformationCache = map[transformationKey]transformationValue{}
+	}
+
+	// set capture variables
+	for i := 0; i <= 10; i++ {
+		is := strconv.Itoa(i)
+		tx.variables.tx.Set(is, []string{""})
+	}
+
+	// Some defaults
+	tx.variables.filesCombinedSize.Set("0")
+	tx.variables.urlencodedError.Set("0")
+	tx.variables.uriParseError.Set("0")
+	tx.variables.argumentsLimitReached.Set("0")
+	tx.variables.fullRequestLength.Set("0")
+	tx.variables.multipartDataAfter.Set("0")
+	tx.variables.outboundDataError.Set("0")
+	tx.variables.reqbodyError.Set("0")
+	tx.variables.reqbodyProcessorError.Set("0")
+	tx.variables.requestBodyLength.Set("0")
+	tx.variables.duration.Set("0")
+	tx.variables.highestSeverity.Set(strconv.Itoa(defaultHighestSeverity))
+	tx.variables.uniqueID.Set(tx.id)
+	tx.setTimeVariables()
+
+	tx.debugLogger.Debug().Msg("Transaction started")
+
+	return tx
+}
+
+===== internal/url/url.go:1-98 =====
+// Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package url
+
+import (
+	"strings"
+)
+
+// KeyValue holds a single parsed key-value pair in parse order.
+type KeyValue struct {
+	Key   string
+	Value string
+}
+
+// ParseQuery parses the URL-encoded query string and returns the corresponding
+// map, plus whether parsing stopped early because limit was reached (limit <= 0
+// means no limit). Stopping the parse itself, rather than only capping what a
+// caller later copies out of the result, matters because building the full
+// map is what actually spends the memory: a query string with millions of
+// pairs (repeated key or not) would otherwise allocate for every single one
+// of them before any caller-side limit ever got a chance to run. See
+// [ADVISORY-ID]. limit counts total pairs parsed, not distinct keys, so
+// it isn't fooled by many values crammed under one repeated key either.
+// It takes separators as parameter, for example: & or ; or &;
+func ParseQuery(query string, separator byte, limit int) (result map[string][]string, truncated bool) {
+	return doParseQuery(query, separator, true, limit)
+}
+
+// ParseQueryOrdered parses the URL-encoded query string and returns key-value
+// pairs in the order they appear in the input, plus whether parsing stopped
+// early because limit was reached (limit <= 0 means no limit; see ParseQuery
+// for why the parse itself, not just a later copy, is what needs to stop).
+// The order is important for deterministic behavior when an argument limit
+// is enforced.
+func ParseQueryOrdered(query string, separator byte, limit int) (result []KeyValue, truncated bool) {
+	for query != "" {
+		key := query
+		if i := strings.IndexByte(key, separator); i >= 0 {
+			key, query = key[:i], key[i+1:]
+		} else {
+			query = ""
+		}
+		if key == "" {
+			continue
+		}
+		// Checked after the empty-key skip, right before a pair is actually
+		// added: checking above it would report truncation for a trailing
+		// separator once the limit was reached, even though nothing more was
+		// going to be dropped (e.g. "a=1&b=2&&" with limit=2).
+		if limit > 0 && len(result) >= limit {
+			return result, true
+		}
+		value := ""
+		if i := strings.IndexByte(key, '='); i >= 0 {
+			key, value = key[:i], key[i+1:]
+		}
+		key = queryUnescape(key)
+		value = queryUnescape(value)
+		result = append(result, KeyValue{Key: key, Value: value})
+	}
+	return result, false
+}
+
+func doParseQuery(query string, separator byte, urlUnescape bool, limit int) (m map[string][]string, truncated bool) {
+	m = make(map[string][]string)
+	total := 0
+	for query != "" {
+		key := query
+		if i := strings.IndexByte(key, separator); i >= 0 {
+			key, query = key[:i], key[i+1:]
+		} else {
+			query = ""
+		}
+		if key == "" {
+			continue
+		}
+		// See the matching comment in ParseQueryOrdered: checked after the
+		// empty-key skip so a trailing separator at the limit doesn't report
+		// truncation for a pair that was never going to be added.
+		if limit > 0 && total >= limit {
+			return m, true
+		}
+		value := ""
+		if i := strings.IndexByte(key, '='); i >= 0 {
+			key, value = key[:i], key[i+1:]
+		}
+		if urlUnescape {
+			key = queryUnescape(key)
+			value = queryUnescape(value)
+		}
+		m[key] = append(m[key], value)
+		total++
+	}
+	return m, false
+}
+
+// queryUnescape is a non-strict version of net/url.QueryUnescape.
+
+===== internal/variables/variables.go:710-723 =====
+	// # Is the current user the administrator?
+	// SecRule USERID "admin" "id:85"
+	// ```
+	Userid
+	// IP is kept for compatibility
+	IP
+	// URIParseError is set to 1 when the request URI could not be parsed by
+	// url.ParseRequestURI (e.g. it contains raw control bytes). QUERY_STRING
+	// and ARGS_GET are populated from a best-effort split on "?" in that case.
+	URIParseError
+	// ArgumentsLimitReached is set to 1 when the number of arguments
+	// exceeds the configured SecArgumentsLimit and arguments were dropped.
+	ArgumentsLimitReached
+)
+
+===== internal/variables/variablesmap.gen.go:219-240 =====
+	case PathInfo:
+		return "PATH_INFO"
+	case Sessionid:
+		return "SESSIONID"
+	case Userid:
+		return "USERID"
+	case IP:
+		return "IP"
+	case URIParseError:
+		return "URI_PARSE_ERROR"
+	case ArgumentsLimitReached:
+		return "ARGUMENTS_LIMIT_REACHED"
+
+	default:
+		return "INVALID_VARIABLE"
+	}
+}
+
+// CanBeSelected returns true if the variable supports selection (ie, `:foobar`)
+func (v RuleVariable) CanBeSelected() bool {
+	switch v {
+	case ResponseHeadersNames:
+
+===== internal/variables/variablesmap.gen.go:406-426 =====
+	"MULTIPART_INVALID_QUOTING":        MultipartInvalidQuoting,
+	"MULTIPART_LF_LINE":                MultipartLfLine,
+	"MULTIPART_MISSING_SEMICOLON":      MultipartMissingSemicolon,
+	"MULTIPART_STRICT_ERROR":           MultipartStrictError,
+	"MULTIPART_UNMATCHED_BOUNDARY":     MultipartUnmatchedBoundary,
+	"PATH_INFO":                        PathInfo,
+	"SESSIONID":                        Sessionid,
+	"USERID":                           Userid,
+	"IP":                               IP,
+	"URI_PARSE_ERROR":                  URIParseError,
+	"ARGUMENTS_LIMIT_REACHED":          ArgumentsLimitReached,
+}
+
+var errUnknownVariable = errors.New("unknown variable")
+
+// Parse returns the byte interpretation
+// of a variable from a string
+// Returns error if there is no representation
+func Parse(v string) (RuleVariable, error) {
+	if v, ok := rulemapRev[strings.ToUpper(v)]; ok {
+		return v, nil
+
+===== types/variables/variables.go:1-230 =====
+// Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package variables contains the representation of the variables used in the rules
+// Variables are created as bytes and they have a string representation
+package variables
+
+import (
+	"github.com/corazawaf/coraza/v3/internal/variables"
+)
+
+// This file repeats the same content many times in order to make access
+// efficient for seclang and transactions
+
+// RuleVariable is used to identify information from a transaction
+type RuleVariable = variables.RuleVariable
+
+const (
+	// Unknown is used as placeholder for errors
+	Unknown = variables.Unknown
+	// ResponseContentType is the content type of the response
+	ResponseContentType = variables.ResponseContentType
+	// UniqueID is the unique id of the transaction
+	UniqueID = variables.UniqueID
+	// ArgsCombinedSize is the combined size of the arguments
+	ArgsCombinedSize = variables.ArgsCombinedSize
+	// FilesCombinedSize is the combined size of the uploaded files
+	FilesCombinedSize = variables.FilesCombinedSize
+	// FullRequestLength is the length of the full request
+	FullRequestLength = variables.FullRequestLength
+	// InboundDataError will be set to 1 when the request body size
+	// InboundDataError will be set to 1 when the request body size exceeds
+	// SecRequestBodyLimit. Only actionable in Phase 2 rules when
+	// SecRequestBodyLimitAction is ProcessPartial; in Reject mode the
+	// transaction is interrupted before Phase 2 rules run.
+	InboundDataError = variables.InboundDataError
+	// MatchedVar is the value of the matched variable
+	MatchedVar = variables.MatchedVar
+	// MatchedVarName is the name of the matched variable
+	MatchedVarName = variables.MatchedVarName
+	// MultipartDataAfter kept for compatibility
+	MultipartDataAfter = variables.MultipartDataAfter
+	// OutboundDataError will be set to 1 when the response body size exceeds
+	// SecResponseBodyLimit. Only actionable in Phase 4 rules when
+	// SecResponseBodyLimitAction is ProcessPartial; in Reject mode the
+	// transaction is interrupted before Phase 4 rules run.
+	OutboundDataError = variables.OutboundDataError
+	// QueryString contains the raw query string part of a request URI
+	QueryString = variables.QueryString
+	// RemoteAddr is the remote address of the connection
+	RemoteAddr = variables.RemoteAddr
+	// RemoteHost is the remote host of the connection, not implemented
+	RemoteHost = variables.RemoteHost
+	// RemotePort is the remote port of the connection
+	RemotePort = variables.RemotePort
+	// ReqbodyError contains the status of the request body processor used
+	// for request body parsing, 0 means no error, 1 means error
+	ReqbodyError = variables.ReqbodyError
+	// ReqbodyErrorMsg contains the error message of the request body processor error
+	ReqbodyErrorMsg = variables.ReqbodyErrorMsg
+	// ReqbodyProcessorError is the same as ReqbodyErrr ?
+	ReqbodyProcessorError = variables.ReqbodyProcessorError
+	// ReqbodyProcessorErrorMsg is the same as ReqbodyErrorMsg ?
+	ReqbodyProcessorErrorMsg = variables.ReqbodyProcessorErrorMsg
+	// ReqbodyProcessor contains the name of the request body processor used, default
+	// ones are: URLENCODED, MULTIPART, and XML. They can be extended using plugins.
+	ReqbodyProcessor = variables.ReqbodyProcessor
+	// RequestBasename contains the name after the last slash in the request URI
+	// It does not pass through any anti-evasion, use with transformations
+	RequestBasename = variables.RequestBasename
+	// RequestBody contains the full request body, it will only be available
+	// For urlencoded requests. It is possible to force it's presence by using
+	// the ctl:forceRequestBodyVariable action
+	RequestBody = variables.RequestBody
+	// RequestBodyLength contains the length of the request body in bytes calculated from
+	// the BodyBuffer, not from the content-type header
+	RequestBodyLength = variables.RequestBodyLength
+	// RequestFilename holds the relative request URL without the query string part.
+	// Anti-evasion transformations are not used by default
+	RequestFilename = variables.RequestFilename
+	// RequestLine This variable holds the complete request line sent to the server
+	// (including the request method and HTTP version information).
+	RequestLine = variables.RequestLine
+	// RequestMethod is the request method
+	RequestMethod = variables.RequestMethod
+	// RequestProtocol is the protocol used in the request
+	RequestProtocol = variables.RequestProtocol
+	// RequestURI holds the full request URL including the query string data without
+	// the domain name
+	RequestURI = variables.RequestURI
+	// RequestURIRaw is the same as RequestURI but with the domain name in case
+	// it was provided in the request line
+	RequestURIRaw = variables.RequestURIRaw
+	// ResponseBody contains the full response body, it will only be available if
+	// responseBodyAccess is set to on and the response mime matches the configured
+	// processable mime types
+	ResponseBody = variables.ResponseBody
+	// ResponseContentLength contains the length of the response body in bytes calculated from
+	// the BodyBuffer, not from the content-type header
+	ResponseContentLength = variables.ResponseContentLength
+	// ResponseProtocol is the protocol used in the response
+	ResponseProtocol = variables.ResponseProtocol
+	// ResponseStatus is the status code of the response
+	ResponseStatus = variables.ResponseStatus
+	// ResBodyProcessor contains the name of the response body processor used, no default
+	ResBodyProcessor = variables.ResBodyProcessor
+	// ServerAddr is the address of the server
+	ServerAddr = variables.ServerAddr
+	// ServerName is the name of the server
+	ServerName = variables.ServerName
+	// ServerPort is the port of the server
+	ServerPort = variables.ServerPort
+	// HighestSeverity is the highest severity from all matched rules
+	HighestSeverity = variables.HighestSeverity
+	// StatusLine is the status line of the response, including the request method
+	// and HTTP version information
+	StatusLine = variables.StatusLine
+	// Duration contains the time in miliseconds from
+	// the beginning of the transaction until this point
+	Duration = variables.Duration
+	// ResponseHeadersNames contains the names of the response headers
+	ResponseHeadersNames = variables.ResponseHeadersNames
+	// RequestHeadersNames contains the names of the request headers
+	RequestHeadersNames = variables.RequestHeadersNames
+	// Args contains copies of ArgsGet and ArgsPost
+	Args = variables.Args
+	// ArgsGet contains the GET (URL) arguments
+	ArgsGet = variables.ArgsGet
+	// ArgsPost contains the POST (BODY) arguments
+	ArgsPost = variables.ArgsPost
+	// ArgsPath contains the url path parts
+	ArgsPath = variables.ArgsPath
+	// FilesSizes contains the sizes of the uploaded files
+	FilesSizes = variables.FilesSizes
+	// FilesNames contains the names of the uploaded files
+	FilesNames = variables.FilesNames
+	// FilesTmpContent is not supported
+	FilesTmpContent = variables.FilesTmpContent
+	// MultipartFilename contains the multipart data from field FILENAME
+	MultipartFilename = variables.MultipartFilename
+	// MultipartName contains the multipart data from field NAME.
+	MultipartName = variables.MultipartName
+	// MatchedVarsNames is similar to MATCHED_VAR_NAME except that it is
+	// a collection of all matches for the current operator check.
+	MatchedVarsNames = variables.MatchedVarsNames
+	// MatchedVars is similar to MATCHED_VAR except that it is a collection
+	// of all matches for the current operator check
+	MatchedVars = variables.MatchedVars
+	// Files contains a collection of original file names
+	// (as they were called on the remote user’s filesys- tem).
+	// Available only on inspected multipart/form-data requests.
+	Files = variables.Files
+	// RequestCookies is a collection of all of request cookies (values only
+	RequestCookies = variables.RequestCookies
+	// RequestHeaders can be used as either a collection of all of the request
+	// headers or can be used to inspect selected headers
+	RequestHeaders = variables.RequestHeaders
+	// ResponseHeaders can be used as either a collection of all of the response
+	// headers or can be used to inspect selected headers
+	ResponseHeaders = variables.ResponseHeaders
+	// Geo contains the location information of the client
+	Geo = variables.Geo
+	// RequestCookiesNames contains the names of the request cookies
+	RequestCookiesNames = variables.RequestCookiesNames
+	// FilesTmpNames contains the names of the uploaded temporal files
+	FilesTmpNames = variables.FilesTmpNames
+	// ArgsNames contains the names of the arguments (POST and GET)
+	ArgsNames = variables.ArgsNames
+	// ArgsGetNames contains the names of the GET arguments
+	ArgsGetNames = variables.ArgsGetNames
+	// ArgsPostNames contains the names of the POST arguments
+	ArgsPostNames = variables.ArgsPostNames
+	// TX contains transaction specific variables created with setvar
+	TX = variables.TX
+	// Rule contains rule metadata
+	Rule = variables.Rule
+	// JSON does not provide any data, might be removed
+	JSON = variables.JSON
+	// Env contains the process environment variables
+	Env = variables.Env
+	// UrlencodedError equals 1 if we failed to parse de URL
+	// It applies for URL query part and urlencoded post body
+	UrlencodedError = variables.UrlencodedError
+	// ResponseArgs contains the response parsed arguments
+	ResponseArgs = variables.ResponseArgs
+	// ResponseXML contains the response parsed XML
+	ResponseXML = variables.ResponseXML
+	// RequestXML contains the request parsed XML
+	RequestXML = variables.RequestXML
+	// XML is a pointer to ResponseXML
+	XML = variables.XML
+	// MultipartPartHeaders contains the multipart headers
+	MultipartPartHeaders = variables.MultipartPartHeaders
+	// ResBodyError is 1 if the response body processor failed
+	ResBodyError = variables.ResBodyError
+	// ResBodyErrorMsg contains the error message if the response body processor failed
+	ResBodyErrorMsg = variables.ResBodyErrorMsg
+	// ResBodyProcessorError is 1 if the response body processor failed
+	ResBodyProcessorError = variables.ResBodyProcessorError
+	// ResBodyProcessorErrorMsg contains the error message if the response body processor failed
+	ResBodyProcessorErrorMsg = variables.ResBodyProcessorErrorMsg
+	// MultipartStrictError will be set to 1 when there is an error parsing multipart
+	MultipartStrictError = variables.MultipartStrictError
+	// Time holds a formatted string representing the time (hour:minute:second).
+	Time = variables.Time
+	// TimeDay holds the current day of the month (1-31)
+	TimeDay = variables.TimeDay
+	// TimeEpoch holds the time in seconds since 1970
+	TimeEpoch = variables.TimeEpoch
+	// TimeHour holds the current hour of the day (0-23)
+	TimeHour = variables.TimeHour
+	// TimeMin holds the current minute of the hour (0-59)
+	TimeMin = variables.TimeMin
+	// TimeMon holds the current month of the year (0-11)
+	TimeMon = variables.TimeMon
+	// TimeSec holds the current second of the minute (0-59)
+	TimeSec = variables.TimeSec
+	// TimeWday holds the current weekday value (1–7), where Monday is 1
+	TimeWday = variables.TimeWday
+	// TimeYear the current four-digit year value
+	TimeYear = variables.TimeYear
+	// URIParseError is set to 1 when the request URI could not be parsed
+	URIParseError = variables.URIParseError
+	// ArgumentsLimitReached is set to 1 when arguments were dropped due to SecArgumentsLimit
+	ArgumentsLimitReached = variables.ArgumentsLimitReached
+)
+
+// Parse returns the byte interpretation
+// of a variable from a string
+// Returns error if there is no representation

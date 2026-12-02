@@ -1,0 +1,51 @@
+{
+  "id": "GHSA-vcv2-r9jh-99m5",
+  "summary": "The first patch fixed CWE-78 in non-MCP files and only in agentic_flow_agent_info in http-sse.ts. All other MCP server and tool sinks were untouched; the second patch converts them to execFileSync with argv arrays and shell:false. The pretrain.ts depth change is hardening only (depth is already checked as a number), and list.ts and parallel.ts run fixed commands, so none of these is counted as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "src/mcp/standalone-stdio.ts, agentic_flow_agent tool execute(): still builds `npx --yes agentic-flow --agent \"${agent}\" --task \"${task}\" ...` (plus model, agentsDir and similar) and passes it to execSync; the first patch did not touch this file",
+      "bypass": "MCP tool call with task = `x\"; touch /tmp/INJECTED; id > /tmp/rce.txt; echo \"` (or the same breakout in agent, model or agentsDir) closes the double quote, and /bin/sh runs the injected commands as the MCP server user",
+      "fixed_by": "standalone-stdio.ts agentic_flow_agent now builds an args array (['--yes','agentic-flow','--agent',agent,'--task',task,...]) and calls execFileSync('npx', args, {shell:false})"
+    },
+    {
+      "check": "src/mcp/standalone-stdio.ts, other tools: agentic_flow_create_agent (name/description/systemPrompt/category/tools), agentic_flow_agent_info (name), agentic_flow_optimize_model (agent/task), agentic_flow_list_all_agents, agent_booster_edit_file / batch_edit / parse_markdown (language put unquoted into the command), and the agentdb reflexion store/retrieve/critique-summary tools (task, critique, input, output, sessionId)",
+      "bypass": "A double-quote breakout, or for the unquoted language/sessionId values just `;` or `$(...)`, in any of these tool parameters reaches execSync with shell parsing and runs arbitrary commands",
+      "fixed_by": "Every call site in standalone-stdio.ts is rewritten to execFileSync('npx', [...argv], NPX_EXEC_OPTS {shell:false}), and the execSync import is removed"
+    },
+    {
+      "check": "src/mcp/fastmcp/servers/http-sse.ts, agentic_flow_agent and agentic_flow_optimize_model: the first patch fixed only agentic_flow_agent_info in this file and left execSync with interpolated agent/task/model/agentsDir",
+      "bypass": "Over the unauthenticated HTTP/SSE transport on port 8080, an agentic_flow_agent or agentic_flow_optimize_model call with a quote-breaking task, or with an unquoted agent such as `coder;id>/tmp/x;`, leads to command execution",
+      "fixed_by": "http-sse.ts builds argv arrays for these tools and calls execFileSync('npx', args, {shell:false}); the execSync import is removed"
+    },
+    {
+      "check": "src/mcp/fastmcp/servers/claude-flow-sdk.ts: memory_store, memory_retrieve, memory_search, swarm_init, agent_spawn and task_orchestrate interpolate key/value/namespace/pattern/type/name/capabilities/task into an execSync string",
+      "bypass": "A quote-breakout payload in key, value, task or name, or `;cmd` in the unquoted type, runs arbitrary shell commands",
+      "fixed_by": "All of these tools now use execFileSync('npx', ['claude-flow@alpha', ...], {shell:false})"
+    },
+    {
+      "check": "src/mcp/fastmcp/servers/stdio-full.ts and http-streaming-updated.ts: the memory, swarm and agent tools, including the agent execution tool with `npx agentic-flow --agent \"${agent}\" --task \"${task}\"`, use execSync with interpolation",
+      "bypass": "An injected payload in agent, task, key, value, pattern, name or type breaks out of the shell string and runs commands; in http-streaming-updated.ts this is reachable over the network transport",
+      "fixed_by": "Both files switch every call to execFileSync with argv arrays and shell:false"
+    },
+    {
+      "check": "src/mcp/fastmcp/servers/poc-stdio.ts: memory_store and memory_retrieve interpolate key/value/namespace into execSync",
+      "bypass": "key = `a\"; id; echo \"` runs injected commands",
+      "fixed_by": "Converted to execFileSync('npx', [...], {shell:false})"
+    },
+    {
+      "check": "src/mcp/fastmcp/tools/agent/execute.ts executeAgentTool: `npx agentic-flow --agent \"${agent}\" --task \"${task}\"` is passed to execSync",
+      "bypass": "A quote-breakout in agent or task runs arbitrary commands",
+      "fixed_by": "Now uses execFileSync('npx', ['agentic-flow','--agent',agent,'--task',task,...], {shell:false})"
+    },
+    {
+      "check": "src/mcp/fastmcp/tools/swarm/orchestrate.ts taskOrchestrateTool: `npx claude-flow@alpha task orchestrate \"${task}\" ...` is passed to execSync",
+      "bypass": "task = `x\"; touch /tmp/pwn; echo \"` runs injected commands",
+      "fixed_by": "Rewritten to execFileSync('npx', ['claude-flow@alpha','task','orchestrate',task,...], {shell:false})"
+    },
+    {
+      "check": "No regression guard against reintroducing execSync in src/mcp",
+      "bypass": "A future edit could add an interpolated execSync sink to an MCP tool again without anything catching it",
+      "fixed_by": "Adds tests/security/cwe-78-mcp-execsync.test.ts, which scans src/mcp/**/*.ts for execSync( calls (pretrain.ts is exempt and must not use template interpolation), plus a test that the PoC payload is inert as an argv element"
+    }
+  ]
+}

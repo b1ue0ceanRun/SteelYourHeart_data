@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-9fjp-q3c4-6w3j",
+  "summary": "The first patch checks depth only in DatabaseController.validateQuery. By then, RestQuery's transform pipeline and DatabaseController.find's relation reduction have already walked the full nested where clause with no limit. The second patch checks depth before that pipeline starts.",
+  "bypass_reasons": [
+    {
+      "check": "src/RestQuery.js, _UnsafeRestQuery.prototype.execute and buildRestWhere: there is no depth check before the where clause is processed. The first patch's queryDepth check lives only in src/Controllers/DatabaseController.js validateQuery, which find/update/destroy call late, after the REST-layer transforms and after reduceRelationKeys/reduceInRelation/addPointerPermissions.",
+      "bypass": "An unauthenticated (non-master) client sends a GET/find to /classes/<Class> with a `where` clause made of deeply nested `$or`/`$and`/`$nor` arrays. The queryDepth limit is set. execute() runs buildRestWhere (replaceSelect, replaceDontSelect, replaceInQuery, replaceNotInQuery, replaceEquality and similar), and DatabaseController.find runs reduceInRelation and related steps. All of these walk the whole nested structure without a depth limit, before validateQuery's guard can fire. The server hangs or becomes unresponsive (DoS), so the first patch's queryDepth limit is defeated.",
+      "fixed_by": "src/RestQuery.js: adds _UnsafeRestQuery.prototype.validateQueryDepth and calls it as the first step of execute(), before buildRestWhere. For non-master, non-maintenance requests with requestComplexity.queryDepth set (not -1), it walks restWhere through $or/$and/$nor arrays. It throws INVALID_QUERY once nesting is deeper than queryDepth, so deep queries are rejected before any transform runs."
+    }
+  ]
+}

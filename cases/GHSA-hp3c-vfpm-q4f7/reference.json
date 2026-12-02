@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-hp3c-vfpm-q4f7",
+  "summary": "The first patch escaped identifiers only in the MSSQL GenericFunctions and the MySQL v2 and Postgres v2 nodes. The Snowflake and legacy MySQL v1 nodes still put table, column and update-key names directly into SQL. The second patch fixes both.",
+  "bypass_reasons": [
+    {
+      "check": "packages/nodes-base/nodes/Snowflake/Snowflake.node.ts, execute() insert and update operations: no identifier escaping (the first patch never touched the Snowflake node). Insert builds `INSERT INTO ${table}(${columns.join(',')})`; update builds `UPDATE ${table} SET ${column} = ? ... WHERE ${updateKey} = ?`.",
+      "bypass": "A workflow passes user-controlled input (e.g. from a form or webhook) via an expression into the Snowflake node's table, columns or updateKey parameter. A crafted value such as `t; DROP TABLE x --` or `col = 1 OR 1=1 --` is pasted into the INSERT/UPDATE statement and runs arbitrary SQL on the Snowflake database (data theft, modification or deletion).",
+      "fixed_by": "Snowflake.node.ts insert/update in the second patch: identifiers are bound with IDENTIFIER(?) placeholders instead of being pasted into the SQL. Insert becomes `INSERT INTO IDENTIFIER(?)(IDENTIFIER(?),...) VALUES (?,...)` with the table and columns put first in the bind list. Update becomes `UPDATE IDENTIFIER(?) SET IDENTIFIER(?) = ?,... WHERE IDENTIFIER(?) = ?` with the table, each column/value pair, and the updateKey and its value all bound."
+    },
+    {
+      "check": "packages/nodes-base/nodes/MySql/v1/MySqlV1.node.ts, execute() insert and update operations: the first patch added escapeSqlIdentifier only to MySQL v2. v1 still builds `INSERT ... INTO ${table}(${columnString})` and `UPDATE ${table} SET ${column} = ? ... WHERE ${updateKey} = ?` from raw parameters.",
+      "bypass": "A workflow using the legacy MySQL v1 node (typeVersion 1) passes user-controlled table, columns or updateKey values through expressions. Unescaped identifiers containing SQL syntax inject into the INSERT/UPDATE statement and run arbitrary SQL on the MySQL database, unaffected by the v2 escaping.",
+      "fixed_by": "MySqlV1.node.ts in the second patch imports escapeSqlIdentifier from ../v2/helpers/utils. Insert now uses `INTO ${escapeSqlIdentifier(table)}(${columns.map(escapeSqlIdentifier).join(',')})`. Update escapes the table, every SET column and the WHERE updateKey with escapeSqlIdentifier (backtick quoting)."
+    }
+  ]
+}

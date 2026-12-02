@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-qrwv-895c-pv4v",
+  "summary": "The first patch added password/regverify authentication to register_site but kept a fallback that skips it for older or unspecified dashboard versions. The attacker controls that condition, and the second patch removes the fallback.",
+  "bypass_reasons": [
+    {
+      "check": "class/class-mainwp-connect.php, MainWP_Connect::is_verified_register() (called from register_site()). It returns true with no credential when regverify is empty, is_never_verify_register($user_name) is true, and $_POST['mainwpver'] is empty or below 5.3.",
+      "bypass": "On a site where MainWP Child is installed but not yet connected (no mainwp_child_pubkey, no unique security ID), an unauthenticated attacker POSTs a register request with user=<existing admin login> and pubkey=<attacker key>, and leaves out userpwd, regverify and mainwpver. The admin has no saved mainwp_child_user_verified_registers, so is_never_verify_register() is true, and a missing mainwpver counts as 'older than 5.3'. is_verified_register() therefore returns true. register_site() then calls login(), which runs wp_set_current_user/wp_set_auth_cookie for the admin, and saves the attacker's public key. Result: an admin session and full control of the site.",
+      "fixed_by": "Second patch, class/class-mainwp-connect.php, MainWP_Connect::is_verified_register(): the fallback is replaced. If regverify is empty and the dashboard version is missing or below 5.3, the function errors with REG_ERROR10 and returns false. is_never_verify_register() is removed, so a valid userpwd or a valid regverify token is now always required."
+    }
+  ]
+}

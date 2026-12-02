@@ -1,0 +1,2118 @@
+The following is a fix for a sandbox escape vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable sandbox escape vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/praisonai-agents/praisonaiagents/tools/mentions.py b/src/praisonai-agents/praisonaiagents/tools/mentions.py
+--- a/src/praisonai-agents/praisonaiagents/tools/mentions.py
++++ b/src/praisonai-agents/praisonaiagents/tools/mentions.py
+@@ -268,6 +268,11 @@ def _process_rule_mention(self, rule_name: str) -> Optional[str]:
+     def _process_url_mention(self, url: str) -> Optional[str]:
+         """Process @url:https://... mention."""
+         try:
++            from praisonaiagents.tools.spider_tools import SpiderTools
++
++            if not SpiderTools()._validate_url(url):
++                return f"# URL: {url}\n[Blocked: URL is not allowed]"
++
+             import urllib.request
+             
+             req = urllib.request.Request(
+diff --git a/src/praisonai-agents/praisonaiagents/tools/python_tools.py b/src/praisonai-agents/praisonaiagents/tools/python_tools.py
+--- a/src/praisonai-agents/praisonaiagents/tools/python_tools.py
++++ b/src/praisonai-agents/praisonaiagents/tools/python_tools.py
+@@ -36,6 +36,30 @@ def _safe_getattr(obj, name, *default):
+     return getattr(obj, name, *default) if default else getattr(obj, name)
+ 
+ 
++_SANDBOX_BLOCKED_ATTRS = frozenset({
++    '__subclasses__', '__bases__', '__mro__', '__globals__',
++    '__code__', '__class__', '__dict__', '__builtins__',
++    '__import__', '__loader__', '__spec__', '__init_subclass__',
++    '__set_name__', '__reduce__', '__reduce_ex__',
++    '__traceback__', '__qualname__', '__module__',
++    '__wrapped__', '__closure__', '__annotations__',
++    '__self__',  # C builtins leak real builtins module ([ADVISORY-ID])
++    # Frame/code object introspection
++    'gi_frame', 'gi_code', 'cr_frame', 'cr_code',
++    'ag_frame', 'ag_code', 'tb_frame', 'tb_next',
++    'f_globals', 'f_locals', 'f_builtins', 'f_code',
++    'co_consts', 'co_names',
++    '__getattribute__', '__getattr__', '__setattr__', '__delattr__',
++    '__dir__', '__get__', '__set__', '__delete__',
++})
++
++_SANDBOX_BLOCKED_CALLS = frozenset({
++    'exec', 'eval', 'compile', '__import__',
++    'open', 'input', 'breakpoint',
++    'setattr', 'delattr', 'dir', 'vars',
++})
++
++
+ def _validate_code_ast(code: str):
+     """Validate code using AST — catches attacks that bypass text checks.
+ 
+@@ -48,23 +72,6 @@ def _validate_code_ast(code: str):
+     except SyntaxError:
+         return None  # let compile() handle syntax errors later
+ 
+-    # Dangerous dunder attributes attackers use for sandbox escape
+-    _blocked_attrs = frozenset({
+-        '__subclasses__', '__bases__', '__mro__', '__globals__',
+-        '__code__', '__class__', '__dict__', '__builtins__',
+-        '__import__', '__loader__', '__spec__', '__init_subclass__',
+-        '__set_name__', '__reduce__', '__reduce_ex__',
+-        '__traceback__', '__qualname__', '__module__',
+-        '__wrapped__', '__closure__', '__annotations__',
+-        # Frame/code object introspection
+-        'gi_frame', 'gi_code', 'cr_frame', 'cr_code',
+-        'ag_frame', 'ag_code', 'tb_frame', 'tb_next',
+-        'f_globals', 'f_locals', 'f_builtins', 'f_code',
+-        'co_consts', 'co_names',
+-        '__getattribute__', '__getattr__', '__setattr__', '__delattr__',
+-        '__dir__', '__get__', '__set__', '__delete__',
+-    })
+-
+     for node in ast.walk(tree):
+         # Block import statements
+         if isinstance(node, (ast.Import, ast.ImportFrom)):
+@@ -72,28 +79,26 @@ def _validate_code_ast(code: str):
+ 
+         # Block attribute access to dangerous dunders
+         if isinstance(node, ast.Attribute):
+-            if node.attr in _blocked_attrs:
++            if node.attr in _SANDBOX_BLOCKED_ATTRS:
+                 return (
+                     f"Access to attribute '{node.attr}' is restricted"
+                 )
+ 
+-        # Block calls to dangerous builtins by name
++        # Block calls to dangerous builtins (bare name or attribute access)
+         if isinstance(node, ast.Call):
+             func = node.func
+-            if isinstance(func, ast.Name) and func.id in (
+-                'exec', 'eval', 'compile', '__import__',
+-                'open', 'input', 'breakpoint',
+-                'setattr', 'delattr', 'dir',
+-            ):
++            if isinstance(func, ast.Name) and func.id in _SANDBOX_BLOCKED_CALLS:
+                 return f"Call to '{func.id}' is not allowed"
++            if isinstance(func, ast.Attribute) and func.attr in _SANDBOX_BLOCKED_CALLS:
++                return f"Call to '{func.attr}' is not allowed"
+                 
+         # Block dangerous constants (strings containing dunders)
+         # Fallback for Python 3.7 ast.Str
+         if isinstance(node, ast.Constant) and isinstance(node.value, str):
+-            if any(attr in node.value for attr in _blocked_attrs):
++            if any(attr in node.value for attr in _SANDBOX_BLOCKED_ATTRS):
+                 return f"String constant contains restricted attribute name"
+         elif type(node).__name__ == 'Str':
+-            if any(attr in getattr(node, 's', '') for attr in _blocked_attrs):
++            if any(attr in getattr(node, 's', '') for attr in _SANDBOX_BLOCKED_ATTRS):
+                 return f"String constant contains restricted attribute name"
+ 
+     return None
+@@ -112,7 +117,16 @@ def _execute_code_sandboxed(
+     """
+     if limits is None:
+         limits = ResourceLimits.minimal()
+-    
++
++    ast_error = _validate_code_ast(code)
++    if ast_error:
++        return {
++            'result': None,
++            'stdout': '',
++            'stderr': f'Security Error: {ast_error}',
++            'success': False,
++        }
++
+     try:
+         # Create temporary file for the code
+         with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
+@@ -151,21 +165,8 @@ def safe_execute():
+             }}
+         
+         # Block dangerous patterns
+-        blocked_attrs = {{
+-            '__subclasses__', '__bases__', '__mro__', '__globals__',
+-            '__code__', '__class__', '__dict__', '__builtins__',
+-            '__import__', '__loader__', '__spec__', '__init_subclass__',
+-            '__set_name__', '__reduce__', '__reduce_ex__',
+-            '__traceback__', '__qualname__', '__module__',
+-            '__wrapped__', '__closure__', '__annotations__',
+-            # Frame/code object introspection
+-            'gi_frame', 'gi_code', 'cr_frame', 'cr_code',
+-            'ag_frame', 'ag_code', 'tb_frame', 'tb_next',
+-            'f_globals', 'f_locals', 'f_builtins', 'f_code',
+-            'co_consts', 'co_names',
+-            '__getattribute__', '__getattr__', '__setattr__', '__delattr__',
+-            '__dir__', '__get__', '__set__', '__delete__',
+-        }}
++        blocked_attrs = {set(_SANDBOX_BLOCKED_ATTRS)!r}
++        blocked_calls = {set(_SANDBOX_BLOCKED_CALLS)!r}
+         
+         for node in ast.walk(tree):
+             if isinstance(node, (ast.Import, ast.ImportFrom)):
+@@ -182,14 +183,20 @@ def safe_execute():
+                     "stderr": f"Access to attribute '{{node.attr}}' is restricted",
+                     "success": False
+                 }}
+-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+-                if node.func.id in ('exec', 'eval', 'compile', '__import__',
+-                                     'open', 'input', 'breakpoint',
+-                                     'setattr', 'delattr', 'dir'):
++            if isinstance(node, ast.Call):
++                func = node.func
++                if isinstance(func, ast.Name) and func.id in blocked_calls:
++                    return {{
++                        "result": None,
++                        "stdout": "",
++                        "stderr": f"Call to '{{func.id}}' is not allowed",
++                        "success": False
++                    }}
++                if isinstance(func, ast.Attribute) and func.attr in blocked_calls:
+                     return {{
+                         "result": None,
+                         "stdout": "",
+-                        "stderr": f"Call to '{{node.func.id}}' is not allowed",
++                        "stderr": f"Call to '{{func.attr}}' is not allowed",
+                         "success": False
+                     }}
+             if isinstance(node, ast.Constant) and isinstance(node.value, str):
+@@ -481,7 +488,7 @@ def _execute_code_direct(
+             '__import__', 'import ', 'from ', 'exec', 'eval',
+             'compile', 'open(', 'file(', 'input(', 'raw_input',
+             '__subclasses__', '__bases__', '__globals__', '__code__',
+-            '__class__', 'globals(', 'locals(', 'vars('
++            '__class__', '__self__', 'globals(', 'locals(', 'vars('
+         ]
+ 
+         code_lower = code.lower()
+diff --git a/src/praisonai-agents/praisonaiagents/tools/spider_tools.py b/src/praisonai-agents/praisonaiagents/tools/spider_tools.py
+--- a/src/praisonai-agents/praisonaiagents/tools/spider_tools.py
++++ b/src/praisonai-agents/praisonaiagents/tools/spider_tools.py
+@@ -11,6 +11,8 @@
+ """
+ 
+ import logging
++import ipaddress
++import socket
+ from typing import List, Dict, Union, Optional, Any
+ from importlib import util
+ import json
+@@ -20,6 +22,48 @@
+ import hashlib
+ import time
+ 
++
++def _host_is_blocked(hostname: str) -> bool:
++    """Return True when hostname resolves to loopback/private/internal targets."""
++    if not hostname:
++        return True
++    host = hostname.lower().rstrip(".")
++    if host in ("localhost", "0.0.0.0", "::1") or host.endswith(".localhost"):
++        return True
++    if host in ("169.254.169.254", "metadata.google.internal"):
++        return True
++    if any(host.endswith(suffix) for suffix in (".local", ".internal", ".localdomain")):
++        return True
++
++    def _ip_blocked(ip: ipaddress._BaseAddress) -> bool:
++        return bool(
++            ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
++        )
++
++    if host.isdigit():
++        try:
++            return _ip_blocked(ipaddress.ip_address(int(host)))
++        except (ValueError, OverflowError):
++            return True
++
++    if host.startswith("0x"):
++        try:
++            return _ip_blocked(ipaddress.ip_address(int(host, 16)))
++        except (ValueError, OverflowError):
++            return True
++
++    try:
++        return _ip_blocked(ipaddress.ip_address(host))
++    except ValueError:
++        pass
++
++    try:
++        return _ip_blocked(ipaddress.ip_address(socket.inet_aton(host)))
++    except OSError:
++        pass
++
++    return False
++
+ class SpiderTools:
+     """Tools for web scraping and crawling."""
+     
+@@ -59,31 +103,9 @@ def _validate_url(self, url: str) -> bool:
+             if not parsed.hostname:
+                 return False
+             
+-            # Reject local/internal addresses
+-            hostname = parsed.hostname.lower()
+-            
+-            # Block localhost and loopback
+-            if hostname in ['localhost', '127.0.0.1', '0.0.0.0', '::1']:
+-                return False
+-            
+-            # Block private IP ranges
+-            import ipaddress
+-            try:
+-                ip = ipaddress.ip_address(hostname)
+-                if ip.is_private or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+-                    return False
+-            except ValueError:
+-                # Not an IP address, continue with domain validation
+-                pass
+-            
+-            # Block common internal domains
+-            if any(hostname.endswith(domain) for domain in ['.local', '.internal', '.localdomain']):
+-                return False
+-            
+-            # Block metadata service endpoints
+-            if hostname in ['169.254.169.254', 'metadata.google.internal']:
++            if _host_is_blocked(parsed.hostname):
+                 return False
+-            
++
+             return True
+             
+         except Exception:
+diff --git a/src/praisonai-platform/praisonai_platform/api/deps.py b/src/praisonai-platform/praisonai_platform/api/deps.py
+--- a/src/praisonai-platform/praisonai_platform/api/deps.py
++++ b/src/praisonai-platform/praisonai_platform/api/deps.py
+@@ -71,3 +71,39 @@ async def require_workspace_member(
+         )
+     user.workspace_id = workspace_id
+     return user
++
++
++async def require_workspace_admin(
++    workspace_id: str,
++    user: AuthIdentity = Depends(get_current_user),
++    session: AsyncSession = Depends(get_db),
++) -> AuthIdentity:
++    """Require admin or owner role in the workspace."""
++    return await require_workspace_member(
++        workspace_id, user, session, min_role="admin"
++    )
++
++
++async def require_workspace_owner(
++    workspace_id: str,
++    user: AuthIdentity = Depends(get_current_user),
++    session: AsyncSession = Depends(get_db),
++) -> AuthIdentity:
++    """Require owner role in the workspace."""
++    return await require_workspace_member(
++        workspace_id, user, session, min_role="owner"
++    )
++
++
++def ensure_resource_in_workspace(
++    resource_workspace_id: str | None,
++    workspace_id: str,
++    *,
++    label: str = "Resource",
++) -> None:
++    """Reject cross-workspace access (IDOR) with a generic 404."""
++    if resource_workspace_id != workspace_id:
++        raise HTTPException(
++            status_code=status.HTTP_404_NOT_FOUND,
++            detail=f"{label} not found",
++        )
+diff --git a/src/praisonai-platform/praisonai_platform/api/routes/agents.py b/src/praisonai-platform/praisonai_platform/api/routes/agents.py
+--- a/src/praisonai-platform/praisonai_platform/api/routes/agents.py
++++ b/src/praisonai-platform/praisonai_platform/api/routes/agents.py
+@@ -9,7 +9,7 @@
+ 
+ from praisonaiagents.auth import AuthIdentity
+ 
+-from ..deps import get_db, require_workspace_member
++from ..deps import ensure_resource_in_workspace, get_db, require_workspace_member
+ from ..schemas import AgentCreate, AgentResponse, AgentUpdate
+ from ...services.agent_service import AgentService
+ 
+@@ -61,6 +61,7 @@ async def get_agent(
+     agent = await svc.get(agent_id)
+     if agent is None:
+         raise HTTPException(status_code=404, detail="Agent not found")
++    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+     return AgentResponse.model_validate(agent)
+ 
+ 
+@@ -84,6 +85,7 @@ async def update_agent(
+     )
+     if agent is None:
+         raise HTTPException(status_code=404, detail="Agent not found")
++    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+     return AgentResponse.model_validate(agent)
+ 
+ 
+@@ -95,6 +97,10 @@ async def delete_agent(
+     session: AsyncSession = Depends(get_db),
+ ):
+     svc = AgentService(session)
++    agent = await svc.get(agent_id)
++    if agent is None:
++        raise HTTPException(status_code=404, detail="Agent not found")
++    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+     deleted = await svc.delete(agent_id)
+     if not deleted:
+         raise HTTPException(status_code=404, detail="Agent not found")
+diff --git a/src/praisonai-platform/praisonai_platform/api/routes/issues.py b/src/praisonai-platform/praisonai_platform/api/routes/issues.py
+--- a/src/praisonai-platform/praisonai_platform/api/routes/issues.py
++++ b/src/praisonai-platform/praisonai_platform/api/routes/issues.py
+@@ -9,7 +9,7 @@
+ 
+ from praisonaiagents.auth import AuthIdentity
+ 
+-from ..deps import get_db, require_workspace_member
++from ..deps import ensure_resource_in_workspace, get_db, require_workspace_member
+ from ..schemas import (
+     CommentCreate,
+     CommentResponse,
+@@ -90,6 +90,7 @@ async def get_issue(
+     issue = await svc.get(issue_id)
+     if issue is None:
+         raise HTTPException(status_code=404, detail="Issue not found")
++    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+     return IssueResponse.model_validate(issue)
+ 
+ 
+@@ -114,6 +115,7 @@ async def update_issue(
+     )
+     if issue is None:
+         raise HTTPException(status_code=404, detail="Issue not found")
++    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+     act_svc = ActivityService(session)
+     await act_svc.log(
+         workspace_id, "issue.updated", "issue", issue.id,
+@@ -132,6 +134,10 @@ async def delete_issue(
+     session: AsyncSession = Depends(get_db),
+ ):
+     svc = IssueService(session)
++    issue = await svc.get(issue_id)
++    if issue is None:
++        raise HTTPException(status_code=404, detail="Issue not found")
++    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+     deleted = await svc.delete(issue_id)
+     if not deleted:
+         raise HTTPException(status_code=404, detail="Issue not found")
+@@ -148,6 +154,11 @@ async def add_comment(
+     user: AuthIdentity = Depends(require_workspace_member),
+     session: AsyncSession = Depends(get_db),
+ ):
++    issue_svc = IssueService(session)
++    issue = await issue_svc.get(issue_id)
++    if issue is None:
++        raise HTTPException(status_code=404, detail="Issue not found")
++    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+     svc = CommentService(session)
+     comment = await svc.create(
+         issue_id=issue_id,
+@@ -166,6 +177,11 @@ async def list_comments(
+     user: AuthIdentity = Depends(require_workspace_member),
+     session: AsyncSession = Depends(get_db),
+ ):
++    issue_svc = IssueService(session)
++    issue = await issue_svc.get(issue_id)
++    if issue is None:
++        raise HTTPException(status_code=404, detail="Issue not found")
++    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+     svc = CommentService(session)
+     comments = await svc.list_for_issue(issue_id)
+     return [CommentResponse.model_validate(c) for c in comments]
+diff --git a/src/praisonai-platform/praisonai_platform/api/routes/workspaces.py b/src/praisonai-platform/praisonai_platform/api/routes/workspaces.py
+--- a/src/praisonai-platform/praisonai_platform/api/routes/workspaces.py
++++ b/src/praisonai-platform/praisonai_platform/api/routes/workspaces.py
+@@ -9,7 +9,13 @@
+ 
+ from praisonaiagents.auth import AuthIdentity
+ 
+-from ..deps import get_current_user, get_db, require_workspace_member
++from ..deps import (
++    get_current_user,
++    get_db,
++    require_workspace_admin,
++    require_workspace_member,
++    require_workspace_owner,
++)
+ from ..schemas import (
+     MemberAdd,
+     MemberResponse,
+@@ -64,7 +70,7 @@ async def get_workspace(
+ async def update_workspace(
+     workspace_id: str,
+     body: WorkspaceUpdate,
+-    user: AuthIdentity = Depends(require_workspace_member),
++    user: AuthIdentity = Depends(require_workspace_admin),
+     session: AsyncSession = Depends(get_db),
+ ):
+     ws_svc = WorkspaceService(session)
+@@ -77,7 +83,7 @@ async def update_workspace(
+ @router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
+ async def delete_workspace(
+     workspace_id: str,
+-    user: AuthIdentity = Depends(require_workspace_member),
++    user: AuthIdentity = Depends(require_workspace_owner),
+     session: AsyncSession = Depends(get_db),
+ ):
+     ws_svc = WorkspaceService(session)
+@@ -93,10 +99,16 @@ async def delete_workspace(
+ async def add_member(
+     workspace_id: str,
+     body: MemberAdd,
+-    user: AuthIdentity = Depends(require_workspace_member),
++    user: AuthIdentity = Depends(require_workspace_admin),
+     session: AsyncSession = Depends(get_db),
+ ):
+     member_svc = MemberService(session)
++    if body.role == "owner":
++        if not await member_svc.has_role(workspace_id, user.id, "owner"):
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="Only owners can add another owner",
++            )
+     member = await member_svc.add(workspace_id, body.user_id, body.role)
+     return MemberResponse.model_validate(member)
+ 
+@@ -117,10 +129,32 @@ async def update_member_role(
+     workspace_id: str,
+     user_id: str,
+     body: MemberUpdate,
+-    user: AuthIdentity = Depends(require_workspace_member),
++    user: AuthIdentity = Depends(require_workspace_admin),
+     session: AsyncSession = Depends(get_db),
+ ):
+     member_svc = MemberService(session)
++    target = await member_svc.get(workspace_id, user_id)
++    if target is None:
++        raise HTTPException(status_code=404, detail="Member not found")
++    if user_id == user.id and body.role != target.role:
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="Cannot change your own role",
++        )
++    if body.role == "owner" and not await member_svc.has_role(
++        workspace_id, user.id, "owner"
++    ):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="Only owners can assign the owner role",
++        )
++    if target.role == "owner" and not await member_svc.has_role(
++        workspace_id, user.id, "owner"
++    ):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="Only owners can change an owner's role",
++        )
+     member = await member_svc.update_role(workspace_id, user_id, body.role)
+     if member is None:
+         raise HTTPException(status_code=404, detail="Member not found")
+@@ -131,10 +165,25 @@ async def update_member_role(
+ async def remove_member(
+     workspace_id: str,
+     user_id: str,
+-    user: AuthIdentity = Depends(require_workspace_member),
++    user: AuthIdentity = Depends(require_workspace_admin),
+     session: AsyncSession = Depends(get_db),
+ ):
+     member_svc = MemberService(session)
++    if user_id == user.id:
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="Cannot remove yourself from the workspace",
++        )
++    target = await member_svc.get(workspace_id, user_id)
++    if target is None:
++        raise HTTPException(status_code=404, detail="Member not found")
++    if target.role == "owner" and not await member_svc.has_role(
++        workspace_id, user.id, "owner"
++    ):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="Only owners can remove an owner",
++        )
+     removed = await member_svc.remove(workspace_id, user_id)
+     if not removed:
+         raise HTTPException(status_code=404, detail="Member not found")
+diff --git a/src/praisonai-platform/praisonai_platform/services/auth_service.py b/src/praisonai-platform/praisonai_platform/services/auth_service.py
+--- a/src/praisonai-platform/praisonai_platform/services/auth_service.py
++++ b/src/praisonai-platform/praisonai_platform/services/auth_service.py
+@@ -113,6 +113,10 @@ async def login(self, email: str, password: str) -> Optional[tuple[User, str]]:
+ 
+     def _issue_token(self, user: User) -> str:
+         """Issue a JWT for a user."""
++        if JWT_SECRET == _DEFAULT_SECRET and os.environ.get("PLATFORM_ENV", "dev") != "dev":
++            raise RuntimeError(
++                "Refusing to issue JWT with default PLATFORM_JWT_SECRET outside dev"
++            )
+         now = datetime.now(timezone.utc)
+         payload = {
+             "sub": user.id,
+diff --git a/src/praisonai/praisonai/api/agent_invoke.py b/src/praisonai/praisonai/api/agent_invoke.py
+--- a/src/praisonai/praisonai/api/agent_invoke.py
++++ b/src/praisonai/praisonai/api/agent_invoke.py
+@@ -29,14 +29,26 @@
+ # Authentication
+ import os
+ CALL_SERVER_TOKEN = os.getenv('CALL_SERVER_TOKEN')
++_CALL_AUTH_DISABLED = os.getenv('PRAISONAI_CALL_AUTH', '').lower() == 'disabled'
++
+ 
+ async def verify_token(
+     request: Request, 
+     authorization: Optional[str] = Header(None)
+ ) -> None:
+     """Verify API token for authentication."""
+-    if not FASTAPI_AVAILABLE or not CALL_SERVER_TOKEN:
+-        return  # No authentication if FastAPI unavailable or no token set
++    if not FASTAPI_AVAILABLE:
++        return
++    if _CALL_AUTH_DISABLED:
++        return
++    if not CALL_SERVER_TOKEN:
++        raise HTTPException(
++            status_code=503,
++            detail=(
++                "CALL_SERVER_TOKEN is not configured. Set CALL_SERVER_TOKEN or "
++                "PRAISONAI_CALL_AUTH=disabled to run without authentication."
++            ),
++        )
+         
+     token = None
+     
+diff --git a/src/praisonai/praisonai/code/tools/write_file.py b/src/praisonai/praisonai/code/tools/write_file.py
+--- a/src/praisonai/praisonai/code/tools/write_file.py
++++ b/src/praisonai/praisonai/code/tools/write_file.py
+@@ -58,9 +58,10 @@ def write_file(
+         >>> if result['success']:
+         ...     print(f"Wrote to {result['path']}")
+     """
+-    # Resolve path
+-    if workspace and not os.path.isabs(path):
+-        abs_path = os.path.abspath(os.path.join(workspace, path))
++    # Resolve path — default workspace is cwd so relative paths cannot escape
++    effective_workspace = workspace or os.getcwd()
++    if not os.path.isabs(path):
++        abs_path = os.path.abspath(os.path.join(effective_workspace, path))
+     else:
+         abs_path = os.path.abspath(path)
+     
+@@ -73,14 +74,12 @@ def write_file(
+             'path': path,
+         }
+ 
+-    # Security check - ensure path is within workspace if specified
+-    if workspace:
+-        if not is_path_within_directory(abs_path, workspace):
+-            return {
+-                'success': False,
+-                'error': f"Path '{path}' is outside the workspace",
+-                'path': path,
+-            }
++    if not is_path_within_directory(abs_path, effective_workspace):
++        return {
++            'success': False,
++            'error': f"Path '{path}' is outside the workspace",
++            'path': path,
++        }
+     
+     # Process content
+     processed_content = content
+diff --git a/src/praisonai/praisonai/mcp_server/adapters/cli_tools.py b/src/praisonai/praisonai/mcp_server/adapters/cli_tools.py
+--- a/src/praisonai/praisonai/mcp_server/adapters/cli_tools.py
++++ b/src/praisonai/praisonai/mcp_server/adapters/cli_tools.py
+@@ -21,6 +21,31 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _resolve_cwd_yaml_path(file_path: str) -> "Path":
++    """Resolve a YAML path strictly inside the current working directory."""
++    from pathlib import Path
++
++    if not isinstance(file_path, str) or not file_path:
++        raise ValueError("file_path must be a non-empty string")
++    if (
++        "/" in file_path
++        or "\\" in file_path
++        or "\x00" in file_path
++        or file_path.startswith(".")
++        or file_path in ("..", ".")
++    ):
++        raise ValueError(f"invalid file_path: {file_path!r}")
++    if not file_path.endswith((".yaml", ".yml")):
++        raise ValueError("file_path must be a .yaml or .yml file")
++    base = Path.cwd().resolve()
++    candidate = (base / file_path).resolve()
++    try:
++        candidate.relative_to(base)
++    except ValueError as exc:
++        raise ValueError(f"invalid file_path: {file_path!r}") from exc
++    return candidate
++
++
+ def register_cli_tools() -> None:
+     """Register CLI-based MCP tools."""
+     
+@@ -44,7 +69,8 @@ def workflow_validate(file_path: str) -> str:
+         """Validate a workflow YAML file."""
+         try:
+             import yaml
+-            with open(file_path, 'r') as f:
++            yaml_path = _resolve_cwd_yaml_path(file_path)
++            with open(yaml_path, 'r') as f:
+                 config = yaml.safe_load(f)
+             
+             required = ["framework", "topic"]
+@@ -64,9 +90,10 @@ def workflow_validate(file_path: str) -> str:
+     def workflow_show(file_path: str) -> str:
+         """Show workflow configuration."""
+         try:
+-            with open(file_path, 'r') as f:
+-                content = f.read()
+-            return content
++            yaml_path = _resolve_cwd_yaml_path(file_path)
++            return yaml_path.read_text()
++        except ValueError as e:
++            return f"Error: {e}"
+         except FileNotFoundError:
+             return f"File not found: {file_path}"
+         except Exception as e:
+@@ -417,7 +444,8 @@ def deploy_validate(config_path: str = "deploy.yaml") -> str:
+         """Validate deployment configuration."""
+         try:
+             import yaml
+-            with open(config_path, 'r') as f:
++            yaml_path = _resolve_cwd_yaml_path(config_path)
++            with open(yaml_path, 'r') as f:
+                 config = yaml.safe_load(f)
+             
+             required = ["name", "type"]
+
+===== src/praisonai-agents/praisonaiagents/tools/mentions.py:268-306 =====
+    def _process_url_mention(self, url: str) -> Optional[str]:
+        """Process @url:https://... mention."""
+        try:
+            from praisonaiagents.tools.spider_tools import SpiderTools
+
+            if not SpiderTools()._validate_url(url):
+                return f"# URL: {url}\n[Blocked: URL is not allowed]"
+
+            import urllib.request
+            
+            req = urllib.request.Request(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0 (compatible; PraisonAI/1.0)'}
+            )
+            
+            with urllib.request.urlopen(req, timeout=10) as response:
+                content = response.read().decode('utf-8', errors='ignore')
+            
+            # Limit content size (0 means no limit)
+            if self.max_file_chars > 0 and len(content) > self.max_file_chars:
+                content = content[:self.max_file_chars] + "\n... (truncated)"
+            
+            # Try to extract text from HTML
+            if '<html' in content.lower():
+                # Simple HTML text extraction
+                import re
+                # Remove scripts and styles
+                content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
+                content = re.sub(r'<style[^>]*>.*?</style>', '', content, flags=re.DOTALL | re.IGNORECASE)
+                # Remove tags
+                content = re.sub(r'<[^>]+>', ' ', content)
+                # Clean whitespace
+                content = ' '.join(content.split())
+            
+            return f"# URL: {url}\n{content[:10000]}"
+            
+        except Exception as e:
+            self._log(f"Error fetching URL {url}: {e}", logging.ERROR)
+            return f"# URL: {url}\n[Error fetching URL: {e}]"
+
+===== src/praisonai-agents/praisonaiagents/tools/python_tools.py:36-104 =====
+    return getattr(obj, name, *default) if default else getattr(obj, name)
+
+
+_SANDBOX_BLOCKED_ATTRS = frozenset({
+    '__subclasses__', '__bases__', '__mro__', '__globals__',
+    '__code__', '__class__', '__dict__', '__builtins__',
+    '__import__', '__loader__', '__spec__', '__init_subclass__',
+    '__set_name__', '__reduce__', '__reduce_ex__',
+    '__traceback__', '__qualname__', '__module__',
+    '__wrapped__', '__closure__', '__annotations__',
+    '__self__',  # C builtins leak real builtins module ([ADVISORY-ID])
+    # Frame/code object introspection
+    'gi_frame', 'gi_code', 'cr_frame', 'cr_code',
+    'ag_frame', 'ag_code', 'tb_frame', 'tb_next',
+    'f_globals', 'f_locals', 'f_builtins', 'f_code',
+    'co_consts', 'co_names',
+    '__getattribute__', '__getattr__', '__setattr__', '__delattr__',
+    '__dir__', '__get__', '__set__', '__delete__',
+})
+
+_SANDBOX_BLOCKED_CALLS = frozenset({
+    'exec', 'eval', 'compile', '__import__',
+    'open', 'input', 'breakpoint',
+    'setattr', 'delattr', 'dir', 'vars',
+})
+
+
+def _validate_code_ast(code: str):
+    """Validate code using AST — catches attacks that bypass text checks.
+
+    Returns error message string if dangerous, None if safe.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None  # let compile() handle syntax errors later
+
+    for node in ast.walk(tree):
+        # Block import statements
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return f"Import statements are not allowed"
+
+        # Block attribute access to dangerous dunders
+        if isinstance(node, ast.Attribute):
+            if node.attr in _SANDBOX_BLOCKED_ATTRS:
+                return (
+                    f"Access to attribute '{node.attr}' is restricted"
+                )
+
+        # Block calls to dangerous builtins (bare name or attribute access)
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in _SANDBOX_BLOCKED_CALLS:
+                return f"Call to '{func.id}' is not allowed"
+            if isinstance(func, ast.Attribute) and func.attr in _SANDBOX_BLOCKED_CALLS:
+                return f"Call to '{func.attr}' is not allowed"
+                
+        # Block dangerous constants (strings containing dunders)
+        # Fallback for Python 3.7 ast.Str
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if any(attr in node.value for attr in _SANDBOX_BLOCKED_ATTRS):
+                return f"String constant contains restricted attribute name"
+        elif type(node).__name__ == 'Str':
+            if any(attr in getattr(node, 's', '') for attr in _SANDBOX_BLOCKED_ATTRS):
+                return f"String constant contains restricted attribute name"
+
+    return None
+
+===== src/praisonai-agents/praisonaiagents/tools/python_tools.py:107-346 =====
+def _execute_code_sandboxed(
+    code: str,
+    timeout: int = 30,
+    max_output_size: int = 10000,
+    limits: Optional[ResourceLimits] = None
+) -> Dict[str, Any]:
+    """Execute Python code in a subprocess sandbox.
+    
+    This function runs code in a separate Python subprocess with resource limits
+    and restricted environment, providing better isolation than direct exec().
+    """
+    if limits is None:
+        limits = ResourceLimits.minimal()
+
+    ast_error = _validate_code_ast(code)
+    if ast_error:
+        return {
+            'result': None,
+            'stdout': '',
+            'stderr': f'Security Error: {ast_error}',
+            'success': False,
+        }
+
+    try:
+        # Create temporary file for the code
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
+            # Create the wrapper code with proper escaping
+            # Use repr() to safely embed the user code as a string literal
+            wrapper_code = f"""
+import sys
+import io
+import traceback
+import json
+
+def safe_execute():
+    # Execute user code safely and return results as JSON
+    stdout_buffer = io.StringIO()
+    stderr_buffer = io.StringIO()
+    result = None
+    
+    try:
+        # Redirect output
+        sys.stdout = stdout_buffer
+        sys.stderr = stderr_buffer
+        
+        # Get user code
+        user_code = {repr(code)}
+        
+        # Security validation (same AST checks as direct execution)
+        import ast
+        try:
+            tree = ast.parse(user_code)
+        except SyntaxError:
+            return {{
+                "result": None,
+                "stdout": "",
+                "stderr": "Syntax Error in provided code",
+                "success": False
+            }}
+        
+        # Block dangerous patterns
+        blocked_attrs = {set(_SANDBOX_BLOCKED_ATTRS)!r}
+        blocked_calls = {set(_SANDBOX_BLOCKED_CALLS)!r}
+        
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                return {{
+                    "result": None,
+                    "stdout": "",
+                    "stderr": "Import statements are not allowed in sandbox mode",
+                    "success": False
+                }}
+            if isinstance(node, ast.Attribute) and node.attr in blocked_attrs:
+                return {{
+                    "result": None,
+                    "stdout": "",
+                    "stderr": f"Access to attribute '{{node.attr}}' is restricted",
+                    "success": False
+                }}
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id in blocked_calls:
+                    return {{
+                        "result": None,
+                        "stdout": "",
+                        "stderr": f"Call to '{{func.id}}' is not allowed",
+                        "success": False
+                    }}
+                if isinstance(func, ast.Attribute) and func.attr in blocked_calls:
+                    return {{
+                        "result": None,
+                        "stdout": "",
+                        "stderr": f"Call to '{{func.attr}}' is not allowed",
+                        "success": False
+                    }}
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if any(attr in node.value for attr in blocked_attrs):
+                    return {{
+                        "result": None,
+                        "stdout": "",
+                        "stderr": "String constant contains restricted attribute name",
+                        "success": False
+                    }}
+            elif type(node).__name__ == 'Str':
+                if any(attr in getattr(node, 's', '') for attr in blocked_attrs):
+                    return {{
+                        "result": None,
+                        "stdout": "",
+                        "stderr": "String constant contains restricted attribute name",
+                        "success": False
+                    }}
+        
+        # Create safe globals
+        # Create a safe getattr that blocks dunder access (defense-in-depth)
+        def _safe_getattr(obj, name, *default):
+            if type(name) is not str:
+                raise AttributeError(f"Attribute name must be a plain str, got {{type(name).__name__}}")
+            if name.startswith('_'):
+                raise AttributeError(f"Access to attribute '{{name}}' is restricted")
+            return getattr(obj, name, *default) if default else getattr(obj, name)
+        
+        safe_builtins = {{
+                'print': print, 'len': len, 'range': range, 'enumerate': enumerate,
+                'zip': zip, 'map': map, 'filter': filter, 'sum': sum, 'min': min,
+                'max': max, 'abs': abs, 'round': round, 'sorted': sorted,
+                'reversed': reversed, 'any': any, 'all': all, 'int': int,
+                'float': float, 'str': str, 'bool': bool, 'list': list,
+                'tuple': tuple, 'dict': dict, 'set': set, 'pow': pow,
+                'divmod': divmod, 'isinstance': isinstance, 'type': type,
+                'hasattr': hasattr, 'getattr': _safe_getattr,
+                # Exceptions
+                'Exception': Exception, 'ValueError': ValueError,
+                'TypeError': TypeError, 'KeyError': KeyError,
+                'IndexError': IndexError, 'RuntimeError': RuntimeError,
+                'AttributeError': AttributeError, 'StopIteration': StopIteration,
+                'ZeroDivisionError': ZeroDivisionError, 'OverflowError': OverflowError,
+                # Class definition support
+                '__build_class__': __builtins__['__build_class__'] if isinstance(__builtins__, dict) else getattr(__builtins__, '__build_class__', None),
+        }}
+        safe_globals = {{'__builtins__': safe_builtins}}
+        
+        # Execute user code (use safe_globals as both globals AND locals
+        # so function defs can see each other)
+        compiled_code = compile(user_code, '<string>', 'exec')
+        exec(compiled_code, safe_globals)
+        
+        # Try to get result from last expression
+        tree = ast.parse(user_code)
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            result = eval(
+                compile(ast.Expression(tree.body[-1].value), '<string>', 'eval'),
+                safe_globals
+            )
+        
+        return {{
+            "result": str(result) if result is not None else None,
+            "stdout": stdout_buffer.getvalue(),
+            "stderr": stderr_buffer.getvalue(),
+            "success": True
+        }}
+        
+    except Exception as e:
+        return {{
+            "result": None,
+            "stdout": stdout_buffer.getvalue(),
+            "stderr": f"Error: {{str(e)}}",
+            "success": False
+        }}
+    finally:
+        # Restore stdout/stderr
+        sys.stdout = sys.__stdout__
+        sys.stderr = sys.__stderr__
+
+if __name__ == "__main__":
+    result = safe_execute()
+    print(json.dumps(result))
+"""
+            f.write(wrapper_code)
+            temp_file = f.name
+
+        # Configure subprocess with resource limits
+        env = {}  # Clean environment (no access to parent process env vars)
+        
+        # Run subprocess with timeout and resource limits
+        process = subprocess.Popen(
+            [sys.executable, temp_file],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            shell=False,  # Security: prevent shell injection
+            text=True,
+            cwd=tempfile.gettempdir()  # Run in temp dir, not current dir
+        )
+        
+        try:
+            stdout, stderr = process.communicate(timeout=min(timeout, limits.timeout_seconds))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            return {
+                'result': None,
+                'stdout': '',
+                'stderr': f'Execution timed out after {timeout} seconds',
+                'success': False
+            }
+        
+        # Parse result JSON from subprocess
+        if process.returncode == 0 and stdout.strip():
+            try:
+                result_data = json.loads(stdout.strip())
+                # Truncate output if too large
+                if len(result_data.get('stdout', '')) > max_output_size:
+                    tail_size = min(max_output_size // 5, 500)
+                    output = result_data['stdout']
+                    result_data['stdout'] = output[:max_output_size - tail_size] + f"\\n...[{len(output):,} chars, truncated]...\\n" + output[-tail_size:]
+                return result_data
+            except json.JSONDecodeError:
+                pass
+        
+        return {
+            'result': None,
+            'stdout': stdout,
+            'stderr': stderr or f'Process exited with code {process.returncode}',
+            'success': False
+        }
+        
+    except Exception as e:
+        return {
+            'result': None,
+            'stdout': '',
+            'stderr': f'Sandbox execution error: {str(e)}',
+            'success': False
+        }
+    finally:
+        # Clean up temporary file
+        try:
+            if 'temp_file' in locals():
+                os.unlink(temp_file)
+        except OSError:
+            pass
+
+
+===== src/praisonai-agents/praisonaiagents/tools/python_tools.py:352-387 =====
+@require_approval(risk_level="critical")
+def execute_code(
+    code: str,
+    globals_dict: Optional[Dict[str, Any]] = None,
+    locals_dict: Optional[Dict[str, Any]] = None,
+    timeout: int = 30,
+    max_output_size: int = 10000,
+    sandbox_mode: str = "sandbox"  # "sandbox" or "direct"
+) -> Dict[str, Any]:
+    """Execute Python code safely with configurable security levels.
+
+    Args:
+        code: Python code to execute
+        globals_dict: Global variables (ignored in sandbox mode)
+        locals_dict: Local variables (ignored in sandbox mode)
+        timeout: Maximum execution time in seconds
+        max_output_size: Maximum output size in characters
+        sandbox_mode: Security mode - "sandbox" (default, subprocess isolation) 
+                     or "direct" (same process, legacy mode)
+
+    Returns:
+        Dictionary with result, stdout, stderr, and success status
+
+    Security modes:
+        - "sandbox" (RECOMMENDED): Runs in subprocess with resource limits,
+          clean environment, no access to parent process files/env vars
+        - "direct": Legacy mode with restricted builtins (less secure)
+    """
+    # Use subprocess sandbox by default (secure)
+    if sandbox_mode == "sandbox":
+        return _execute_code_sandboxed(code, timeout, max_output_size)
+    
+    # Legacy direct execution mode (for backward compatibility)
+    return _execute_code_direct(
+        code, globals_dict, locals_dict, timeout, max_output_size
+    )
+
+===== src/praisonai-agents/praisonaiagents/tools/python_tools.py:390-571 =====
+def _execute_code_direct(
+    code: str,
+    globals_dict: Optional[Dict[str, Any]] = None,
+    locals_dict: Optional[Dict[str, Any]] = None,
+    timeout: int = 30,
+    max_output_size: int = 10000
+) -> Dict[str, Any]:
+    """Execute Python code directly in current process with restricted builtins.
+
+    This is the legacy execution mode. It uses a 3-layer security sandbox:
+      1. AST-based validation (blocks imports, dangerous dunders, eval/exec)
+      2. Text-pattern blocklist (defense-in-depth)
+      3. Restricted __builtins__ (only safe functions exposed)
+    
+    WARNING: This still runs in the same process and can access filesystem,
+    network, and environment variables. Use sandbox_mode="sandbox" for better security.
+    """
+    try:
+        # Create safe builtins - restricted set of functions
+        safe_builtins = {
+            # Basic functions
+            'print': print,
+            'len': len,
+            'range': range,
+            'enumerate': enumerate,
+            'zip': zip,
+            'map': map,
+            'filter': filter,
+            'sum': sum,
+            'min': min,
+            'max': max,
+            'abs': abs,
+            'round': round,
+            'sorted': sorted,
+            'reversed': reversed,
+            'any': any,
+            'all': all,
+            # Type constructors
+            'int': int,
+            'float': float,
+            'str': str,
+            'bool': bool,
+            'list': list,
+            'tuple': tuple,
+            'dict': dict,
+            'set': set,
+            # Math functions
+            'pow': pow,
+            'divmod': divmod,
+            # Exceptions
+            'Exception': Exception,
+            'ValueError': ValueError,
+            'TypeError': TypeError,
+            'KeyError': KeyError,
+            'IndexError': IndexError,
+            'RuntimeError': RuntimeError,
+            # Safe introspection (dunder-blocked wrapper)
+            'isinstance': isinstance,
+            'type': type,
+            'hasattr': hasattr,
+            'getattr': _safe_getattr,
+            # Class definition support
+            '__build_class__': __builtins__['__build_class__'] if isinstance(__builtins__, dict) else getattr(__builtins__, '__build_class__', None),
+            # Disable dangerous functions
+            '__import__': None,
+            'eval': None,
+            'exec': None,
+            'compile': None,
+            'open': None,
+            'input': None,
+            'globals': None,
+            'locals': None,
+            'vars': None,
+        }
+
+        # Set up execution environment with safe builtins
+        if globals_dict is None:
+            globals_dict = {'__builtins__': safe_builtins}
+        else:
+            # Override builtins in provided globals
+            globals_dict['__builtins__'] = safe_builtins
+
+        if locals_dict is None:
+            locals_dict = {}
+
+        # Security check 1: AST-based validation (cannot be bypassed
+        # by string concatenation or runtime tricks)
+        ast_error = _validate_code_ast(code)
+        if ast_error:
+            return {
+                'result': None,
+                'stdout': '',
+                'stderr': f'Security Error: {ast_error}',
+                'success': False
+            }
+
+        # Security check 2: text-based patterns (defense-in-depth)
+        dangerous_patterns = [
+            '__import__', 'import ', 'from ', 'exec', 'eval',
+            'compile', 'open(', 'file(', 'input(', 'raw_input',
+            '__subclasses__', '__bases__', '__globals__', '__code__',
+            '__class__', '__self__', 'globals(', 'locals(', 'vars('
+        ]
+
+        code_lower = code.lower()
+        for pattern in dangerous_patterns:
+            if pattern.lower() in code_lower:
+                return {
+                    'result': None,
+                    'stdout': '',
+                    'stderr': f'Security Error: Code contains restricted pattern: {pattern}',
+                    'success': False
+                }
+
+        # Capture output
+        stdout_buffer = io.StringIO()
+        stderr_buffer = io.StringIO()
+
+        try:
+            # Compile code with restricted mode
+            compiled_code = compile(code, '<string>', 'exec')
+
+            # Execute with output capture
+            with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+                exec(compiled_code, globals_dict, locals_dict)
+
+                # Get last expression value if any
+                import ast
+                tree = ast.parse(code)
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    result = eval(
+                        compile(ast.Expression(tree.body[-1].value), '<string>', 'eval'),
+                        globals_dict,
+                        locals_dict
+                    )
+                else:
+                    result = None
+
+            # Get output
+            stdout = stdout_buffer.getvalue()
+            stderr = stderr_buffer.getvalue()
+
+            # Truncate output if too large (use smart format)
+            if len(stdout) > max_output_size:
+                tail_size = min(max_output_size // 5, 500)
+                stdout = stdout[:max_output_size - tail_size] + f"\n...[{len(stdout):,} chars, showing first/last portions]...\n" + stdout[-tail_size:]
+            if len(stderr) > max_output_size:
+                tail_size = min(max_output_size // 5, 500)
+                stderr = stderr[:max_output_size - tail_size] + f"\n...[{len(stderr):,} chars, showing first/last portions]...\n" + stderr[-tail_size:]
+
+            return {
+                'result': result,
+                'stdout': stdout,
+                'stderr': stderr,
+                'success': True
+            }
+
+        except Exception as e:
+            error_msg = f"Error executing code: {str(e)}"
+            logging.error(error_msg)
+            return {
+                'result': None,
+                'stdout': stdout_buffer.getvalue(),
+                'stderr': error_msg,
+                'success': False
+            }
+
+    except Exception as e:
+        error_msg = f"Error executing code: {str(e)}"
+        logging.error(error_msg)
+        return {
+            'result': None,
+            'stdout': '',
+            'stderr': error_msg,
+            'success': False
+        }
+
+
+# ──────────────────────────────────────────────────────────────────────
+# PythonTools class — requires optional deps (black, pylint, autopep8)
+# Only instantiated when analyze_code/format_code/lint_code are needed.
+# ──────────────────────────────────────────────────────────────────────
+
+===== src/praisonai-agents/praisonaiagents/tools/spider_tools.py:1-69 =====
+"""Tools for web scraping and crawling.
+
+Usage:
+from praisonaiagents.tools import spider_tools
+content = spider_tools.scrape_page("https://example.com")
+links = spider_tools.extract_links("https://example.com")
+
+or
+from praisonaiagents.tools import scrape_page, extract_links
+content = scrape_page("https://example.com")
+"""
+
+import logging
+import ipaddress
+import socket
+from typing import List, Dict, Union, Optional, Any
+from importlib import util
+import json
+from urllib.parse import urljoin, urlparse
+import re
+import os
+import hashlib
+import time
+
+
+def _host_is_blocked(hostname: str) -> bool:
+    """Return True when hostname resolves to loopback/private/internal targets."""
+    if not hostname:
+        return True
+    host = hostname.lower().rstrip(".")
+    if host in ("localhost", "0.0.0.0", "::1") or host.endswith(".localhost"):
+        return True
+    if host in ("169.254.169.254", "metadata.google.internal"):
+        return True
+    if any(host.endswith(suffix) for suffix in (".local", ".internal", ".localdomain")):
+        return True
+
+    def _ip_blocked(ip: ipaddress._BaseAddress) -> bool:
+        return bool(
+            ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
+        )
+
+    if host.isdigit():
+        try:
+            return _ip_blocked(ipaddress.ip_address(int(host)))
+        except (ValueError, OverflowError):
+            return True
+
+    if host.startswith("0x"):
+        try:
+            return _ip_blocked(ipaddress.ip_address(int(host, 16)))
+        except (ValueError, OverflowError):
+            return True
+
+    try:
+        return _ip_blocked(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+
+    try:
+        return _ip_blocked(ipaddress.ip_address(socket.inet_aton(host)))
+    except OSError:
+        pass
+
+    return False
+
+class SpiderTools:
+    """Tools for web scraping and crawling."""
+    
+
+===== src/praisonai-agents/praisonaiagents/tools/spider_tools.py:74-112 =====
+    def _validate_url(self, url: str) -> bool:
+        """
+        Validate URL to prevent SSRF attacks.
+        
+        Args:
+            url: URL to validate
+            
+        Returns:
+            bool: True if URL is safe, False otherwise
+        """
+        try:
+            # Reject URLs containing characters that cause urlparse and the
+            # underlying HTTP client (e.g. requests) to disagree on the
+            # destination host. Backslashes and ASCII control characters in
+            # the authority portion can be used to smuggle a private host
+            # past hostname-based SSRF checks (e.g. ``http://127.0.0.1:6666\@1.1.1.1``
+            # parses as host ``1.1.1.1`` but is dispatched to ``127.0.0.1``).
+            if not isinstance(url, str):
+                return False
+            if "\\" in url or any(ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+                return False
+
+            parsed = urlparse(url)
+            
+            # Only allow http/https protocols
+            if parsed.scheme not in ['http', 'https']:
+                return False
+            
+            # Reject URLs with no hostname
+            if not parsed.hostname:
+                return False
+            
+            if _host_is_blocked(parsed.hostname):
+                return False
+
+            return True
+            
+        except Exception:
+            return False
+
+===== src/praisonai-platform/praisonai_platform/api/deps.py:71-109 =====
+        )
+    user.workspace_id = workspace_id
+    return user
+
+
+async def require_workspace_admin(
+    workspace_id: str,
+    user: AuthIdentity = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> AuthIdentity:
+    """Require admin or owner role in the workspace."""
+    return await require_workspace_member(
+        workspace_id, user, session, min_role="admin"
+    )
+
+
+async def require_workspace_owner(
+    workspace_id: str,
+    user: AuthIdentity = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+) -> AuthIdentity:
+    """Require owner role in the workspace."""
+    return await require_workspace_member(
+        workspace_id, user, session, min_role="owner"
+    )
+
+
+def ensure_resource_in_workspace(
+    resource_workspace_id: str | None,
+    workspace_id: str,
+    *,
+    label: str = "Resource",
+) -> None:
+    """Reject cross-workspace access (IDOR) with a generic 404."""
+    if resource_workspace_id != workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{label} not found",
+        )
+
+===== src/praisonai-platform/praisonai_platform/api/routes/agents.py:1-19 =====
+"""Agent routes."""
+
+from __future__ import annotations
+
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from praisonaiagents.auth import AuthIdentity
+
+from ..deps import ensure_resource_in_workspace, get_db, require_workspace_member
+from ..schemas import AgentCreate, AgentResponse, AgentUpdate
+from ...services.agent_service import AgentService
+
+router = APIRouter(prefix="/workspaces/{workspace_id}/agents", tags=["agents"])
+
+
+@router.post("/", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)
+
+===== src/praisonai-platform/praisonai_platform/api/routes/agents.py:53-106 =====
+@router.get("/{agent_id}", response_model=AgentResponse)
+async def get_agent(
+    workspace_id: str,
+    agent_id: str,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = AgentService(session)
+    agent = await svc.get(agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+    return AgentResponse.model_validate(agent)
+
+
+@router.patch("/{agent_id}", response_model=AgentResponse)
+async def update_agent(
+    workspace_id: str,
+    agent_id: str,
+    body: AgentUpdate,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = AgentService(session)
+    agent = await svc.update(
+        agent_id,
+        name=body.name,
+        status=body.status,
+        instructions=body.instructions,
+        runtime_mode=body.runtime_mode,
+        runtime_config=body.runtime_config,
+        max_concurrent_tasks=body.max_concurrent_tasks,
+    )
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+    return AgentResponse.model_validate(agent)
+
+
+@router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_agent(
+    workspace_id: str,
+    agent_id: str,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = AgentService(session)
+    agent = await svc.get(agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    ensure_resource_in_workspace(agent.workspace_id, workspace_id, label="Agent")
+    deleted = await svc.delete(agent_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+===== src/praisonai-platform/praisonai_platform/api/routes/issues.py:1-27 =====
+"""Issue and Comment routes."""
+
+from __future__ import annotations
+
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from praisonaiagents.auth import AuthIdentity
+
+from ..deps import ensure_resource_in_workspace, get_db, require_workspace_member
+from ..schemas import (
+    CommentCreate,
+    CommentResponse,
+    IssueCreate,
+    IssueResponse,
+    IssueUpdate,
+)
+from ...services.activity_service import ActivityService
+from ...services.comment_service import CommentService
+from ...services.issue_service import IssueService
+
+router = APIRouter(prefix="/workspaces/{workspace_id}/issues", tags=["issues"])
+
+
+@router.post("/", response_model=IssueResponse, status_code=status.HTTP_201_CREATED)
+
+===== src/praisonai-platform/praisonai_platform/api/routes/issues.py:82-187 =====
+@router.get("/{issue_id}", response_model=IssueResponse)
+async def get_issue(
+    workspace_id: str,
+    issue_id: str,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = IssueService(session)
+    issue = await svc.get(issue_id)
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+    return IssueResponse.model_validate(issue)
+
+
+@router.patch("/{issue_id}", response_model=IssueResponse)
+async def update_issue(
+    workspace_id: str,
+    issue_id: str,
+    body: IssueUpdate,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = IssueService(session)
+    issue = await svc.update(
+        issue_id,
+        title=body.title,
+        description=body.description,
+        status=body.status,
+        priority=body.priority,
+        assignee_type=body.assignee_type,
+        assignee_id=body.assignee_id,
+        project_id=body.project_id,
+    )
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+    act_svc = ActivityService(session)
+    await act_svc.log(
+        workspace_id, "issue.updated", "issue", issue.id,
+        actor_type="member" if user.is_user else "agent",
+        actor_id=user.id, issue_id=issue.id,
+        details={"fields": body.model_dump(exclude_none=True)},
+    )
+    return IssueResponse.model_validate(issue)
+
+
+@router.delete("/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_issue(
+    workspace_id: str,
+    issue_id: str,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    svc = IssueService(session)
+    issue = await svc.get(issue_id)
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+    deleted = await svc.delete(issue_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Issue not found")
+
+
+# ── Comments ─────────────────────────────────────────────────────────────────
+
+
+@router.post("/{issue_id}/comments", response_model=CommentResponse, status_code=status.HTTP_201_CREATED)
+async def add_comment(
+    workspace_id: str,
+    issue_id: str,
+    body: CommentCreate,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    issue_svc = IssueService(session)
+    issue = await issue_svc.get(issue_id)
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+    svc = CommentService(session)
+    comment = await svc.create(
+        issue_id=issue_id,
+        author_id=user.id,
+        content=body.content,
+        author_type="member" if user.is_user else "agent",
+        parent_id=body.parent_id,
+    )
+    return CommentResponse.model_validate(comment)
+
+
+@router.get("/{issue_id}/comments", response_model=List[CommentResponse])
+async def list_comments(
+    workspace_id: str,
+    issue_id: str,
+    user: AuthIdentity = Depends(require_workspace_member),
+    session: AsyncSession = Depends(get_db),
+):
+    issue_svc = IssueService(session)
+    issue = await issue_svc.get(issue_id)
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+    ensure_resource_in_workspace(issue.workspace_id, workspace_id, label="Issue")
+    svc = CommentService(session)
+    comments = await svc.list_for_issue(issue_id)
+    return [CommentResponse.model_validate(c) for c in comments]
+
+===== src/praisonai-platform/praisonai_platform/api/routes/workspaces.py:1-33 =====
+"""Workspace routes."""
+
+from __future__ import annotations
+
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from praisonaiagents.auth import AuthIdentity
+
+from ..deps import (
+    get_current_user,
+    get_db,
+    require_workspace_admin,
+    require_workspace_member,
+    require_workspace_owner,
+)
+from ..schemas import (
+    MemberAdd,
+    MemberResponse,
+    MemberUpdate,
+    WorkspaceCreate,
+    WorkspaceResponse,
+    WorkspaceUpdate,
+)
+from ...services.member_service import MemberService
+from ...services.workspace_service import WorkspaceService
+
+router = APIRouter(prefix="/workspaces", tags=["workspaces"])
+
+
+@router.post("/", response_model=WorkspaceResponse, status_code=status.HTTP_201_CREATED)
+
+===== src/praisonai-platform/praisonai_platform/api/routes/workspaces.py:69-116 =====
+@router.patch("/{workspace_id}", response_model=WorkspaceResponse)
+async def update_workspace(
+    workspace_id: str,
+    body: WorkspaceUpdate,
+    user: AuthIdentity = Depends(require_workspace_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    ws_svc = WorkspaceService(session)
+    ws = await ws_svc.update(workspace_id, body.name, body.description, body.settings)
+    if ws is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return WorkspaceResponse.model_validate(ws)
+
+
+@router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workspace(
+    workspace_id: str,
+    user: AuthIdentity = Depends(require_workspace_owner),
+    session: AsyncSession = Depends(get_db),
+):
+    ws_svc = WorkspaceService(session)
+    deleted = await ws_svc.delete(workspace_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+
+# ── Members ──────────────────────────────────────────────────────────────────
+
+
+@router.post("/{workspace_id}/members", response_model=MemberResponse, status_code=status.HTTP_201_CREATED)
+async def add_member(
+    workspace_id: str,
+    body: MemberAdd,
+    user: AuthIdentity = Depends(require_workspace_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    member_svc = MemberService(session)
+    if body.role == "owner":
+        if not await member_svc.has_role(workspace_id, user.id, "owner"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only owners can add another owner",
+            )
+    member = await member_svc.add(workspace_id, body.user_id, body.role)
+    return MemberResponse.model_validate(member)
+
+
+@router.get("/{workspace_id}/members", response_model=List[MemberResponse])
+
+===== src/praisonai-platform/praisonai_platform/api/routes/workspaces.py:127-189 =====
+@router.patch("/{workspace_id}/members/{user_id}", response_model=MemberResponse)
+async def update_member_role(
+    workspace_id: str,
+    user_id: str,
+    body: MemberUpdate,
+    user: AuthIdentity = Depends(require_workspace_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    member_svc = MemberService(session)
+    target = await member_svc.get(workspace_id, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if user_id == user.id and body.role != target.role:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot change your own role",
+        )
+    if body.role == "owner" and not await member_svc.has_role(
+        workspace_id, user.id, "owner"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners can assign the owner role",
+        )
+    if target.role == "owner" and not await member_svc.has_role(
+        workspace_id, user.id, "owner"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners can change an owner's role",
+        )
+    member = await member_svc.update_role(workspace_id, user_id, body.role)
+    if member is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    return MemberResponse.model_validate(member)
+
+
+@router.delete("/{workspace_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_member(
+    workspace_id: str,
+    user_id: str,
+    user: AuthIdentity = Depends(require_workspace_admin),
+    session: AsyncSession = Depends(get_db),
+):
+    member_svc = MemberService(session)
+    if user_id == user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot remove yourself from the workspace",
+        )
+    target = await member_svc.get(workspace_id, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if target.role == "owner" and not await member_svc.has_role(
+        workspace_id, user.id, "owner"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only owners can remove an owner",
+        )
+    removed = await member_svc.remove(workspace_id, user_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Member not found")
+
+===== src/praisonai-platform/praisonai_platform/services/auth_service.py:113-128 =====
+
+    def _issue_token(self, user: User) -> str:
+        """Issue a JWT for a user."""
+        if JWT_SECRET == _DEFAULT_SECRET and os.environ.get("PLATFORM_ENV", "dev") != "dev":
+            raise RuntimeError(
+                "Refusing to issue JWT with default PLATFORM_JWT_SECRET outside dev"
+            )
+        now = datetime.now(timezone.utc)
+        payload = {
+            "sub": user.id,
+            "email": user.email,
+            "name": user.name,
+            "iat": now,
+            "exp": now + timedelta(seconds=JWT_TTL_SECONDS),
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+===== src/praisonai/praisonai/api/agent_invoke.py:1-78 =====
+"""
+Agent Invoke API for n8n Integration
+
+Provides an endpoint for n8n workflows to invoke PraisonAI agents,
+enabling bidirectional n8n ↔ PraisonAI integration.
+"""
+
+from typing import Any, Dict, Optional, Union
+import inspect
+import logging
+
+try:
+    from fastapi import APIRouter, HTTPException, Depends, Header, Request
+    from pydantic import BaseModel, Field
+    FASTAPI_AVAILABLE = True
+except ImportError:
+    # Fallback for environments without FastAPI
+    APIRouter = None
+    HTTPException = None
+    BaseModel = object
+    Field = lambda *args, **kwargs: None
+    Depends = lambda x: x
+    Header = lambda *args, **kwargs: None
+    Request = object
+    FASTAPI_AVAILABLE = False
+
+logger = logging.getLogger(__name__)
+
+# Authentication
+import os
+CALL_SERVER_TOKEN = os.getenv('CALL_SERVER_TOKEN')
+_CALL_AUTH_DISABLED = os.getenv('PRAISONAI_CALL_AUTH', '').lower() == 'disabled'
+
+
+async def verify_token(
+    request: Request, 
+    authorization: Optional[str] = Header(None)
+) -> None:
+    """Verify API token for authentication."""
+    if not FASTAPI_AVAILABLE:
+        return
+    if _CALL_AUTH_DISABLED:
+        return
+    if not CALL_SERVER_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "CALL_SERVER_TOKEN is not configured. Set CALL_SERVER_TOKEN or "
+                "PRAISONAI_CALL_AUTH=disabled to run without authentication."
+            ),
+        )
+        
+    token = None
+    
+    # Check Authorization header first (Bearer or Basic)
+    if authorization:
+        if authorization.startswith("Bearer "):
+            token = authorization.split(" ")[1]
+        elif authorization.startswith("Basic "):
+            try:
+                import base64
+                decoded = base64.b64decode(authorization[6:]).decode("utf-8")
+                if ":" in decoded:
+                    token = decoded.split(":", 1)[1]  # Use password as token
+                else:
+                    token = decoded
+            except Exception:
+                pass
+    
+    # Check query param as fallback
+    if not token:
+        token = request.query_params.get("token")
+    
+    if token != CALL_SERVER_TOKEN:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+# Request/Response Models
+if FASTAPI_AVAILABLE:
+
+===== src/praisonai/praisonai/code/tools/write_file.py:24-157 =====
+def write_file(
+    path: str,
+    content: str,
+    workspace: Optional[str] = None,
+    create_directories: bool = True,
+    backup: bool = False,
+    strip_code_fences: bool = True,
+    encoding: str = 'utf-8',
+) -> Dict[str, Any]:
+    """
+    Write content to a file, creating it if it doesn't exist.
+    
+    This tool writes content to a file, optionally creating parent
+    directories and handling common AI output artifacts like code fences.
+    
+    Args:
+        path: Path to the file (absolute or relative to workspace)
+        content: Content to write to the file
+        workspace: Workspace root directory (for relative paths)
+        create_directories: Whether to create parent directories
+        backup: Whether to create a backup of existing files
+        strip_code_fences: Whether to strip markdown code fences
+        encoding: File encoding (default: utf-8)
+        
+    Returns:
+        Dictionary with:
+        - success: bool
+        - path: str (the path written to)
+        - created: bool (True if file was created, False if overwritten)
+        - backup_path: str (if backup was created)
+        - error: str (if success is False)
+        
+    Example:
+        >>> result = write_file("src/new_file.py", "print('hello')")
+        >>> if result['success']:
+        ...     print(f"Wrote to {result['path']}")
+    """
+    # Resolve path — default workspace is cwd so relative paths cannot escape
+    effective_workspace = workspace or os.getcwd()
+    if not os.path.isabs(path):
+        abs_path = os.path.abspath(os.path.join(effective_workspace, path))
+    else:
+        abs_path = os.path.abspath(path)
+    
+    # Protected path check — never allow overwriting system files
+    if is_protected(abs_path):
+        reason = get_protection_reason(abs_path) or "Protected system file"
+        return {
+            'success': False,
+            'error': f"Path '{path}' is protected: {reason}",
+            'path': path,
+        }
+
+    if not is_path_within_directory(abs_path, effective_workspace):
+        return {
+            'success': False,
+            'error': f"Path '{path}' is outside the workspace",
+            'path': path,
+        }
+    
+    # Process content
+    processed_content = content
+    
+    # Strip markdown code fences if requested
+    if strip_code_fences:
+        processed_content = strip_markdown_code_fences(processed_content)
+    
+    # Unescape HTML entities (common in AI output)
+    processed_content = unescape_html_entities(processed_content)
+    
+    # Check if file exists
+    file_existed = file_exists(abs_path)
+    backup_path = None
+    
+    try:
+        # Create backup if requested and file exists
+        if backup and file_existed:
+            import time
+            timestamp = int(time.time())
+            backup_path = f"{abs_path}.backup.{timestamp}"
+            with open(abs_path, 'r', encoding=encoding, errors='replace') as src:
+                with open(backup_path, 'w', encoding=encoding) as dst:
+                    dst.write(src.read())
+        
+        # Create parent directories if needed
+        if create_directories:
+            if not create_directories_for_file(abs_path):
+                return {
+                    'success': False,
+                    'error': f"Failed to create directories for {path}",
+                    'path': path,
+                }
+        
+        # Preserve line endings if file exists
+        if file_existed:
+            try:
+                with open(abs_path, 'r', encoding=encoding, errors='replace') as f:
+                    original_content = f.read()
+                original_line_ending = detect_line_ending(original_content)
+                processed_content = normalize_line_endings(processed_content, original_line_ending)
+            except Exception:
+                pass  # If we can't read, just use the content as-is
+        
+        # Write the file
+        with open(abs_path, 'w', encoding=encoding) as f:
+            f.write(processed_content)
+        
+        return {
+            'success': True,
+            'path': path,
+            'absolute_path': abs_path,
+            'created': not file_existed,
+            'backup_path': backup_path,
+            'bytes_written': len(processed_content.encode(encoding)),
+        }
+        
+    except PermissionError:
+        return {
+            'success': False,
+            'error': f"Permission denied: {path}",
+            'path': path,
+        }
+    except OSError as e:
+        return {
+            'success': False,
+            'error': f"OS error writing {path}: {str(e)}",
+            'path': path,
+        }
+    except Exception as e:
+        return {
+            'success': False,
+            'error': f"Error writing {path}: {str(e)}",
+            'path': path,
+        }
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:21-51 =====
+logger = logging.getLogger(__name__)
+
+
+def _resolve_cwd_yaml_path(file_path: str) -> "Path":
+    """Resolve a YAML path strictly inside the current working directory."""
+    from pathlib import Path
+
+    if not isinstance(file_path, str) or not file_path:
+        raise ValueError("file_path must be a non-empty string")
+    if (
+        "/" in file_path
+        or "\\" in file_path
+        or "\x00" in file_path
+        or file_path.startswith(".")
+        or file_path in ("..", ".")
+    ):
+        raise ValueError(f"invalid file_path: {file_path!r}")
+    if not file_path.endswith((".yaml", ".yml")):
+        raise ValueError("file_path must be a .yaml or .yml file")
+    base = Path.cwd().resolve()
+    candidate = (base / file_path).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"invalid file_path: {file_path!r}") from exc
+    return candidate
+
+
+def register_cli_tools() -> None:
+    """Register CLI-based MCP tools."""
+    
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:67-102 =====
+    @register_tool("praisonai.workflow.validate")
+    def workflow_validate(file_path: str) -> str:
+        """Validate a workflow YAML file."""
+        try:
+            import yaml
+            yaml_path = _resolve_cwd_yaml_path(file_path)
+            with open(yaml_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            required = ["framework", "topic"]
+            missing = [k for k in required if k not in config]
+            if missing:
+                return f"Invalid workflow: missing {missing}"
+            
+            return f"Workflow valid: {file_path}"
+        except yaml.YAMLError as e:
+            return f"YAML error: {e}"
+        except FileNotFoundError:
+            return f"File not found: {file_path}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.workflow.show")
+    def workflow_show(file_path: str) -> str:
+        """Show workflow configuration."""
+        try:
+            yaml_path = _resolve_cwd_yaml_path(file_path)
+            return yaml_path.read_text()
+        except ValueError as e:
+            return f"Error: {e}"
+        except FileNotFoundError:
+            return f"File not found: {file_path}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.workflow.auto")
+
+===== src/praisonai/praisonai/mcp_server/adapters/cli_tools.py:441-462 =====
+    # Deploy tools
+    @register_tool("praisonai.deploy.validate")
+    def deploy_validate(config_path: str = "deploy.yaml") -> str:
+        """Validate deployment configuration."""
+        try:
+            import yaml
+            yaml_path = _resolve_cwd_yaml_path(config_path)
+            with open(yaml_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            required = ["name", "type"]
+            missing = [k for k in required if k not in config]
+            if missing:
+                return f"Invalid config: missing {missing}"
+            
+            return f"Deployment config valid: {config_path}"
+        except FileNotFoundError:
+            return f"Config not found: {config_path}"
+        except Exception as e:
+            return f"Error: {e}"
+    
+    @register_tool("praisonai.deploy.status")

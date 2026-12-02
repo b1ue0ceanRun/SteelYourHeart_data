@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cvq5-hhx3-f99p",
+  "summary": "The first patch only checked apiCall.URLPath for namespaced policies. It never passed the policy namespace to the ConfigMap context loader, so that loader still reads from any namespace using Kyverno's service account. The second patch passes policyNamespace to NewConfigMapLoader, rejects any namespace other than the policy's own, and defaults an empty namespace to the policy's namespace.",
+  "bypass_reasons": [
+    {
+      "check": "pkg/engine/context/loaders/configmap.go, configMapLoader.fetchConfigMap (and NewConfigMapLoader as called from pkg/engine/factories/contextloaderfactory.go newLoader). After the first patch, the policy namespace never reaches the ConfigMap loader, and the substituted configMap.namespace is never compared with it.",
+      "bypass": "A user who can create a namespaced Policy in attacker-ns adds a context entry `configMap: {name: sensitive-config, namespace: victim-ns}`; the namespace can be a literal or a variable. When the policy fires, the loader calls cmResolver.Get(\"victim-ns\", ...) with Kyverno's privileged service account. The ConfigMap's data and metadata are loaded into the context, and the policy can copy them out through mutate annotations or validate messages. This is the same cross-namespace read the apiCall fix was meant to stop.",
+      "fixed_by": "Second patch: NewConfigMapLoader now takes a policyNamespace argument, and contextloaderfactory.go newLoader passes l.policyNamespace to it. In fetchConfigMap, a namespaced policy now gets an error if the resolved namespace differs from the policy's namespace (`cml.policyNamespace != \"\" && namespaceStr != cml.policyNamespace`)."
+    },
+    {
+      "check": "pkg/engine/context/loaders/configmap.go, fetchConfigMap: when the namespace is empty it falls back to \"default\", whatever namespace the policy is in.",
+      "bypass": "A namespaced Policy in some namespace other than \"default\" leaves configMap.namespace empty, or makes it substitute to an empty string. The loader then reads ConfigMaps from the \"default\" namespace with Kyverno's service account, even though the policy author may have no access there.",
+      "fixed_by": "Second patch: for namespaced policies, an empty namespace now defaults to cml.policyNamespace; the \"default\" fallback is kept only for ClusterPolicies. The namespace-equality check then applies to the result."
+    }
+  ]
+}

@@ -1,0 +1,293 @@
+The following is a fix for an unsafe deserialization vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable unsafe deserialization vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/PhpSpreadsheet/Helper/Downloader.php b/src/PhpSpreadsheet/Helper/Downloader.php
+--- a/src/PhpSpreadsheet/Helper/Downloader.php
++++ b/src/PhpSpreadsheet/Helper/Downloader.php
+@@ -31,19 +31,16 @@ class Downloader
+ 
+     public function __construct(string $folder, string $filename, ?string $filetype = null)
+     {
+-        if ((is_dir($folder) === false) || (is_readable($folder) === false)) {
+-            throw new Exception('Folder is not accessible');
+-        }
+-        $filepath = "{$folder}/{$filename}";
+-        $this->filepath = (string) realpath($filepath);
+-        $this->filename = basename($filepath);
+         clearstatcache();
+-        if ((is_file($this->filepath) === false) || (is_readable($this->filepath) === false)) {
+-            throw new Exception('File not found, or not a regular file, or cannot be read');
++        $filepath = realpath("{$folder}/{$filename}");
++        if ($filepath === false || !is_file($filepath) || !is_readable($filepath)) {
++            throw new Exception('File not found, or cannot be read');
+         }
++        $this->filepath = $filepath;
++        $this->filename = basename($this->filepath);
+ 
+-        $filetype ??= pathinfo($filename, PATHINFO_EXTENSION);
+-        if (array_key_exists(strtolower($filetype), self::CONTENT_TYPES) === false) {
++        $filetype ??= pathinfo($this->filename, PATHINFO_EXTENSION);
++        if (!array_key_exists(strtolower($filetype), self::CONTENT_TYPES)) {
+             throw new Exception('Invalid filetype: file cannot be downloaded');
+         }
+         $this->filetype = strtolower($filetype);
+diff --git a/src/PhpSpreadsheet/IOFactory.php b/src/PhpSpreadsheet/IOFactory.php
+--- a/src/PhpSpreadsheet/IOFactory.php
++++ b/src/PhpSpreadsheet/IOFactory.php
+@@ -285,4 +285,16 @@ public static function registerReader(string $readerType, string $readerClass):
+ 
+         self::$readers[$readerType] = $readerClass;
+     }
++
++    /**
++     * @return array<string, class-string<IReader>>
++     *
++     * @internal
++     *
++     * @codeCoverageIgnore
++     */
++    public static function getReaders(): array
++    {
++        return self::$readers;
++    }
+ }
+diff --git a/src/PhpSpreadsheet/Reader/Xml.php b/src/PhpSpreadsheet/Reader/Xml.php
+--- a/src/PhpSpreadsheet/Reader/Xml.php
++++ b/src/PhpSpreadsheet/Reader/Xml.php
+@@ -93,6 +93,7 @@ public function canRead(string $filename): bool
+         ];
+ 
+         // Open file
++        File::assertFile($filename);
+         $data = (string) file_get_contents($filename);
+         $data = $this->getSecurityScannerOrThrow()->scan($data);
+ 
+diff --git a/src/PhpSpreadsheet/Shared/File.php b/src/PhpSpreadsheet/Shared/File.php
+--- a/src/PhpSpreadsheet/Shared/File.php
++++ b/src/PhpSpreadsheet/Shared/File.php
+@@ -133,11 +133,30 @@ public static function temporaryFilename(): string
+         return tempnam(self::sysGetTempDir(), 'phpspreadsheet') ?: throw new Exception('Could not create temporary file');
+     }
+ 
++    /**
++     * All filenames starting with protocol (e.g. phar://) are prohibited.
++     * Note that many protocols, including http and zip, will already
++     * return false for is_file.
++     * A whitelist of protocols may be added if needed in future.
++     */
++    public static function prohibitWrappers(string $filename): void
++    {
++        $scheme = parse_url($filename, PHP_URL_SCHEME);
++        // strlen check > 1 to avoid issues with Windows absolute paths (e.g. C:\...), Windows quirks :)
++        // since no built-in or commonly registered PHP stream wrapper uses a single-character scheme, this should be ok, to my knowledge
++        if (is_string($scheme) && strlen($scheme) > 1) {
++            throw new Exception(
++                "Stream wrappers are not permitted as file paths: {$filename}"
++            );
++        }
++    }
++
+     /**
+      * Assert that given path is an existing file and is readable, otherwise throw exception.
+      */
+     public static function assertFile(string $filename, string $zipMember = ''): void
+     {
++        self::prohibitWrappers($filename);
+         if (!is_file($filename) || !is_readable($filename)) {
+             throw new ReaderException('File "' . $filename . '" does not exist or is not readable.');
+         }
+@@ -156,9 +175,11 @@ public static function assertFile(string $filename, string $zipMember = ''): voi
+ 
+     /**
+      * Same as assertFile, except return true/false and don't throw Exception.
++     * Will nevertheless throw if filename uses invalid protocol, e.g. phar.
+      */
+     public static function testFileNoThrow(string $filename, ?string $zipMember = null): bool
+     {
++        self::prohibitWrappers($filename);
+         if (!is_file($filename) || !is_readable($filename)) {
+             return false;
+         }
+
+===== src/PhpSpreadsheet/Helper/Downloader.php:31-47 =====
+
+    public function __construct(string $folder, string $filename, ?string $filetype = null)
+    {
+        clearstatcache();
+        $filepath = realpath("{$folder}/{$filename}");
+        if ($filepath === false || !is_file($filepath) || !is_readable($filepath)) {
+            throw new Exception('File not found, or cannot be read');
+        }
+        $this->filepath = $filepath;
+        $this->filename = basename($this->filepath);
+
+        $filetype ??= pathinfo($this->filename, PATHINFO_EXTENSION);
+        if (!array_key_exists(strtolower($filetype), self::CONTENT_TYPES)) {
+            throw new Exception('Invalid filetype: file cannot be downloaded');
+        }
+        $this->filetype = strtolower($filetype);
+    }
+
+===== src/PhpSpreadsheet/IOFactory.php:143-147 =====
+    public static function load(string $filename, int $flags = 0, ?array $readers = null, array $mergeArray = []): Spreadsheet
+    {
+        $reader = self::createReaderForFile($filename, $readers, $mergeArray);
+
+        return $reader->load($filename, $flags);
+
+===== src/PhpSpreadsheet/IOFactory.php:179-183 =====
+    public static function createReaderForFile(string $filename, ?array $readers = null, array $mergeArray = []): IReader
+    {
+        File::assertFile($filename);
+
+        $testReaders = array_merge(self::$readers, $mergeArray);
+
+===== src/PhpSpreadsheet/IOFactory.php:274-300 =====
+    /**
+     * Register a reader with its type and class name.
+     *
+     * @param class-string<IReader> $readerClass
+     */
+    public static function registerReader(string $readerType, string $readerClass): void
+    {
+        // We want phpstan to validate caller, but still need this test
+        if (!is_a($readerClass, IReader::class, true)) { //* @phpstan-ignore-line
+            throw new Reader\Exception('Registered readers must implement ' . IReader::class);
+        }
+
+        self::$readers[$readerType] = $readerClass;
+    }
+
+    /**
+     * @return array<string, class-string<IReader>>
+     *
+     * @internal
+     *
+     * @codeCoverageIgnore
+     */
+    public static function getReaders(): array
+    {
+        return self::$readers;
+    }
+}
+
+===== src/PhpSpreadsheet/Reader/Xml.php:75-118 =====
+    /**
+     * Can the current IReader read the file?
+     */
+    public function canRead(string $filename): bool
+    {
+        //    Office                    xmlns:o="urn:schemas-microsoft-com:office:office"
+        //    Excel                    xmlns:x="urn:schemas-microsoft-com:office:excel"
+        //    XML Spreadsheet            xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+        //    Spreadsheet component    xmlns:c="urn:schemas-microsoft-com:office:component:spreadsheet"
+        //    XML schema                 xmlns:s="uuid:BDC6E3F0-6DA3-11d1-A2A3-00AA00C14882"
+        //    XML data type            xmlns:dt="uuid:C2F41010-65B3-11d1-A29F-00AA00C14882"
+        //    MS-persist recordset    xmlns:rs="urn:schemas-microsoft-com:rowset"
+        //    Rowset                    xmlns:z="#RowsetSchema"
+        //
+
+        $signature = [
+            '<?xml version="1.0"',
+            'xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet',
+        ];
+
+        // Open file
+        File::assertFile($filename);
+        $data = (string) file_get_contents($filename);
+        $data = $this->getSecurityScannerOrThrow()->scan($data);
+
+        // Why?
+        //$data = str_replace("'", '"', $data); // fix headers with single quote
+
+        $valid = true;
+        foreach ($signature as $match) {
+            // every part of the signature must be present
+            if (!str_contains($data, $match)) {
+                $valid = false;
+
+                break;
+            }
+        }
+
+        $this->fileContents = $data;
+
+        return $valid;
+    }
+
+    /** @return false|SimpleXMLElement */
+
+===== src/PhpSpreadsheet/Shared/File.php:131-204 =====
+    public static function temporaryFilename(): string
+    {
+        return tempnam(self::sysGetTempDir(), 'phpspreadsheet') ?: throw new Exception('Could not create temporary file');
+    }
+
+    /**
+     * All filenames starting with protocol (e.g. phar://) are prohibited.
+     * Note that many protocols, including http and zip, will already
+     * return false for is_file.
+     * A whitelist of protocols may be added if needed in future.
+     */
+    public static function prohibitWrappers(string $filename): void
+    {
+        $scheme = parse_url($filename, PHP_URL_SCHEME);
+        // strlen check > 1 to avoid issues with Windows absolute paths (e.g. C:\...), Windows quirks :)
+        // since no built-in or commonly registered PHP stream wrapper uses a single-character scheme, this should be ok, to my knowledge
+        if (is_string($scheme) && strlen($scheme) > 1) {
+            throw new Exception(
+                "Stream wrappers are not permitted as file paths: {$filename}"
+            );
+        }
+    }
+
+    /**
+     * Assert that given path is an existing file and is readable, otherwise throw exception.
+     */
+    public static function assertFile(string $filename, string $zipMember = ''): void
+    {
+        self::prohibitWrappers($filename);
+        if (!is_file($filename) || !is_readable($filename)) {
+            throw new ReaderException('File "' . $filename . '" does not exist or is not readable.');
+        }
+
+        if ($zipMember !== '') {
+            $zipfile = "zip://$filename#$zipMember";
+            if (!self::fileExists($zipfile)) {
+                // Has the file been saved with Windoze directory separators rather than unix?
+                $zipfile = "zip://$filename#" . str_replace('/', '\\', $zipMember);
+                if (!self::fileExists($zipfile)) {
+                    throw new ReaderException("Could not find zip member $zipfile");
+                }
+            }
+        }
+    }
+
+    /**
+     * Same as assertFile, except return true/false and don't throw Exception.
+     * Will nevertheless throw if filename uses invalid protocol, e.g. phar.
+     */
+    public static function testFileNoThrow(string $filename, ?string $zipMember = null): bool
+    {
+        self::prohibitWrappers($filename);
+        if (!is_file($filename) || !is_readable($filename)) {
+            return false;
+        }
+        if ($zipMember === null) {
+            return true;
+        }
+        // validate zip, but don't check specific member
+        if ($zipMember === '') {
+            return self::validateZipFirst4($filename);
+        }
+
+        $zipfile = "zip://$filename#$zipMember";
+        if (self::fileExists($zipfile)) {
+            return true;
+        }
+
+        // Has the file been saved with Windoze directory separators rather than unix?
+        $zipfile = "zip://$filename#" . str_replace('/', '\\', $zipMember);
+
+        return self::fileExists($zipfile);
+    }
+}

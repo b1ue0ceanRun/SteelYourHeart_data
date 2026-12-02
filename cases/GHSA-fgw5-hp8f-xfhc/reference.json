@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-fgw5-hp8f-xfhc",
+  "summary": "The first patch checks only the literal jwksUri host, once, inside BuildLocalJwks. That check runs before the real HTTP request. Any request istiod makes that is not covered by that one lookup is still unfiltered. The second patch removes that check and puts the CIDR check in a DialContext Control hook on both JWKS HTTP clients. That hook checks the actual IP of every outbound connection.",
+  "bypass_reasons": [
+    {
+      "check": "pilot/pkg/model/jwks_resolver.go, BuildLocalJwks: the blocked-CIDR check only parses and resolves the jwksURI argument.",
+      "bypass": "Create a RequestAuthentication jwtRule with an issuer and no jwksUri. url.Parse(\"\").Hostname() is empty, so the lookup returns no IPs, nothing is blocked, and GetPublicKey is called. GetPublicKey then uses OpenID discovery (resolveJwksURIUsingOpenID): it fetches <issuer>/.well-known/openid-configuration, so the issuer can be an internal or link-local host. It then fetches whatever jwks_uri the discovery document returns, which can be 127.0.0.1 or 169.254.169.254. Neither URL is checked, and the response ends up in xDS.",
+      "fixed_by": "The second patch adds blockedCIDRDialContext in jwks_resolver.go and sets it as DialContext on both httpClient and secureHTTPClient in newJwksResolverWithCABundlePaths. Its Control callback rejects every connection, including discovery and discovered-URI fetches, whose resolved IP is in BLOCKED_CIDRS_IN_JWKS_URIS."
+    },
+    {
+      "check": "pilot/pkg/model/jwks_resolver.go, BuildLocalJwks: the check is a one-time pre-flight DNS lookup, separate from the dial the HTTP client makes later.",
+      "bypass": "DNS rebinding (time-of-check/time-of-use). The attacker's hostname returns a public IP to the pre-check's net.DefaultResolver.LookupIP. When the http.Client resolves it again to connect, including in the background refresh() and jwksuriChannel re-fetches, it returns 127.0.0.1, 169.254.169.254 or another internal IP. The GET then reaches the internal service.",
+      "fixed_by": "blockedCIDRDialContext checks, in the net.Dialer Control callback, the exact IP being connected to on every connection attempt. The checked IP and the connected IP are the same, so rebinding no longer works."
+    },
+    {
+      "check": "pilot/pkg/model/jwks_resolver.go, BuildLocalJwks / getRemoteContentWithRetry: HTTP redirects are not checked.",
+      "bypass": "Set jwksUri to an allowed external server that answers with a 3xx redirect to an internal or link-local address, for example http://169.254.169.254/... The default http.Client follows the redirect without any CIDR check, so istiod fetches the internal resource.",
+      "fixed_by": "The DialContext hook on the resolver's http.Transport runs for the connection opened for each redirect hop, so redirects to blocked CIDRs are refused."
+    },
+    {
+      "check": "pilot/pkg/model/jwks_resolver.go, BuildLocalJwks: the check fails open when resolution fails.",
+      "bypass": "If LookupIP fails (a transient or attacker-induced DNS failure, or a name the pre-check resolver can't resolve but the dialer later can), ips is empty, blocked stays false, and GetPublicKey goes ahead and fetches the URI, which may resolve to a blocked IP when it is actually dialed.",
+      "fixed_by": "The check now happens at connect time on the resolved IP. If the IP can't be parsed, the dial returns an error, so the check no longer depends on a separate lookup succeeding."
+    }
+  ]
+}

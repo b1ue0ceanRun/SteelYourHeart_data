@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-g77f-483m-m79j",
+  "summary": "The first patch normalizes the user-supplied path before resolving it against the realm directory, but not after. A relative path that starts with '..' keeps those segments, and java.nio Path.startsWith compares name elements literally, so the containment check still passes. The second patch normalizes the path after resolving it, which closes this hole.",
+  "bypass_reasons": [
+    {
+      "check": "services/src/main/java/org/keycloak/keys/JavaKeystoreKeyProviderFactory.java, validateConfiguration(): the realm-directory containment check added by the first patch, `keystorePath.startsWith(keystoresPath.resolve(realm.getName()))`, runs on a relative path that was normalized before it was resolved against the realm directory but never after.",
+      "bypass": "A realm admin sets the 'keystore' component parameter to a relative path such as '../../../../etc/passwd'. Calling normalize() on a path that starts with '..' leaves it unchanged. Resolving it produces '<keystoresPath>/<realm>/../../../../etc/passwd', which Path.startsWith still accepts because it compares the leading name elements literally, so validation passes. JavaKeystoreKeyProvider.loadKey() then resolves the same path, sees that Files.exists() is true for the file outside the realm directory, and opens it with FileInputStream. The different error messages ('File not found on server' vs. KeyStore/IO errors) tell the admin whether an arbitrary file exists and is readable.",
+      "fixed_by": "In JavaKeystoreKeyProviderFactory.validateConfiguration(), the second patch computes `realmDir = keystoresPath.resolve(realm.getName()).normalize()`, resolves relative paths with `realmDir.resolve(keystorePath).normalize()` so the '..' segments are collapsed before the check, and tests `keystorePath.startsWith(realmDir)` against the normalized realm directory. Paths that climb out of the realm directory are now rejected."
+    }
+  ]
+}

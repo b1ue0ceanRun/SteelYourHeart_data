@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-c78w-2q4r-68r7",
+  "summary": "The second patch does not add update checks to the issue or agent PATCH routes. Those parts of the bypass report are still open after it, so they are not listed as gaps.",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai-platform/praisonai_platform/api/routes/projects.py, update_project (PATCH /workspaces/{workspace_id}/projects/{project_id}): it only requires require_workspace_member and has no owner/admin check, yet it lets the caller write lead_id. The delete_project guard added by the first patch trusts that same field: require_delete_permission(resource_owner_id=project.lead_id).",
+      "bypass": "A plain workspace member's direct DELETE of an owner-created project returns 403. The member then sends PATCH with {\"lead_id\": <own user id>}, which returns 200. After that, DELETE on the project passes require_delete_permission because lead_id now equals the member, so the owner's project is permanently deleted (204, then 404 for the owner).",
+      "fixed_by": "The second patch changes projects.py update_project to load the project before updating it and call require_delete_permission(workspace_id, user, session, resource_owner_id=project.lead_id). Only an admin/owner or the current lead can now patch the project, so a member can no longer reassign lead_id to themselves."
+    },
+    {
+      "check": "src/praisonai-platform/praisonai_platform/api/routes/dependencies.py, delete_dependency: the first patch only checks permission against the creator of the issue in the URL path (issue.creator_id). A dependency links two issues, and the other issue's creator is never checked.",
+      "bypass": "A member who created one issue in a dependency can delete it by putting their own issue's id in the URL path, even when the other side is someone else's issue. Example: owner's issue A depends on member's issue M, and the member calls DELETE /issues/M/dependencies/{dep_id}. The member removes links attached to other users' issues without owning them.",
+      "fixed_by": "The second patch makes dependencies.py delete_dependency look up the other issue in the dependency (scoped to the workspace) and also call require_delete_permission with other_issue.creator_id. Deletion now requires permission over both linked issues."
+    },
+    {
+      "check": "src/praisonai-platform/praisonai_platform/api/routes/labels.py, update_label: it only requires workspace membership, while the first patch made label delete admin/owner-only (require_delete_permission with no resource owner).",
+      "bypass": "A member who can no longer delete a workspace label can still PATCH it, renaming or recoloring it (for example to garbage). This damages shared labels just as deletion would, and it is the same update-versus-delete gap the bypass report describes.",
+      "fixed_by": "The second patch adds await require_workspace_admin(workspace_id, user, session) to labels.py update_label before svc.update, so label edits need the same admin/owner role as label deletion."
+    }
+  ]
+}

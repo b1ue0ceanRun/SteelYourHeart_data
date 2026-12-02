@@ -1,0 +1,797 @@
+The following is a fix for a prototype pollution vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable prototype pollution vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/compile/set.ts b/src/compile/set.ts
+--- a/src/compile/set.ts
++++ b/src/compile/set.ts
+@@ -1,6 +1,26 @@
+-import type { SetAST, VELOCITY_AST } from '../type';
++import type { Attribute, ReferencesAST, SetAST, VELOCITY_AST } from '../type';
+ import { applyMixins } from '../utils';
+ import { Compile } from './base-compile';
++
++const PROTO_KEY = '__proto__';
++const PROTOTYPE_CHAIN_KEYS = new Set(['constructor', 'prototype']);
++
++type SetPathTarget = {
++  blocked: boolean;
++  rootRef?: unknown;
++  shouldSetRoot?: boolean;
++  baseRef?: unknown;
++  key?: string;
++};
++
++function hasOwnProperty(baseRef: unknown, key: string): boolean {
++  return (
++    (typeof baseRef === 'object' || typeof baseRef === 'function') &&
++    baseRef !== null &&
++    Object.prototype.hasOwnProperty.call(baseRef, key)
++  );
++}
++
+ /**
+  * #set value
+  */
+@@ -20,6 +40,71 @@   getContext(idName: string) {
+     // not find local variable, return global context
+     return this.context;
+   }
++  private getPathKey(exp: Attribute): string {
++    if (exp.type === 'property') {
++      return exp.id;
++    }
++
++    if (exp.type === 'index' && exp.id) {
++      return String(this.getLiteral(exp.id as VELOCITY_AST));
++    }
++
++    return '';
++  }
++
++  private isBlockedPathKey(baseRef: unknown, key: string, isEnd: boolean): boolean {
++    if (key === PROTO_KEY) {
++      return true;
++    }
++
++    if (key === 'prototype' && typeof baseRef === 'function') {
++      return true;
++    }
++
++    return !isEnd && PROTOTYPE_CHAIN_KEYS.has(key) && !hasOwnProperty(baseRef, key);
++  }
++
++  private resolveSetPath(context: object, ref: ReferencesAST): SetPathTarget {
++    if (!ref.path) {
++      return { blocked: ref.id === PROTO_KEY };
++    }
++
++    if (ref.id === PROTO_KEY) {
++      return { blocked: true };
++    }
++
++    let rootRef = (context as Record<string, unknown>)[ref.id];
++    let shouldSetRoot = false;
++
++    if (typeof rootRef !== 'object') {
++      rootRef = {};
++      shouldSetRoot = true;
++    }
++
++    let baseRef = rootRef;
++
++    for (let i = 0; i < ref.path.length; i++) {
++      if (baseRef === undefined || baseRef === null) {
++        return { blocked: false, rootRef, shouldSetRoot };
++      }
++
++      const key = this.getPathKey(ref.path[i]);
++      const isEnd = ref.path.length === i + 1;
++
++      if (this.isBlockedPathKey(baseRef, key, isEnd)) {
++        return { blocked: true };
++      }
++
++      if (isEnd) {
++        return { blocked: false, rootRef, shouldSetRoot, baseRef, key };
++      }
++
++      baseRef = (baseRef as Record<string, unknown>)[key];
++    }
++
++    return { blocked: false, rootRef, shouldSetRoot };
++  }
++
+   /**
+    * parse #set
+    */
+@@ -33,6 +118,12 @@   setValue(ast: SetAST): void {
+       // fix #129
+     }
+ 
++    const setPath = this.resolveSetPath(context, ref);
++
++    if (setPath.blocked) {
++      return;
++    }
++
+     const valAst = ast.equal[1];
+     // eslint-disable-next-line @typescript-eslint/no-explicit-any
+     let val: any;
+@@ -48,42 +139,13 @@   setValue(ast: SetAST): void {
+       return;
+     }
+ 
+-    let baseRef = (context as Record<string, unknown>)[ref.id];
+-    if (typeof baseRef !== 'object') {
+-      baseRef = {};
++    if (setPath.shouldSetRoot) {
++      (context as Record<string, unknown>)[ref.id] = setPath.rootRef;
+     }
+ 
+-    (context as Record<string, unknown>)[ref.id] = baseRef;
+-    const len = ref.path ? ref.path.length : 0;
+-
+-    ref.path.some((exp, i) => {
+-      const isEnd = len === i + 1;
+-      let key: string;
+-
+-      if (exp.type === 'property') {
+-        key = exp.id;
+-      } else if (exp.type === 'index' && exp.id) {
+-        key = String(this.getLiteral(exp.id as VELOCITY_AST));
+-      } else {
+-        key = '';
+-      }
+-
+-      if (isEnd) {
+-        (baseRef as Record<string, unknown>)[key] = val;
+-        return true;
+-      }
+-
+-      baseRef = (baseRef as Record<string, unknown>)[key] as Record<string, unknown>;
+-
+-      // such as
+-      // #set($a.d.c2 = 2)
+-      // but $a.d is undefined, value set fail
+-      if (baseRef === undefined) {
+-        return true;
+-      }
+-
+-      return false;
+-    });
++    if (setPath.key !== undefined) {
++      (setPath.baseRef as Record<string, unknown>)[setPath.key] = val;
++    }
+   }
+ }
+ 
+
+===== src/compile/base-compile.ts:5-85 =====
+export class Compile extends Velocity {
+  /**
+   * @param context {object} context object
+   * @param macro   {object} self defined #macro
+   * @param silent {bool} if true, $foo variable will be output as is
+   * @return str
+   */
+  render(context?: RenderContext, macros?: Macros, silence?: boolean) {
+    this.silence = !!silence;
+    this.context = context || {};
+    this.macros = Object.assign(macros || {}, {
+      stop: () => {
+        this.runState.stop = true;
+        return '';
+      },
+    });
+
+    // eslint-disable-next-line no-prototype-builtins
+    if (!this.macros.hasOwnProperty('eval')) {
+      // add eval method to macros
+      Object.defineProperty(this.macros, 'eval', {
+        value: this.eval.bind(this),
+      });
+    }
+
+    return this.renderAstList();
+  }
+
+  renderAstList(asts?: VELOCITY_AST[], contextId?: string) {
+    let str = '';
+    asts = asts || this.asts;
+
+    if (contextId) {
+      if (contextId !== this.contextId && this.conditions.indexOf(contextId) === -1) {
+        this.conditions.unshift(contextId);
+      }
+
+      this.contextId = contextId;
+    } else {
+      this.contextId = '';
+    }
+
+    asts.forEach((ast: VELOCITY_AST) => {
+      // Exit immediately if stop state is entered
+      if (this.runState.stop === true) {
+        return false;
+      }
+
+      switch (ast.type) {
+        case 'references':
+          str += format(this.getReferences(ast, true));
+          break;
+
+        case 'set':
+          this.setValue(ast);
+          break;
+
+        case 'break':
+          this.runState.break = true;
+          break;
+
+        case 'macro_call':
+          str += this.getMacro(ast);
+          break;
+
+        case 'comment':
+          break;
+
+        case 'raw':
+          str += ast.value;
+          break;
+
+        default:
+          str += typeof ast === 'string' ? ast : this.getBlock(ast as unknown as VELOCITY_AST[]);
+          break;
+      }
+    });
+
+    return str;
+  }
+}
+
+===== src/compile/base.ts:15-43 =====
+  protected config: CompileConfig = {
+    /**
+     * if escapeHtml variable, is set true
+     * $foo value will handle by escapeHtml
+     */
+    escape: false,
+    // whiteList which no need escapeHtml
+    unescape: {},
+    valueMapper<T>(value: T) {
+      return value;
+    },
+  };
+
+  protected macrosStore: Record<
+    string,
+    {
+      asts: VELOCITY_AST[];
+      args: Param[];
+    }
+  > = {};
+
+  protected asts: VELOCITY_AST[];
+  protected runState = { stop: false, break: false };
+
+  constructor(asts: VELOCITY_AST[], config?: CompileConfig) {
+    this.asts = asts;
+    const customMethodHandlers = (config?.customMethodHandlers ?? []).concat(defaultMethodHandlers);
+    Object.assign(this.config, config, { customMethodHandlers });
+  }
+
+===== src/compile/literal.ts:17-68 =====
+  getLiteral(literal: LiteralAST | ReferencesAST): any {
+    const type = literal.type;
+
+    if (type === 'string') {
+      return this.getString(literal);
+    }
+
+    if (type === 'integer') {
+      return parseInt(literal.value, 10);
+    }
+
+    if (type === 'decimal') {
+      return parseFloat(literal.value);
+    }
+
+    if (type === 'array') {
+      return this.getArray(literal);
+    }
+
+    if (type === 'map') {
+      const ret: Record<string, unknown> = {};
+      const map = literal.value || {};
+
+      Object.keys(map).forEach((key: string) => {
+        ret[key] = this.getLiteral(map[key]);
+      });
+      return ret;
+    }
+
+    if (type === 'bool') {
+      return {
+        true: true,
+        false: false,
+        null: null,
+      }[literal.value];
+    }
+
+    return this.getReferences(literal);
+  }
+
+  /**
+   * Evaluate strings, for double-quoted strings, variable replacement needs to be done
+   */
+  getString(literal: StringAST) {
+    const val = literal.value;
+
+    if (literal.isEval && (val.indexOf('#') !== -1 || val.indexOf('$') !== -1)) {
+      return this.evalStr(val);
+    }
+
+    return val;
+  }
+
+===== src/compile/references.ts:17-116 =====
+  getReferences(ast: ReferencesAST, isVal?: boolean) {
+    if (ast.prue) {
+      const define = this.defines[ast.id];
+      if (Array.isArray(define)) {
+        return this.renderAstList(define);
+      }
+
+      if (this.config.unescape && ast.id in this.config.unescape) {
+        ast.prue = false;
+      }
+    }
+
+    const escape = this.config.escape;
+
+    const isSilent = this.silence || ast.leader === '$!';
+    const isFunction = ast.args !== undefined;
+    const context = this.context;
+    let ret = context[ast.id];
+    const local = this.getLocal(ast);
+
+    const text = getRefText(ast);
+
+    if (text in context) {
+      return ast.prue && escape ? convert(context[text]) : context[text];
+    }
+
+    if (ret !== undefined && isFunction) {
+      ret = this.getPropMethod(ast as unknown as Method, context, ast);
+    }
+
+    if (local.isLocal) ret = local['value'];
+
+    if (Array.isArray(ast.path)) {
+      ast.path.some((property) => {
+        if (ret === undefined) {
+          this._throw(ast, property);
+        }
+
+        // Third parameter, returns the subsequent parameter ast
+        ret = this.getAttributes(property, ret, ast);
+      });
+    }
+
+    if (isVal && ret === undefined) {
+      ret = isSilent ? '' : getRefText(ast);
+    }
+
+    ret = ast.prue && escape ? convert(ret) : ret;
+
+    return ret;
+  }
+
+  /**
+   * Get local variables used in macro and foreach loops
+   */
+  getLocal(ast: ReferencesAST) {
+    const id = ast.id;
+    const local = this.local;
+    let ret: unknown = false;
+
+    const isLocal = this.conditions.some((contextId: string) => {
+      const hasData = id in (local[contextId] as object);
+      if (hasData) {
+        const contextObj = local[contextId] as Record<string, unknown>;
+        ret = contextObj[id];
+      }
+
+      return hasData;
+    });
+
+    return {
+      value: ret,
+      isLocal,
+    };
+  }
+  /**
+   * $foo.bar property evaluation, the last two parameters are used in user-passed functions
+   * @param {object} property Property description, an object that mainly includes id, type and other definitions
+   * @param {object} baseRef Current execution chain result, e.g. for $a.b.c, the first baseRef is $a,
+   * the second is the return value of $a.b
+   * @private
+   */
+  getAttributes(property: Attribute, baseRef: unknown, ast: ReferencesAST) {
+    // fix #54
+    if (baseRef === null || baseRef === undefined) {
+      return undefined;
+    }
+
+    /**
+     * type corresponds to attribute in velocity.yy, three types: method, index, property
+     */
+    if (property.type === 'method') {
+      return this.getPropMethod(property, baseRef, ast);
+    }
+
+    if (property.type === 'property') {
+      return (baseRef as Record<string, unknown>)[property.id];
+    }
+    return this.getPropIndex(property, baseRef as object);
+  }
+
+===== src/compile/set.ts:1-152 =====
+import type { Attribute, ReferencesAST, SetAST, VELOCITY_AST } from '../type';
+import { applyMixins } from '../utils';
+import { Compile } from './base-compile';
+
+const PROTO_KEY = '__proto__';
+const PROTOTYPE_CHAIN_KEYS = new Set(['constructor', 'prototype']);
+
+type SetPathTarget = {
+  blocked: boolean;
+  rootRef?: unknown;
+  shouldSetRoot?: boolean;
+  baseRef?: unknown;
+  key?: string;
+};
+
+function hasOwnProperty(baseRef: unknown, key: string): boolean {
+  return (
+    (typeof baseRef === 'object' || typeof baseRef === 'function') &&
+    baseRef !== null &&
+    Object.prototype.hasOwnProperty.call(baseRef, key)
+  );
+}
+
+/**
+ * #set value
+ */
+export class SetValue extends Compile {
+  /**
+   * get variable from context, if run in block, return local context, else return global context
+   */
+  getContext(idName: string) {
+    const local = this.local;
+    // context find, from the conditions stack top to end
+    for (const condition of this.conditions) {
+      // eslint-disable-next-line no-prototype-builtins
+      if ((local[condition] as object).hasOwnProperty(idName)) {
+        return local[condition];
+      }
+    }
+    // not find local variable, return global context
+    return this.context;
+  }
+  private getPathKey(exp: Attribute): string {
+    if (exp.type === 'property') {
+      return exp.id;
+    }
+
+    if (exp.type === 'index' && exp.id) {
+      return String(this.getLiteral(exp.id as VELOCITY_AST));
+    }
+
+    return '';
+  }
+
+  private isBlockedPathKey(baseRef: unknown, key: string, isEnd: boolean): boolean {
+    if (key === PROTO_KEY) {
+      return true;
+    }
+
+    if (key === 'prototype' && typeof baseRef === 'function') {
+      return true;
+    }
+
+    return !isEnd && PROTOTYPE_CHAIN_KEYS.has(key) && !hasOwnProperty(baseRef, key);
+  }
+
+  private resolveSetPath(context: object, ref: ReferencesAST): SetPathTarget {
+    if (!ref.path) {
+      return { blocked: ref.id === PROTO_KEY };
+    }
+
+    if (ref.id === PROTO_KEY) {
+      return { blocked: true };
+    }
+
+    let rootRef = (context as Record<string, unknown>)[ref.id];
+    let shouldSetRoot = false;
+
+    if (typeof rootRef !== 'object') {
+      rootRef = {};
+      shouldSetRoot = true;
+    }
+
+    let baseRef = rootRef;
+
+    for (let i = 0; i < ref.path.length; i++) {
+      if (baseRef === undefined || baseRef === null) {
+        return { blocked: false, rootRef, shouldSetRoot };
+      }
+
+      const key = this.getPathKey(ref.path[i]);
+      const isEnd = ref.path.length === i + 1;
+
+      if (this.isBlockedPathKey(baseRef, key, isEnd)) {
+        return { blocked: true };
+      }
+
+      if (isEnd) {
+        return { blocked: false, rootRef, shouldSetRoot, baseRef, key };
+      }
+
+      baseRef = (baseRef as Record<string, unknown>)[key];
+    }
+
+    return { blocked: false, rootRef, shouldSetRoot };
+  }
+
+  /**
+   * parse #set
+   */
+  setValue(ast: SetAST): void {
+    const ref = ast.equal[0];
+    let context = this.getContext(ref.id) as object;
+
+    // @see #25
+    if (this.contextId && this.contextId.indexOf('macro:') === 0) {
+      context = this.context;
+      // fix #129
+    }
+
+    const setPath = this.resolveSetPath(context, ref);
+
+    if (setPath.blocked) {
+      return;
+    }
+
+    const valAst = ast.equal[1];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let val: any;
+
+    if (valAst.type === 'math') {
+      val = this.getExpression(valAst);
+    } else {
+      val = this.config.valueMapper?.(this.getLiteral(ast.equal[1]));
+    }
+
+    if (!ref.path) {
+      (context as Record<string, unknown>)[ref.id] = val;
+      return;
+    }
+
+    if (setPath.shouldSetRoot) {
+      (context as Record<string, unknown>)[ref.id] = setPath.rootRef;
+    }
+
+    if (setPath.key !== undefined) {
+      (setPath.baseRef as Record<string, unknown>)[setPath.key] = val;
+    }
+  }
+}
+
+applyMixins(Compile, [SetValue]);
+
+===== src/helper/index.ts:8-54 =====
+export function getRefText(ast: ReferencesAST | MacroCallAST) {
+  if (ast.type === 'macro_call') {
+    return `#${getMethodText(ast)}`;
+  }
+
+  let ret = ast?.leader || '';
+  const isFn = ast.args !== undefined;
+
+  if (ast.isWraped) ret += '{';
+
+  if (isFn) {
+    ret += getMethodText(ast);
+  } else {
+    ret += ast.id;
+  }
+
+  ast.path?.forEach((ref) => {
+    if (ref.type === 'method') {
+      ret += '.' + getMethodText(ref);
+      return;
+    }
+
+    if (ref.type === 'index') {
+      let text = '';
+      const id = ref.id;
+
+      if (id.type === 'integer') {
+        text = '' + id.value;
+      } else if (id.type === 'string') {
+        const sign = id.isEval ? '"' : "'";
+        text = sign + id.value + sign;
+      } else {
+        text = getRefText(id as ReferencesAST);
+      }
+
+      ret += '[' + text + ']';
+    }
+
+    if (ref.type === 'property') {
+      ret += '.' + ref.id;
+    }
+  });
+
+  if (ast.isWraped) ret += '}';
+
+  return ret;
+}
+
+===== src/parse/velocity.yy:165-306 =====
+equal
+  : references EQUAL expression 
+      { $$ = [$1, $3]; }
+  ;
+
+expression
+  : array
+      { $$ = $1; }
+  | map
+      { $$ = $1; }
+  | math
+      { $$ = $1; }
+  ;
+
+math
+  : math '||' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '||' }; }
+  | math '&&' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '&&' }; }
+  | math '+' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: $2 }; }
+  | math '-' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: $2 }; }
+  | math '*' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: $2 }; }
+  | math '/' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: $2 }; }
+  | math '%' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: $2 }; }
+  | math '>' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '>' }; }
+  | math '<' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '<' }; }
+  | math '==' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '==' }; }
+  | math '>=' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '>=' }; }
+  | math '<=' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '<=' }; }
+  | math '!=' math
+      { $$ = {type: 'math', expression: [$1, $3], operator: '!=' }; }
+  | parenthesis
+      { $$ = $1; }
+  | '-' parenthesis
+      { $$ = {type: 'math', expression: [$2], operator: 'minus' }; }
+  | '!' math
+      { $$ = {type: 'math', expression: [$2], operator: 'not' }; }
+  | references
+      { $$ = $1; }
+  | literal
+      { $$ = $1; }
+  ;
+
+parenthesis
+  : PARENTHESIS math CLOSE_PARENTHESIS
+      { $$ = {type: 'math', expression: [$2], operator: 'parenthesis' }; }
+  ;
+
+references
+  : DOLLAR brace_begin ID attributes brace_end
+      { $$ = {type: "references", id: $3, path: $4, isWraped: true, leader: $1 }; }
+  | DOLLAR ID attributes 
+      { $$ = {type: "references", id: $2, path: $3, leader: $1 }; }
+  | DOLLAR BOOL attributes 
+      { $$ = {type: "references", id: $2, path: $3, leader: $1 }; }
+  | DOLLAR BOOL
+      { $$ = {type: "references", id: $2, leader: $1 }; }
+  | DOLLAR brace_begin methodbd attributes brace_end
+      { $$ = {type: "references", id: $3.id, path: $4, isWraped: true, leader: $1, args: $3.args }; }
+  | DOLLAR methodbd attributes
+      { $$ = {type: "references", id: $2.id, path: $3, leader: $1, args: $2.args }; }
+  | DOLLAR ID 
+      { $$ = {type: "references", id: $2, leader: $1 }; }
+  | DOLLAR brace_begin ID brace_end
+      { $$ = {type: "references", id: $3, isWraped: true, leader: $1 }; }
+  | DOLLAR methodbd
+      { $$ = {type: "references", id: $2.id, leader: $1, args: $2.args }; }
+  | DOLLAR brace_begin methodbd brace_end
+      { $$ = {type: "references", id: $3.id, isWraped: true, args: $3.args, leader: $1 }; }
+  ;
+
+brace_begin
+  : VAR_BEGIN 
+      { $$ = $1; }
+  | MAP_BEGIN
+      { $$ = $1; }
+  ;
+
+brace_end
+  : VAR_END
+      { $$ = $1; }
+  | MAP_END
+      { $$ = $1; }
+  ;
+
+attributes
+  : attribute 
+      { $$ = [$1]; }
+  | attributes attribute 
+      { $$ = [].concat($1, $2); }
+  ;
+
+attribute
+  : method 
+      { $$ = {type:"method", id: $1.id, args: $1.args }; }
+  | index 
+      { $$ = {type: "index", id: $1 }; }
+  | property 
+      { $$ = {type: "property", id: $1 }; if ($1.type === 'content') $$ = $1; }
+  ;
+
+method
+  : DOT methodbd
+      { $$ = $2; }
+  ;
+
+methodbd
+  : ID PARENTHESIS params CLOSE_PARENTHESIS
+      { $$ = {id: $1, args: $3 }; }
+  | ID PARENTHESIS CLOSE_PARENTHESIS
+      { $$ = {id: $1, args: false }; }
+  ;
+
+params
+  : literals
+      { $$ = [$1]; }
+  | ID
+      { $$ = [ { type: 'runt', value: $1 } ]; }
+  | references
+      { $$ = [$1]; }
+  | params COMMA literals
+      { $$ = [].concat($1, $3); }
+  | params COMMA references
+      { $$ = [].concat($1, $3); }
+  ;
+
+property
+  : DOT ID
+      { $$ = $2; }
+  | DOT CONTENT
+      { $$ = {type: 'content', value: $1 + $2 }; }
+  ;
+
+===== src/utils.ts:7-18 =====
+export const applyMixins = (derivedCtor: any, constructors: any[]): void => {
+  constructors.forEach((baseCtor) => {
+    Object.getOwnPropertyNames(baseCtor.prototype).forEach((name) => {
+      if (name === 'constructor') return;
+      Object.defineProperty(
+        derivedCtor.prototype,
+        name,
+        Object.getOwnPropertyDescriptor(baseCtor.prototype, name) || Object.create(null)
+      );
+    });
+  });
+};

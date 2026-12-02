@@ -1,0 +1,218 @@
+The following is a fix for a CRLF injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java b/codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java
+--- a/codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java
++++ b/codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java
+@@ -43,6 +43,7 @@ public DefaultSmtpRequest(SmtpCommand command) {
+      */
+     public DefaultSmtpRequest(SmtpCommand command, CharSequence... parameters) {
+         this.command = ObjectUtil.checkNotNull(command, "command");
++        SmtpUtils.validateSMTPParameters(parameters);
+         this.parameters = SmtpUtils.toUnmodifiableList(parameters);
+     }
+ 
+@@ -55,6 +56,7 @@ public DefaultSmtpRequest(CharSequence command, CharSequence... parameters) {
+ 
+     DefaultSmtpRequest(SmtpCommand command, List<CharSequence> parameters) {
+         this.command = ObjectUtil.checkNotNull(command, "command");
++        SmtpUtils.validateSMTPParameters(parameters);
+         this.parameters = parameters != null ?
+                 Collections.unmodifiableList(parameters) : Collections.<CharSequence>emptyList();
+     }
+diff --git a/codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpUtils.java b/codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpUtils.java
+--- a/codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpUtils.java
++++ b/codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpUtils.java
+@@ -28,5 +28,49 @@ static List<CharSequence> toUnmodifiableList(CharSequence... sequences) {
+         return Collections.unmodifiableList(Arrays.asList(sequences));
+     }
+ 
++    /**
++     * Validates SMTP parameters to prevent SMTP command injection.
++     * Throws IllegalArgumentException if any parameter contains CRLF sequences.
++     */
++    static void validateSMTPParameters(CharSequence... parameters) {
++        if (parameters != null) {
++            for (CharSequence parameter : parameters) {
++                if (parameter != null) {
++                    validateSMTPParameter(parameter);
++                }
++            }
++        }
++    }
++
++    /**
++     * Validates SMTP parameters to prevent SMTP command injection.
++     * Throws IllegalArgumentException if any parameter contains CRLF sequences.
++     */
++    static void validateSMTPParameters(List<CharSequence> parameters) {
++        if (parameters != null) {
++            for (CharSequence parameter : parameters) {
++                if (parameter != null) {
++                    validateSMTPParameter(parameter);
++                }
++            }
++        }
++    }
++
++    private static void validateSMTPParameter(CharSequence parameter) {
++        if (parameter instanceof String) {
++            String paramStr = (String) parameter;
++            if (paramStr.indexOf('\r') != -1 || paramStr.indexOf('\n') != -1) {
++                throw new IllegalArgumentException("SMTP parameter contains CRLF characters: " + parameter);
++            }
++        } else {
++            for (int i = 0; i < parameter.length(); i++) {
++                char c = parameter.charAt(i);
++                if (c == '\r' || c == '\n') {
++                    throw new IllegalArgumentException("SMTP parameter contains CRLF characters: " + parameter);
++                }
++            }
++        }
++    }
++
+     private SmtpUtils() { }
+ }
+
+===== codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java:33-39 =====
+    /**
+     * Creates a new instance with the given command and no parameters.
+     */
+    public DefaultSmtpRequest(SmtpCommand command) {
+        this.command = ObjectUtil.checkNotNull(command, "command");
+        parameters = Collections.emptyList();
+    }
+
+===== codec-smtp/src/main/java/io/netty/handler/codec/smtp/DefaultSmtpRequest.java:41-64 =====
+    /**
+     * Creates a new instance with the given command and parameters.
+     */
+    public DefaultSmtpRequest(SmtpCommand command, CharSequence... parameters) {
+        this.command = ObjectUtil.checkNotNull(command, "command");
+        SmtpUtils.validateSMTPParameters(parameters);
+        this.parameters = SmtpUtils.toUnmodifiableList(parameters);
+    }
+
+    /**
+     * Creates a new instance with the given command and parameters.
+     */
+    public DefaultSmtpRequest(CharSequence command, CharSequence... parameters) {
+        this(SmtpCommand.valueOf(command), parameters);
+    }
+
+    DefaultSmtpRequest(SmtpCommand command, List<CharSequence> parameters) {
+        this.command = ObjectUtil.checkNotNull(command, "command");
+        SmtpUtils.validateSMTPParameters(parameters);
+        this.parameters = parameters != null ?
+                Collections.unmodifiableList(parameters) : Collections.<CharSequence>emptyList();
+    }
+
+    @Override
+
+===== codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpCommand.java:63-87 =====
+    /**
+     * Returns the {@link SmtpCommand} for the given command name.
+     */
+    public static SmtpCommand valueOf(CharSequence commandName) {
+        ObjectUtil.checkNotNull(commandName, "commandName");
+        SmtpCommand command = COMMANDS.get(commandName.toString());
+        return command != null ? command : new SmtpCommand(AsciiString.of(commandName));
+    }
+
+    private final AsciiString name;
+
+    private SmtpCommand(AsciiString name) {
+        this.name = name;
+    }
+
+    /**
+     * Return the command name.
+     */
+    public AsciiString name() {
+        return name;
+    }
+
+    void encode(ByteBuf buffer) {
+        ByteBufUtil.writeAscii(buffer, name);
+    }
+
+===== codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpRequestEncoder.java:52-80 =====
+    @Override
+    protected void encode(ChannelHandlerContext ctx, Object msg, List<Object> out) throws Exception {
+        if (msg instanceof SmtpRequest) {
+            final SmtpRequest req = (SmtpRequest) msg;
+            if (contentExpected) {
+                if (req.command().equals(SmtpCommand.RSET)) {
+                    contentExpected = false;
+                } else {
+                    throw new IllegalStateException("SmtpContent expected");
+                }
+            }
+            boolean release = true;
+            final ByteBuf buffer = ctx.alloc().buffer();
+            try {
+                req.command().encode(buffer);
+                boolean notEmpty = req.command() != SmtpCommand.EMPTY;
+                writeParameters(req.parameters(), buffer, notEmpty);
+                ByteBufUtil.writeShortBE(buffer, CRLF_SHORT);
+                out.add(buffer);
+                release = false;
+                if (req.command().isContentExpected()) {
+                    contentExpected = true;
+                }
+            } finally {
+                if (release) {
+                    buffer.release();
+                }
+            }
+        }
+
+===== codec-smtp/src/main/java/io/netty/handler/codec/smtp/SmtpUtils.java:28-76 =====
+        return Collections.unmodifiableList(Arrays.asList(sequences));
+    }
+
+    /**
+     * Validates SMTP parameters to prevent SMTP command injection.
+     * Throws IllegalArgumentException if any parameter contains CRLF sequences.
+     */
+    static void validateSMTPParameters(CharSequence... parameters) {
+        if (parameters != null) {
+            for (CharSequence parameter : parameters) {
+                if (parameter != null) {
+                    validateSMTPParameter(parameter);
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates SMTP parameters to prevent SMTP command injection.
+     * Throws IllegalArgumentException if any parameter contains CRLF sequences.
+     */
+    static void validateSMTPParameters(List<CharSequence> parameters) {
+        if (parameters != null) {
+            for (CharSequence parameter : parameters) {
+                if (parameter != null) {
+                    validateSMTPParameter(parameter);
+                }
+            }
+        }
+    }
+
+    private static void validateSMTPParameter(CharSequence parameter) {
+        if (parameter instanceof String) {
+            String paramStr = (String) parameter;
+            if (paramStr.indexOf('\r') != -1 || paramStr.indexOf('\n') != -1) {
+                throw new IllegalArgumentException("SMTP parameter contains CRLF characters: " + parameter);
+            }
+        } else {
+            for (int i = 0; i < parameter.length(); i++) {
+                char c = parameter.charAt(i);
+                if (c == '\r' || c == '\n') {
+                    throw new IllegalArgumentException("SMTP parameter contains CRLF characters: " + parameter);
+                }
+            }
+        }
+    }
+
+    private SmtpUtils() { }
+}

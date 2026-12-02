@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-9f46-w24h-69w4",
+  "summary": "The first patch checks only the URL the caller supplies. The HTTP clients it then uses still follow 3xx redirects without checking the new target. The second patch adds a CheckRedirect hook, checkRedirect, to every client from service/http_client.go. The hook runs ValidateURLWithFetchSetting on each redirect target. The patch also moves the download path off the default client and onto that shared client.",
+  "bypass_reasons": [
+    {
+      "check": "service/download.go, DoDownloadRequest (non-worker branch): ValidateURLWithFetchSetting checks only originUrl, and the file is then fetched with http.Get(originUrl). That uses Go's default client, which follows up to 10 redirects and checks none of them.",
+      "bypass": "The attacker supplies a public URL on an allowed port, such as http://attacker:8080/redirect. It passes the domain, IP and port checks. The server then answers with a 302 to http://127.0.0.1:8003/uid.txt. http.DefaultClient follows the redirect and fetches the internal resource. This is the SSRF to loopback/private addresses that the first patch was meant to block.",
+      "fixed_by": "service/download.go now calls GetHttpClient().Get(originUrl) instead of http.Get. In service/http_client.go, InitHttpClient now sets CheckRedirect: checkRedirect, and checkRedirect runs ValidateURLWithFetchSetting on every redirect target (req.URL). A redirect to a private IP or disallowed host is rejected."
+    },
+    {
+      "check": "service/webhook.go, SendWebhookNotify and service/user_notify.go, sendBarkNotify (non-worker branches): both check only the user-supplied webhookURL/finalURL. They then send with GetHttpClient(), which InitHttpClient built with no CheckRedirect, so redirects are followed without checks.",
+      "bypass": "A user sets a webhook or Bark URL on an allowed public host and port. When a notification fires, the host returns a 302 to an internal address, for example http://127.0.0.1:port/ or 169.254.169.254. The shared client follows it and sends the request to the internal service.",
+      "fixed_by": "service/http_client.go InitHttpClient now builds httpClient with CheckRedirect: checkRedirect, which checks every redirect hop with ValidateURLWithFetchSetting."
+    },
+    {
+      "check": "service/http_client.go, NewProxyHttpClient: the HTTP/HTTPS and SOCKS5 proxy clients were built with no CheckRedirect, so they follow redirects without checking them.",
+      "bypass": "A request sent through a proxy client to a URL that passes the checks can be redirected by a 302 to an internal or disallowed target. The client follows it without validation.",
+      "fixed_by": "Both proxy client constructors in NewProxyHttpClient now set CheckRedirect: checkRedirect."
+    }
+  ]
+}

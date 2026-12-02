@@ -1,0 +1,798 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/pkg/engine/apicall/apiCall.go b/pkg/engine/apicall/apiCall.go
+--- a/pkg/engine/apicall/apiCall.go
++++ b/pkg/engine/apicall/apiCall.go
+@@ -4,6 +4,8 @@
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"path"
++	"regexp"
+ 
+ 	"github.com/go-logr/logr"
+ 	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+@@ -12,12 +14,15 @@
+ 	"github.com/kyverno/kyverno/pkg/engine/variables"
+ )
+ 
++var namespacePathRegex = regexp.MustCompile(`^/api(s)?/.*?/namespaces/([^/]+)/?.*$`)
++
+ type apiCall struct {
+-	logger   logr.Logger
+-	jp       jmespath.Interface
+-	entry    kyvernov1.ContextEntry
+-	jsonCtx  enginecontext.Interface
+-	executor Executor
++	logger          logr.Logger
++	jp              jmespath.Interface
++	entry           kyvernov1.ContextEntry
++	jsonCtx         enginecontext.Interface
++	executor        Executor
++	policyNamespace string
+ }
+ 
+ func New(
+@@ -27,6 +32,7 @@ func New(
+ 	jsonCtx enginecontext.Interface,
+ 	client ClientInterface,
+ 	apiCallConfig APICallConfiguration,
++	policyNamespace string,
+ ) (*apiCall, error) {
+ 	if entry.APICall == nil {
+ 		return nil, fmt.Errorf("missing APICall in context entry %v", entry)
+@@ -35,11 +41,12 @@ func New(
+ 	executor := NewExecutor(logger, entry.Name, client, apiCallConfig)
+ 
+ 	return &apiCall{
+-		logger:   logger,
+-		jp:       jp,
+-		entry:    entry,
+-		jsonCtx:  jsonCtx,
+-		executor: executor,
++		logger:          logger,
++		jp:              jp,
++		entry:           entry,
++		jsonCtx:         jsonCtx,
++		executor:        executor,
++		policyNamespace: policyNamespace,
+ 	}, nil
+ }
+ 
+@@ -62,6 +69,19 @@ func (a *apiCall) Fetch(ctx context.Context) ([]byte, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to substitute variables in context entry %s %s: %v", a.entry.Name, a.entry.APICall.URLPath, err)
+ 	}
++
++	if a.policyNamespace != "" {
++		cleanPath := path.Clean(call.APICall.URLPath)
++		if matches := namespacePathRegex.FindStringSubmatch(cleanPath); len(matches) > 2 {
++			ns := matches[2]
++			if ns != a.policyNamespace {
++				return nil, fmt.Errorf("path %s refers to namespace %s, which is different from the policy namespace %s", cleanPath, ns, a.policyNamespace)
++			}
++		} else {
++			return nil, fmt.Errorf("path %s does not contain a namespace segment, which is required for namespaced policies", cleanPath)
++		}
++	}
++
+ 	data, err := a.Execute(ctx, &call.APICall)
+ 	if err != nil {
+ 		if data == nil && a.entry.APICall.Default != nil {
+diff --git a/pkg/engine/context/loaders/apicall.go b/pkg/engine/context/loaders/apicall.go
+--- a/pkg/engine/context/loaders/apicall.go
++++ b/pkg/engine/context/loaders/apicall.go
+@@ -13,14 +13,15 @@
+ )
+ 
+ type apiLoader struct {
+-	ctx       context.Context //nolint:containedctx
+-	logger    logr.Logger
+-	entry     kyvernov1.ContextEntry
+-	enginectx enginecontext.Interface
+-	jp        jmespath.Interface
+-	client    engineapi.RawClient
+-	config    apicall.APICallConfiguration
+-	data      []byte
++	ctx             context.Context //nolint:containedctx
++	logger          logr.Logger
++	entry           kyvernov1.ContextEntry
++	enginectx       enginecontext.Interface
++	jp              jmespath.Interface
++	client          engineapi.RawClient
++	config          apicall.APICallConfiguration
++	data            []byte
++	policyNamespace string
+ }
+ 
+ func NewAPILoader(
+@@ -31,15 +32,17 @@ func NewAPILoader(
+ 	jp jmespath.Interface,
+ 	client engineapi.RawClient,
+ 	apiCallConfig apicall.APICallConfiguration,
++	policyNamespace string,
+ ) enginecontext.Loader {
+ 	return &apiLoader{
+-		ctx:       ctx,
+-		logger:    logger,
+-		entry:     entry,
+-		enginectx: enginectx,
+-		jp:        jp,
+-		client:    client,
+-		config:    apiCallConfig,
++		ctx:             ctx,
++		logger:          logger,
++		entry:           entry,
++		enginectx:       enginectx,
++		jp:              jp,
++		client:          client,
++		config:          apiCallConfig,
++		policyNamespace: policyNamespace,
+ 	}
+ }
+ 
+@@ -48,7 +51,7 @@ func (a *apiLoader) HasLoaded() bool {
+ }
+ 
+ func (a *apiLoader) LoadData() error {
+-	executor, err := apicall.New(a.logger, a.jp, a.entry, a.enginectx, a.client, a.config)
++	executor, err := apicall.New(a.logger, a.jp, a.entry, a.enginectx, a.client, a.config, a.policyNamespace)
+ 	if err != nil {
+ 		return fmt.Errorf("failed to initiaize APICal: %w", err)
+ 	}
+diff --git a/pkg/engine/factories/contextloaderfactory.go b/pkg/engine/factories/contextloaderfactory.go
+--- a/pkg/engine/factories/contextloaderfactory.go
++++ b/pkg/engine/factories/contextloaderfactory.go
+@@ -18,10 +18,15 @@
+ type ContextLoaderFactoryOptions func(*contextLoader)
+ 
+ func DefaultContextLoaderFactory(cmResolver engineapi.ConfigmapResolver, opts ...ContextLoaderFactoryOptions) engineapi.ContextLoaderFactory {
+-	return func(_ kyvernov1.PolicyInterface, _ kyvernov1.Rule) engineapi.ContextLoader {
++	return func(policy kyvernov1.PolicyInterface, _ kyvernov1.Rule) engineapi.ContextLoader {
++		policyNamespace := ""
++		if policy != nil && policy.IsNamespaced() {
++			policyNamespace = policy.GetNamespace()
++		}
+ 		cl := &contextLoader{
+-			logger:     logging.WithName("DefaultContextLoaderFactory"),
+-			cmResolver: cmResolver,
++			logger:          logging.WithName("DefaultContextLoaderFactory"),
++			cmResolver:      cmResolver,
++			policyNamespace: policyNamespace,
+ 		}
+ 		for _, o := range opts {
+ 			o(cl)
+@@ -49,11 +54,12 @@ func WithGlobalContextStore(gctxStore loaders.Store) ContextLoaderFactoryOptions
+ }
+ 
+ type contextLoader struct {
+-	logger        logr.Logger
+-	cmResolver    engineapi.ConfigmapResolver
+-	initializers  []engineapi.Initializer
+-	apiCallConfig apicall.APICallConfiguration
+-	gctxStore     loaders.Store
++	logger          logr.Logger
++	cmResolver      engineapi.ConfigmapResolver
++	initializers    []engineapi.Initializer
++	apiCallConfig   apicall.APICallConfiguration
++	gctxStore       loaders.Store
++	policyNamespace string
+ }
+ 
+ func (l *contextLoader) Load(
+@@ -108,7 +114,7 @@ func (l *contextLoader) newLoader(
+ 		}
+ 	} else if entry.APICall != nil {
+ 		if client != nil {
+-			ldr := loaders.NewAPILoader(ctx, l.logger, entry, jsonContext, jp, client, l.apiCallConfig)
++			ldr := loaders.NewAPILoader(ctx, l.logger, entry, jsonContext, jp, client, l.apiCallConfig, l.policyNamespace)
+ 			return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+ 		} else {
+ 			l.logger.V(3).Info("disabled loading of APICall context entry", "name", entry.Name)
+
+===== cmd/internal/engine.go:28-58 =====
+func NewEngine(
+	ctx context.Context,
+	logger logr.Logger,
+	configuration config.Configuration,
+	metricsConfiguration config.MetricsConfiguration,
+	jp jmespath.Interface,
+	client dclient.Interface,
+	rclient registryclient.Client,
+	ivCache imageverifycache.Client,
+	kubeClient kubernetes.Interface,
+	kyvernoClient versioned.Interface,
+	secretLister corev1listers.SecretNamespaceLister,
+	apiCallConfig apicall.APICallConfiguration,
+	exceptionsSelector engineapi.PolicyExceptionSelector,
+	gctxStore loaders.Store,
+) engineapi.Engine {
+	configMapResolver := NewConfigMapResolver(ctx, logger, kubeClient, resyncPeriod)
+	logger = logger.WithName("engine")
+	logger.V(2).Info("setup engine...")
+	return engine.NewEngine(
+		configuration,
+		metricsConfiguration,
+		jp,
+		adapters.Client(client),
+		factories.DefaultRegistryClientFactory(adapters.RegistryClient(rclient), secretLister),
+		ivCache,
+		factories.DefaultContextLoaderFactory(configMapResolver, factories.WithAPICallConfig(apiCallConfig), factories.WithGlobalContextStore(gctxStore)),
+		exceptionsSelector,
+		nil,
+	)
+}
+
+===== cmd/internal/engine.go:87-111 =====
+func NewConfigMapResolver(
+	ctx context.Context,
+	logger logr.Logger,
+	kubeClient kubernetes.Interface,
+	resyncPeriod time.Duration,
+) engineapi.ConfigmapResolver {
+	logger = logger.WithName("configmap-resolver").WithValues("enableConfigMapCaching", enableConfigMapCaching)
+	logger.V(2).Info("setup config map resolver...")
+	clientBasedResolver, err := resolvers.NewClientBasedResolver(kubeClient)
+	checkError(logger, err, "failed to create client based resolver")
+	if !enableConfigMapCaching {
+		return clientBasedResolver
+	}
+	factory, err := resolvers.GetCacheInformerFactory(kubeClient, resyncPeriod)
+	checkError(logger, err, "failed to create cache informer factory")
+	informerBasedResolver, err := resolvers.NewInformerBasedResolver(factory.Core().V1().ConfigMaps().Lister())
+	checkError(logger, err, "failed to create informer based resolver")
+	configMapResolver, err := engineapi.NewNamespacedResourceResolver(informerBasedResolver, clientBasedResolver)
+	checkError(logger, err, "failed to create config map resolver")
+	// start informers and wait for cache sync
+	if !StartInformersAndWaitForCacheSync(ctx, logger, factory) {
+		checkError(logger, errors.New("failed to wait for cache sync"), "failed to wait for cache sync")
+	}
+	return configMapResolver
+}
+
+===== cmd/kyverno/main.go:535-551 =====
+		// engine
+		engine := internal.NewEngine(
+			signalCtx,
+			setup.Logger,
+			setup.Configuration,
+			setup.MetricsConfiguration,
+			setup.Jp,
+			setup.KyvernoDynamicClient,
+			setup.RegistryClient,
+			setup.ImageVerifyCacheClient,
+			setup.KubeClient,
+			setup.KyvernoClient,
+			setup.RegistrySecretLister,
+			apicall.NewAPICallConfiguration(maxAPICallResponseLength),
+			polexCache,
+			gcstore,
+		)
+
+===== pkg/engine/api/resolver.go:21-52 =====
+// ConfigmapResolver is an abstract interface used to resolve configmaps
+type ConfigmapResolver = NamespacedResourceResolver[*corev1.ConfigMap]
+
+// namespacedResourceResolverChain represents a chain of NamespacedResourceResolver
+type namespacedResourceResolverChain[T any] []NamespacedResourceResolver[T]
+
+// NewNamespacedResourceResolver creates a NamespacedResourceResolver from a NamespacedResourceResolver chain
+// It will try to resolve resources by iterating over individual resolvers until one finds the requested resource
+func NewNamespacedResourceResolver[T any](resolvers ...NamespacedResourceResolver[T]) (NamespacedResourceResolver[T], error) {
+	if len(resolvers) == 0 {
+		return nil, errors.New("no resolvers")
+	}
+	for _, resolver := range resolvers {
+		if resolver == nil {
+			return nil, errors.New("at least one resolver is nil")
+		}
+	}
+	return namespacedResourceResolverChain[T](resolvers), nil
+}
+
+func (chain namespacedResourceResolverChain[T]) Get(ctx context.Context, namespace, name string) (T, error) {
+	var lastErr error
+	for _, resolver := range chain {
+		r, err := resolver.Get(ctx, namespace, name)
+		if err == nil {
+			return r, nil
+		}
+		lastErr = err
+	}
+	var notFound T
+	return notFound, lastErr
+}
+
+===== pkg/engine/apicall/apiCall.go:1-160 =====
+package apicall
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path"
+	"regexp"
+
+	"github.com/go-logr/logr"
+	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	enginecontext "github.com/kyverno/kyverno/pkg/engine/context"
+	"github.com/kyverno/kyverno/pkg/engine/jmespath"
+	"github.com/kyverno/kyverno/pkg/engine/variables"
+)
+
+var namespacePathRegex = regexp.MustCompile(`^/api(s)?/.*?/namespaces/([^/]+)/?.*$`)
+
+type apiCall struct {
+	logger          logr.Logger
+	jp              jmespath.Interface
+	entry           kyvernov1.ContextEntry
+	jsonCtx         enginecontext.Interface
+	executor        Executor
+	policyNamespace string
+}
+
+func New(
+	logger logr.Logger,
+	jp jmespath.Interface,
+	entry kyvernov1.ContextEntry,
+	jsonCtx enginecontext.Interface,
+	client ClientInterface,
+	apiCallConfig APICallConfiguration,
+	policyNamespace string,
+) (*apiCall, error) {
+	if entry.APICall == nil {
+		return nil, fmt.Errorf("missing APICall in context entry %v", entry)
+	}
+
+	executor := NewExecutor(logger, entry.Name, client, apiCallConfig)
+
+	return &apiCall{
+		logger:          logger,
+		jp:              jp,
+		entry:           entry,
+		jsonCtx:         jsonCtx,
+		executor:        executor,
+		policyNamespace: policyNamespace,
+	}, nil
+}
+
+func (a *apiCall) FetchAndLoad(ctx context.Context) ([]byte, error) {
+	data, err := a.Fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := a.Store(data)
+	if err != nil {
+		return nil, err
+	}
+
+	return results, nil
+}
+
+func (a *apiCall) Fetch(ctx context.Context) ([]byte, error) {
+	call, err := variables.SubstituteAllInType(a.logger, a.jsonCtx, a.entry.APICall)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substitute variables in context entry %s %s: %v", a.entry.Name, a.entry.APICall.URLPath, err)
+	}
+
+	if a.policyNamespace != "" {
+		cleanPath := path.Clean(call.APICall.URLPath)
+		if matches := namespacePathRegex.FindStringSubmatch(cleanPath); len(matches) > 2 {
+			ns := matches[2]
+			if ns != a.policyNamespace {
+				return nil, fmt.Errorf("path %s refers to namespace %s, which is different from the policy namespace %s", cleanPath, ns, a.policyNamespace)
+			}
+		} else {
+			return nil, fmt.Errorf("path %s does not contain a namespace segment, which is required for namespaced policies", cleanPath)
+		}
+	}
+
+	data, err := a.Execute(ctx, &call.APICall)
+	if err != nil {
+		if data == nil && a.entry.APICall.Default != nil {
+			data = a.entry.APICall.Default.Raw
+			a.logger.V(4).Info("failed to substitute variable data for APICall, using default value", "default", data, "name", a.entry.Name, "URLPath", a.entry.APICall.URLPath, "error", err)
+			return data, nil
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func (a *apiCall) Store(data []byte) ([]byte, error) {
+	results, err := a.transformAndStore(data)
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (a *apiCall) Execute(ctx context.Context, call *kyvernov1.APICall) ([]byte, error) {
+	return a.executor.Execute(ctx, call)
+}
+
+func (a *apiCall) transformAndStore(jsonData []byte) ([]byte, error) {
+	if a.entry.APICall.Default != nil {
+		if string(jsonData) == string(a.entry.APICall.Default.Raw) {
+			err := a.jsonCtx.AddContextEntry(a.entry.Name, jsonData)
+			if err != nil {
+				return nil, fmt.Errorf("failed to add resource data to context entry %s: %w", a.entry.Name, err)
+			}
+
+			return jsonData, nil
+		}
+	}
+	if a.entry.APICall.JMESPath == "" {
+		err := a.jsonCtx.AddContextEntry(a.entry.Name, jsonData)
+		if err != nil {
+			return nil, fmt.Errorf("failed to add resource data to context entry %s: %w", a.entry.Name, err)
+		}
+
+		return jsonData, nil
+	}
+
+	path, err := variables.SubstituteAll(a.logger, a.jsonCtx, a.entry.APICall.JMESPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substitute variables in context entry %s JMESPath %s: %w", a.entry.Name, a.entry.APICall.JMESPath, err)
+	}
+
+	results, err := a.applyJMESPathJSON(path.(string), jsonData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to apply JMESPath %s for context entry %s: %w", path, a.entry.Name, err)
+	}
+
+	contextData, err := json.Marshal(results)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshall APICall data for context entry %s: %w", a.entry.Name, err)
+	}
+
+	err = a.jsonCtx.AddContextEntry(a.entry.Name, contextData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to add APICall results for context entry %s: %w", a.entry.Name, err)
+	}
+
+	a.logger.V(4).Info("added context data", "name", a.entry.Name, "len", len(contextData))
+	return contextData, nil
+}
+
+func (a *apiCall) applyJMESPathJSON(jmesPath string, jsonData []byte) (interface{}, error) {
+	var data interface{}
+	err := json.Unmarshal(jsonData, &data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal JSON: %s, error: %w", string(jsonData), err)
+	}
+	return a.jp.Search(jmesPath, data)
+}
+
+===== pkg/engine/context/loaders/apicall.go:13-48 =====
+)
+
+type apiLoader struct {
+	ctx             context.Context //nolint:containedctx
+	logger          logr.Logger
+	entry           kyvernov1.ContextEntry
+	enginectx       enginecontext.Interface
+	jp              jmespath.Interface
+	client          engineapi.RawClient
+	config          apicall.APICallConfiguration
+	data            []byte
+	policyNamespace string
+}
+
+func NewAPILoader(
+	ctx context.Context,
+	logger logr.Logger,
+	entry kyvernov1.ContextEntry,
+	enginectx enginecontext.Interface,
+	jp jmespath.Interface,
+	client engineapi.RawClient,
+	apiCallConfig apicall.APICallConfiguration,
+	policyNamespace string,
+) enginecontext.Loader {
+	return &apiLoader{
+		ctx:             ctx,
+		logger:          logger,
+		entry:           entry,
+		enginectx:       enginectx,
+		jp:              jp,
+		client:          client,
+		config:          apiCallConfig,
+		policyNamespace: policyNamespace,
+	}
+}
+
+
+===== pkg/engine/context/loaders/apicall.go:51-68 =====
+}
+
+func (a *apiLoader) LoadData() error {
+	executor, err := apicall.New(a.logger, a.jp, a.entry, a.enginectx, a.client, a.config, a.policyNamespace)
+	if err != nil {
+		return fmt.Errorf("failed to initiaize APICal: %w", err)
+	}
+	if a.data == nil {
+		var err error
+		if a.data, err = executor.Fetch(a.ctx); err != nil {
+			return fmt.Errorf("failed to fetch data for APICall: %w", err)
+		}
+	}
+	if _, err := executor.Store(a.data); err != nil {
+		return fmt.Errorf("failed to store data for APICall: %w", err)
+	}
+	return nil
+}
+
+===== pkg/engine/context/loaders/configmap.go:1-95 =====
+package loaders
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/go-logr/logr"
+	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	enginecontext "github.com/kyverno/kyverno/pkg/engine/context"
+	"github.com/kyverno/kyverno/pkg/engine/variables"
+)
+
+type configMapLoader struct {
+	ctx       context.Context //nolint:containedctx
+	logger    logr.Logger
+	entry     kyvernov1.ContextEntry
+	resolver  engineapi.ConfigmapResolver
+	enginectx enginecontext.Interface
+	data      []byte
+}
+
+func NewConfigMapLoader(
+	ctx context.Context,
+	logger logr.Logger,
+	entry kyvernov1.ContextEntry,
+	resolver engineapi.ConfigmapResolver,
+	enginectx enginecontext.Interface,
+) enginecontext.Loader {
+	return &configMapLoader{
+		ctx:       ctx,
+		logger:    logger,
+		entry:     entry,
+		resolver:  resolver,
+		enginectx: enginectx,
+	}
+}
+
+func (cml *configMapLoader) HasLoaded() bool {
+	return cml.data != nil
+}
+
+func (cml *configMapLoader) LoadData() error {
+	if cml.resolver == nil {
+		return fmt.Errorf("a ConfigmapResolver is required")
+	}
+
+	if cml.data == nil {
+		data, err := cml.fetchConfigMap()
+		if err != nil {
+			return fmt.Errorf("failed to retrieve config map for context entry %s: %v", cml.entry.Name, err)
+		}
+
+		cml.data = data
+	}
+
+	if err := cml.enginectx.AddContextEntry(cml.entry.Name, cml.data); err != nil {
+		return fmt.Errorf("failed to add config map for context entry %s: %v", cml.entry.Name, err)
+	}
+
+	return nil
+}
+
+func (cml *configMapLoader) fetchConfigMap() ([]byte, error) {
+	logger := cml.logger
+	entryName := cml.entry.Name
+	cmName := cml.entry.ConfigMap.Name
+	cmNamespace := cml.entry.ConfigMap.Namespace
+
+	contextData := make(map[string]interface{})
+	name, err := variables.SubstituteAll(logger, cml.enginectx, cml.entry.ConfigMap.Name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substitute variables in context %s configMap.name %s: %v", entryName, cmName, err)
+	}
+	namespace, err := variables.SubstituteAll(logger, cml.enginectx, cml.entry.ConfigMap.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to substitute variables in context %s configMap.namespace %s: %v", entryName, cmNamespace, err)
+	}
+	if namespace == "" {
+		namespace = "default"
+	}
+	obj, err := cml.resolver.Get(cml.ctx, namespace.(string), name.(string))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get configmap %s/%s : %v", namespace, name, err)
+	}
+	// extract configmap data
+	contextData["data"] = obj.Data
+	contextData["metadata"] = obj.ObjectMeta
+	data, err := json.Marshal(contextData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal configmap %s/%s: %v", namespace, name, err)
+	}
+	return data, nil
+}
+
+===== pkg/engine/context/resolvers/resolvers.go:14-42 =====
+type informerBasedResolver struct {
+	lister corev1listers.ConfigMapLister
+}
+
+func NewInformerBasedResolver(lister corev1listers.ConfigMapLister) (engineapi.ConfigmapResolver, error) {
+	if lister == nil {
+		return nil, errors.New("lister must not be nil")
+	}
+	return &informerBasedResolver{lister}, nil
+}
+
+func (i *informerBasedResolver) Get(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	return i.lister.ConfigMaps(namespace).Get(name)
+}
+
+type clientBasedResolver struct {
+	kubeClient kubernetes.Interface
+}
+
+func NewClientBasedResolver(client kubernetes.Interface) (engineapi.ConfigmapResolver, error) {
+	if client == nil {
+		return nil, errors.New("client must not be nil")
+	}
+	return &clientBasedResolver{client}, nil
+}
+
+func (c *clientBasedResolver) Get(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	return c.kubeClient.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+===== pkg/engine/factories/contextloaderfactory.go:1-144 =====
+package factories
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/go-logr/logr"
+	kyvernov1 "github.com/kyverno/kyverno/api/kyverno/v1"
+	engineapi "github.com/kyverno/kyverno/pkg/engine/api"
+	"github.com/kyverno/kyverno/pkg/engine/apicall"
+	enginecontext "github.com/kyverno/kyverno/pkg/engine/context"
+	"github.com/kyverno/kyverno/pkg/engine/context/loaders"
+	"github.com/kyverno/kyverno/pkg/engine/jmespath"
+	"github.com/kyverno/kyverno/pkg/logging"
+	"github.com/kyverno/kyverno/pkg/toggle"
+)
+
+type ContextLoaderFactoryOptions func(*contextLoader)
+
+func DefaultContextLoaderFactory(cmResolver engineapi.ConfigmapResolver, opts ...ContextLoaderFactoryOptions) engineapi.ContextLoaderFactory {
+	return func(policy kyvernov1.PolicyInterface, _ kyvernov1.Rule) engineapi.ContextLoader {
+		policyNamespace := ""
+		if policy != nil && policy.IsNamespaced() {
+			policyNamespace = policy.GetNamespace()
+		}
+		cl := &contextLoader{
+			logger:          logging.WithName("DefaultContextLoaderFactory"),
+			cmResolver:      cmResolver,
+			policyNamespace: policyNamespace,
+		}
+		for _, o := range opts {
+			o(cl)
+		}
+		return cl
+	}
+}
+
+func WithInitializer(initializer engineapi.Initializer) ContextLoaderFactoryOptions {
+	return func(cl *contextLoader) {
+		cl.initializers = append(cl.initializers, initializer)
+	}
+}
+
+func WithAPICallConfig(config apicall.APICallConfiguration) ContextLoaderFactoryOptions {
+	return func(cl *contextLoader) {
+		cl.apiCallConfig = config
+	}
+}
+
+func WithGlobalContextStore(gctxStore loaders.Store) ContextLoaderFactoryOptions {
+	return func(cl *contextLoader) {
+		cl.gctxStore = gctxStore
+	}
+}
+
+type contextLoader struct {
+	logger          logr.Logger
+	cmResolver      engineapi.ConfigmapResolver
+	initializers    []engineapi.Initializer
+	apiCallConfig   apicall.APICallConfiguration
+	gctxStore       loaders.Store
+	policyNamespace string
+}
+
+func (l *contextLoader) Load(
+	ctx context.Context,
+	jp jmespath.Interface,
+	client engineapi.RawClient,
+	rclientFactory engineapi.RegistryClientFactory,
+	contextEntries []kyvernov1.ContextEntry,
+	jsonContext enginecontext.Interface,
+) error {
+	for _, init := range l.initializers {
+		if err := init(jsonContext); err != nil {
+			return err
+		}
+	}
+	for _, entry := range contextEntries {
+		loader, err := l.newLoader(ctx, jp, client, rclientFactory, entry, jsonContext, l.gctxStore)
+		if err != nil {
+			return fmt.Errorf("failed to create deferred loader for context entry %s", entry.Name)
+		}
+		if loader != nil {
+			if toggle.FromContext(ctx).EnableDeferredLoading() {
+				if err := jsonContext.AddDeferredLoader(loader); err != nil {
+					return err
+				}
+			} else {
+				if err := loader.LoadData(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (l *contextLoader) newLoader(
+	ctx context.Context,
+	jp jmespath.Interface,
+	client engineapi.RawClient,
+	rclientFactory engineapi.RegistryClientFactory,
+	entry kyvernov1.ContextEntry,
+	jsonContext enginecontext.Interface,
+	gctx loaders.Store,
+) (enginecontext.DeferredLoader, error) {
+	if entry.ConfigMap != nil {
+		if l.cmResolver != nil {
+			ldr := loaders.NewConfigMapLoader(ctx, l.logger, entry, l.cmResolver, jsonContext)
+			return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+		} else {
+			l.logger.V(3).Info("disabled loading of ConfigMap context entry", "name", entry.Name)
+			return nil, nil
+		}
+	} else if entry.APICall != nil {
+		if client != nil {
+			ldr := loaders.NewAPILoader(ctx, l.logger, entry, jsonContext, jp, client, l.apiCallConfig, l.policyNamespace)
+			return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+		} else {
+			l.logger.V(3).Info("disabled loading of APICall context entry", "name", entry.Name)
+			return nil, nil
+		}
+	} else if entry.GlobalReference != nil {
+		if gctx != nil {
+			ldr := loaders.NewGCTXLoader(ctx, l.logger, entry, jsonContext, jp, gctx)
+			return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+		} else {
+			l.logger.V(3).Info("disabled loading of GlobalContext context entry", "name", entry.Name)
+			return nil, nil
+		}
+	} else if entry.ImageRegistry != nil {
+		if rclientFactory != nil {
+			ldr := loaders.NewImageDataLoader(ctx, l.logger, entry, jsonContext, jp, rclientFactory)
+			return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+		} else {
+			l.logger.V(3).Info("disabled loading of ImageRegistry context entry", "name", entry.Name)
+			return nil, nil
+		}
+	} else if entry.Variable != nil {
+		ldr := loaders.NewVariableLoader(l.logger, entry, jsonContext, jp)
+		return enginecontext.NewDeferredLoader(entry.Name, ldr, l.logger)
+	}
+	return nil, fmt.Errorf("missing ConfigMap|APICall|ImageRegistry|Variable in context entry %s", entry.Name)
+}

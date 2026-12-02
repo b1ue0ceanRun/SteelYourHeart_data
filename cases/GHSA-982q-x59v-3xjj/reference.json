@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-982q-x59v-3xjj",
+  "summary": "The first patch fixed CVE-2023-7002 only on the `url` path of handleQuickMigration(). It rawurlencoded the value, replaced some characters, and wrapped it in double quotes. The `file` parameter of restoreBackup() was left alone and still reaches exec(). The second patch also wraps `$url` in escapeshellarg() in handleQuickMigration(). That is extra hardening, not a separate bypass, because rawurlencode() already encodes every shell metacharacter. One side effect: in the second patch, escapeshellarg() runs before the filename regex, and the single quotes it adds can never match that regex. So valid CLI restores are likely rejected too, but the injection is closed either way.",
+  "bypass_reasons": [
+    {
+      "check": "includes/ajax.php, restoreBackup(): the CLI restore branch sets `$backupName = esc_attr($this->post['file'])`. esc_attr() is meant for HTML output and leaves shell metacharacters such as ; | $ ` && ( ) and spaces in place. The value is then joined, unquoted, into the `BMI_CLI_EXECUTABLE -f cli-handler.php bmi_restore <file> <remote>` command passed to exec(). The first patch added rawurlencode, character replacement and quoting only for `url` in handleQuickMigration().",
+      "bypass": "An administrator, or any user with the plugin's do_backups capability, sends a valid nonce in a restore-backup AJAX request with a `file` POST value like `x.zip;id>/tmp/p;#` or `x.zip$(cmd)`. When CLI restore is available (`$cli_result !== false`), the value passes through esc_attr() unchanged and goes into exec(). That runs arbitrary OS commands as the web-server user and gets around DISALLOW_FILE_EDIT and DISALLOW_FILE_MODS.",
+      "fixed_by": "includes/ajax.php, restoreBackup(): the second patch replaces esc_attr() with escapeshellarg($this->post['file']). It also rejects any name that doesn't match `^[A-Za-z0-9._-]+\\.(zip|tar|tar\\.gz)$`, and any name not found as a file under BMI_BACKUPS, before the command is built. Metacharacters therefore can no longer reach exec()."
+    }
+  ]
+}

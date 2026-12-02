@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-gx7g-q2xr-xm5f",
+  "summary": "The first patch only skips the role update when the LWP_PRO class is missing. Any site running the Pro add-on can still be exploited. The second patch removes role handling from this function completely.",
+  "bypass_reasons": [
+    {
+      "check": "login-with-phonenumber.php, lwp_update_password_action: the role update is wrapped only in `if (class_exists(LWP_PRO::class))`. It has no capability check (e.g. current_user_can('promote_users')) and no allowlist of permitted roles. `$role = sanitize_text_field($_GET['role'])` is still read from the request.",
+      "bypass": "On a site where the Login with phone number Pro plugin is active (so LWP_PRO exists), an authenticated Subscriber calls the lwp_update_password_action AJAX action with `role=administrator` in the query string. The class_exists gate passes. The attacker-supplied role is added to $update_array['role'], and wp_update_user() then runs on the attacker's own account, which raises it to Administrator (privilege escalation in versions 1.7.40–1.7.49).",
+      "fixed_by": "login-with-phonenumber.php, lwp_update_password_action (1.7.50): comments out reading `$_GET['role']` into $role, and comments out the whole `class_exists(LWP_PRO::class)` block that set `$update_array['role']`. The user-supplied role can no longer reach wp_update_user, whether or not Pro is installed."
+    }
+  ]
+}

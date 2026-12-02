@@ -1,0 +1,46 @@
+{
+  "id": "GHSA-wrr5-99h5-gq57",
+  "summary": "The first patch added `ctx.PublicOnly` and `checkTokenPublicOnly()`. It only attached the check to route groups that load a target user, repo, org or package. The `/api/v1/user` self-route group got no check at all. Even with one, `ctx.ContextUser` is nil on those routes, so the check would do nothing. The second patch sets `ContextUser` to the logged-in user, applies the check to the whole group, blocks sensitive self routes with `rejectPublicOnly()`, and filters several list routes with `ApplyPublicOnly`. It also fixes the check's switch, which only looked at the first matching scope category. Pure refactors with the same behaviour are not counted as gaps: `GetAll` orgs, `/repos/search` (no `AllLimited` difference there) and `/users/search`.",
+  "bypass_reasons": [
+    {
+      "check": "routers/api/v1/api.go, Routes(): the `/api/v1/user` group has only `tokenRequiresScopes(User)` and `reqToken()`. It never calls `checkTokenPublicOnly()`, and `ctx.ContextUser` is never set to `ctx.Doer`, so even an added check would see nil and pass.",
+      "bypass": "A private user (e.g. user31) creates a token with `public-only,write:user` or `public-only,read:user`. `GET /api/v1/users/user31` correctly returns 403. The same token still reaches the self routes for the private account. It can: read the profile and settings (`GET/PATCH /user`, `/user/settings`); list, add and delete emails (`/user/emails`); list and add SSH keys and GPG keys (`/user/keys`, `/user/gpg_keys`, `gpg_key_token`/`gpg_key_verify`); create and list OAuth2 apps, including the returned `client_secret` (`/user/applications/oauth2`); manage Actions secrets and variables; mint runner registration tokens; manage runners; list workflow runs and jobs (`/user/actions/...`); create and list user webhooks (`/user/hooks`); change the avatar; manage blocks; and list tracked times, stopwatches and teams.",
+      "fixed_by": "routers/api/v1/api.go: the `/user` group now runs `contextAuthenticatedUser()` (sets `ctx.ContextUser = ctx.Doer`) and then `checkTokenPublicOnly()`. Its User-category branch rejects public-only tokens when the logged-in user is not public. The patch also adds the new `rejectPublicOnly()` middleware, which blocks any public-only token outright. It is applied to `/settings`, `/emails`, `/actions`, `/keys`, `/applications`, `/gpg_keys`, `gpg_key_token`, `gpg_key_verify`, `POST /repos`, `/times`, `/stopwatches`, `/teams`, `/hooks`, `/avatar` and `/blocks`."
+    },
+    {
+      "check": "routers/api/v1/user/repo.go ListMyRepos and the `POST /user/repos` route (repo.Create): no public-only check on create, and the list query keeps `Private: ctx.IsSigned`.",
+      "bypass": "For a public user, the group-level user check passes. A token with `public-only,write:user,write:repository` can call `POST /api/v1/user/repos` with `private:true` and create a private repo. A token with `public-only,read:user,read:repository` can call `GET /api/v1/user/repos` and list the user's private repos, even though `GET /repos/{owner}/{repo}` returns 403 for those repos.",
+      "fixed_by": "`POST /user/repos` now runs `rejectPublicOnly()`. `ListMyRepos` calls `opts.ApplyPublicOnly(ctx.PublicOnly)`, which sets `Private=false` and `AllLimited=false`."
+    },
+    {
+      "check": "routers/api/v1/user/watch.go getWatchedRepos and user/star.go getStarredRepos: `IncludePrivate` is set from the caller and not limited for public-only tokens.",
+      "bypass": "`GET /api/v1/user/subscriptions` and `GET /api/v1/user/starred` with a public-only token from a public user return private repos the user watches or has starred. `GET /api/v1/users/{publicUser}/subscriptions` and `/starred` do the same when the caller has access to those repos.",
+      "fixed_by": "`WatchedReposOptions.ApplyPublicOnly` and `StarredReposOptions.ApplyPublicOnly` force `IncludePrivate=false` in `getWatchedRepos` and `getStarredRepos`."
+    },
+    {
+      "check": "routers/api/v1/user/repo.go listUserRepos (`GET /users/{username}/repos`): `Private` is `ctx.IsSigned`. `checkTokenPublicOnly` only checks whether the target user is public.",
+      "bypass": "A public-only token with `read:repository` and `read:user`, used against a public user (for example the token owner), lists that user's private repositories.",
+      "fixed_by": "`listUserRepos` calls `searchOpts.ApplyPublicOnly(ctx.PublicOnly)`."
+    },
+    {
+      "check": "routers/api/v1/api.go checkTokenPublicOnly: it uses a single switch that stops at the first matching category in the order Repository, Issue, Organization, User, and so on. Routes that need several categories are therefore checked against only one.",
+      "bypass": "`GET /api/v1/users/{privateUser}/orgs` and `/users/{privateUser}/orgs/{org}/permissions` require both User and Organization scopes. The Organization branch runs first and finds no org in context, so the private-user check never runs. A token with `public-only,read:user,read:organization` gets a private user's org membership. Separately, `/user/orgs` had no public-only check at all, and `listUserOrgs` did not filter by visibility, so private and limited-visibility orgs were returned.",
+      "fixed_by": "`checkTokenPublicOnly` now loops over every required category and applies each check. `/user/orgs` now runs `checkTokenPublicOnly()`. `listUserOrgs` calls `FindOrgOptions.ApplyPublicOnly`, which limits results to public orgs."
+    },
+    {
+      "check": "routers/api/v1/api.go `/notifications` group: only `tokenRequiresScopes(Notification)` is applied. The first patch's Notification check only looks at `ctx.Repo`, and that is nil here.",
+      "bypass": "A token with `public-only,read:notification` can list and read notification threads from private repositories via `GET /notifications` and `/notifications/threads/{id}`. It can also mark them read with PUT and PATCH.",
+      "fixed_by": "The `/notifications` group now has `rejectPublicOnly()`."
+    },
+    {
+      "check": "routers/api/v1/repo/repo.go GetByID (`/repositories/{id}`), plus repoAssignment for repo routes that never call `checkTokenPublicOnly`.",
+      "bypass": "`GET /api/v1/repositories/{id}` with a public-only `read:repository` token returns a private repository by its numeric ID. The route has no `checkTokenPublicOnly()`. The first patch marked this with a FIXME but left it unfixed.",
+      "fixed_by": "`GetByID` now checks `ctx.TokenCanAccessRepo(repo)` and returns 404 if it fails. `repoAssignment()` also checks `TokenCanAccessRepo`, so a public-only token cannot load a private repo on any route that uses `repoAssignment()`."
+    },
+    {
+      "check": "Activity feeds and issue search: ListUserActivityFeeds, ListOrgActivityFeeds and ListRepoActivityFeeds keep `IncludePrivate` set. `buildSearchIssuesRepoIDs` (SearchIssues) only cleared `Private` and kept `AllLimited=true`.",
+      "bypass": "A public-only token can read activity feeds for a public user, org or repo, and those feeds include events from private repos. `GET /repos/issues/search` with a public-only token still includes issues from repositories owned by limited-visibility users or orgs.",
+      "fixed_by": "`GetFeedsOptions.ApplyPublicOnly` forces `IncludePrivate=false` in all three feed handlers. `SearchRepoOptions.ApplyPublicOnly` clears both `Private` and `AllLimited` in issue search."
+    }
+  ]
+}

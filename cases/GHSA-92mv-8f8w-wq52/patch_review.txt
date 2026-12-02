@@ -1,0 +1,797 @@
+The following is a fix for a header injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable header injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/pkg/config/static/entrypoints.go b/pkg/config/static/entrypoints.go
+--- a/pkg/config/static/entrypoints.go
++++ b/pkg/config/static/entrypoints.go
+@@ -110,6 +110,7 @@ type TLSConfig struct {
+ type ForwardedHeaders struct {
+ 	Insecure   bool     `description:"Trust all forwarded headers." json:"insecure,omitempty" toml:"insecure,omitempty" yaml:"insecure,omitempty" export:"true"`
+ 	TrustedIPs []string `description:"Trust only forwarded headers from selected IPs." json:"trustedIPs,omitempty" toml:"trustedIPs,omitempty" yaml:"trustedIPs,omitempty"`
++	Connection []string `description:"List of Connection headers that are allowed to pass through the middleware chain before being removed." json:"connection,omitempty" toml:"connection,omitempty" yaml:"connection,omitempty"`
+ }
+ 
+ // ProxyProtocol contains Proxy-Protocol configuration.
+diff --git a/pkg/middlewares/auth/connectionheader.go b/pkg/middlewares/auth/connectionheader.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/middlewares/auth/connectionheader.go
+@@ -0,0 +1,46 @@
++package auth
++
++import (
++	"net/http"
++	"net/textproto"
++	"strings"
++
++	"golang.org/x/net/http/httpguts"
++)
++
++const (
++	connectionHeader = "Connection"
++	upgradeHeader    = "Upgrade"
++)
++
++// Remover removes hop-by-hop headers listed in the "Connection" header.
++// See RFC 7230, section 6.1.
++func Remover(next http.Handler) http.HandlerFunc {
++	return func(rw http.ResponseWriter, req *http.Request) {
++		var reqUpType string
++		if httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeHeader) {
++			reqUpType = req.Header.Get(upgradeHeader)
++		}
++
++		removeConnectionHeaders(req.Header)
++
++		if reqUpType != "" {
++			req.Header.Set(connectionHeader, upgradeHeader)
++			req.Header.Set(upgradeHeader, reqUpType)
++		} else {
++			req.Header.Del(connectionHeader)
++		}
++
++		next.ServeHTTP(rw, req)
++	}
++}
++
++func removeConnectionHeaders(h http.Header) {
++	for _, f := range h[connectionHeader] {
++		for _, sf := range strings.Split(f, ",") {
++			if sf = textproto.TrimString(sf); sf != "" {
++				h.Del(sf)
++			}
++		}
++	}
++}
+diff --git a/pkg/middlewares/auth/forward.go b/pkg/middlewares/auth/forward.go
+--- a/pkg/middlewares/auth/forward.go
++++ b/pkg/middlewares/auth/forward.go
+@@ -15,7 +15,6 @@
+ 	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+ 	"github.com/traefik/traefik/v2/pkg/log"
+ 	"github.com/traefik/traefik/v2/pkg/middlewares"
+-	"github.com/traefik/traefik/v2/pkg/middlewares/connectionheader"
+ 	"github.com/traefik/traefik/v2/pkg/tracing"
+ 	"github.com/vulcand/oxy/v2/forward"
+ 	"github.com/vulcand/oxy/v2/utils"
+@@ -90,7 +89,7 @@ func NewForward(ctx context.Context, next http.Handler, config dynamic.ForwardAu
+ 		fa.authResponseHeadersRegex = re
+ 	}
+ 
+-	return connectionheader.Remover(fa), nil
++	return Remover(fa), nil
+ }
+ 
+ func (fa *forwardAuth) GetTracingInformation() (string, ext.SpanKindEnum) {
+diff --git a/pkg/middlewares/connectionheader/connectionheader.go b/pkg/middlewares/connectionheader/connectionheader.go
+deleted file mode 100644
+--- a/pkg/middlewares/connectionheader/connectionheader.go
++++ /dev/null
+@@ -1,46 +0,0 @@
+-package connectionheader
+-
+-import (
+-	"net/http"
+-	"net/textproto"
+-	"strings"
+-
+-	"golang.org/x/net/http/httpguts"
+-)
+-
+-const (
+-	connectionHeader = "Connection"
+-	upgradeHeader    = "Upgrade"
+-)
+-
+-// Remover removes hop-by-hop headers listed in the "Connection" header.
+-// See RFC 7230, section 6.1.
+-func Remover(next http.Handler) http.HandlerFunc {
+-	return func(rw http.ResponseWriter, req *http.Request) {
+-		var reqUpType string
+-		if httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeHeader) {
+-			reqUpType = req.Header.Get(upgradeHeader)
+-		}
+-
+-		removeConnectionHeaders(req.Header)
+-
+-		if reqUpType != "" {
+-			req.Header.Set(connectionHeader, upgradeHeader)
+-			req.Header.Set(upgradeHeader, reqUpType)
+-		} else {
+-			req.Header.Del(connectionHeader)
+-		}
+-
+-		next.ServeHTTP(rw, req)
+-	}
+-}
+-
+-func removeConnectionHeaders(h http.Header) {
+-	for _, f := range h[connectionHeader] {
+-		for _, sf := range strings.Split(f, ",") {
+-			if sf = textproto.TrimString(sf); sf != "" {
+-				h.Del(sf)
+-			}
+-		}
+-	}
+-}
+diff --git a/pkg/middlewares/forwardedheaders/forwarded_header.go b/pkg/middlewares/forwardedheaders/forwarded_header.go
+--- a/pkg/middlewares/forwardedheaders/forwarded_header.go
++++ b/pkg/middlewares/forwardedheaders/forwarded_header.go
+@@ -3,10 +3,13 @@
+ import (
+ 	"net"
+ 	"net/http"
++	"net/textproto"
+ 	"os"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/traefik/traefik/v2/pkg/ip"
++	"golang.org/x/net/http/httpguts"
+ )
+ 
+ const (
+@@ -42,19 +45,20 @@
+ // Unless insecure is set,
+ // it first removes all the existing values for those headers if the remote address is not one of the trusted ones.
+ type XForwarded struct {
+-	insecure   bool
+-	trustedIps []string
+-	ipChecker  *ip.Checker
+-	next       http.Handler
+-	hostname   string
++	insecure          bool
++	trustedIPs        []string
++	connectionHeaders []string
++	ipChecker         *ip.Checker
++	next              http.Handler
++	hostname          string
+ }
+ 
+ // NewXForwarded creates a new XForwarded.
+-func NewXForwarded(insecure bool, trustedIps []string, next http.Handler) (*XForwarded, error) {
++func NewXForwarded(insecure bool, trustedIPs []string, connectionHeaders []string, next http.Handler) (*XForwarded, error) {
+ 	var ipChecker *ip.Checker
+-	if len(trustedIps) > 0 {
++	if len(trustedIPs) > 0 {
+ 		var err error
+-		ipChecker, err = ip.NewChecker(trustedIps)
++		ipChecker, err = ip.NewChecker(trustedIPs)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -66,11 +70,12 @@ func NewXForwarded(insecure bool, trustedIps []string, next http.Handler) (*XFor
+ 	}
+ 
+ 	return &XForwarded{
+-		insecure:   insecure,
+-		trustedIps: trustedIps,
+-		ipChecker:  ipChecker,
+-		next:       next,
+-		hostname:   hostname,
++		insecure:          insecure,
++		trustedIPs:        trustedIPs,
++		connectionHeaders: connectionHeaders,
++		ipChecker:         ipChecker,
++		next:              next,
++		hostname:          hostname,
+ 	}, nil
+ }
+ 
+@@ -189,9 +194,53 @@ func (x *XForwarded) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 
+ 	x.rewrite(r)
+ 
++	x.removeConnectionHeaders(r)
++
+ 	x.next.ServeHTTP(w, r)
+ }
+ 
++func (x *XForwarded) removeConnectionHeaders(req *http.Request) {
++	var reqUpType string
++	if httpguts.HeaderValuesContainsToken(req.Header[connection], upgrade) {
++		reqUpType = unsafeHeader(req.Header).Get(upgrade)
++	}
++
++	var connectionHopByHopHeaders []string
++	for _, f := range req.Header[connection] {
++		for _, sf := range strings.Split(f, ",") {
++			if sf = textproto.TrimString(sf); sf != "" {
++				// Connection header cannot dictate to remove X- headers managed by Traefik,
++				// as per rfc7230 https://datatracker.ietf.org/doc/html/rfc7230#section-6.1,
++				// A proxy or gateway MUST ... and then remove the Connection header field itself
++				// (or replace it with the intermediary's own connection options for the forwarded message).
++				if slices.Contains(xHeaders, sf) {
++					continue
++				}
++
++				// Keep headers allowed through the middleware chain.
++				if slices.Contains(x.connectionHeaders, sf) {
++					connectionHopByHopHeaders = append(connectionHopByHopHeaders, sf)
++					continue
++				}
++
++				// Apply Connection header option.
++				req.Header.Del(sf)
++			}
++		}
++	}
++
++	if reqUpType != "" {
++		connectionHopByHopHeaders = append(connectionHopByHopHeaders, upgrade)
++		unsafeHeader(req.Header).Set(upgrade, reqUpType)
++	}
++	if len(connectionHopByHopHeaders) > 0 {
++		unsafeHeader(req.Header).Set(connection, strings.Join(connectionHopByHopHeaders, ","))
++		return
++	}
++
++	unsafeHeader(req.Header).Del(connection)
++}
++
+ // unsafeHeader allows to manage Header values.
+ // Must be used only when the header name is already a canonical key.
+ type unsafeHeader map[string][]string
+diff --git a/pkg/middlewares/headers/headers.go b/pkg/middlewares/headers/headers.go
+--- a/pkg/middlewares/headers/headers.go
++++ b/pkg/middlewares/headers/headers.go
+@@ -10,7 +10,6 @@
+ 	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+ 	"github.com/traefik/traefik/v2/pkg/log"
+ 	"github.com/traefik/traefik/v2/pkg/middlewares"
+-	"github.com/traefik/traefik/v2/pkg/middlewares/connectionheader"
+ 	"github.com/traefik/traefik/v2/pkg/tracing"
+ )
+ 
+@@ -69,12 +68,11 @@ func New(ctx context.Context, next http.Handler, cfg dynamic.Headers, name strin
+ 
+ 	if hasCustomHeaders || hasCorsHeaders {
+ 		logger.Debugf("Setting up customHeaders/Cors from %v", cfg)
+-		h, err := NewHeader(nextHandler, cfg)
++		var err error
++		handler, err = NewHeader(nextHandler, cfg)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-
+-		handler = connectionheader.Remover(h)
+ 	}
+ 
+ 	return &headers{
+diff --git a/pkg/server/server_entrypoint_tcp.go b/pkg/server/server_entrypoint_tcp.go
+--- a/pkg/server/server_entrypoint_tcp.go
++++ b/pkg/server/server_entrypoint_tcp.go
+@@ -565,6 +565,7 @@ func createHTTPServer(ctx context.Context, ln net.Listener, configuration *stati
+ 	handler, err = forwardedheaders.NewXForwarded(
+ 		configuration.ForwardedHeaders.Insecure,
+ 		configuration.ForwardedHeaders.TrustedIPs,
++		configuration.ForwardedHeaders.Connection,
+ 		next)
+ 	if err != nil {
+ 		return nil, err
+
+===== pkg/config/static/entrypoints.go:109-116 =====
+// ForwardedHeaders Trust client forwarding headers.
+type ForwardedHeaders struct {
+	Insecure   bool     `description:"Trust all forwarded headers." json:"insecure,omitempty" toml:"insecure,omitempty" yaml:"insecure,omitempty" export:"true"`
+	TrustedIPs []string `description:"Trust only forwarded headers from selected IPs." json:"trustedIPs,omitempty" toml:"trustedIPs,omitempty" yaml:"trustedIPs,omitempty"`
+	Connection []string `description:"List of Connection headers that are allowed to pass through the middleware chain before being removed." json:"connection,omitempty" toml:"connection,omitempty" yaml:"connection,omitempty"`
+}
+
+// ProxyProtocol contains Proxy-Protocol configuration.
+
+===== pkg/middlewares/auth/connectionheader.go:1-46 =====
+package auth
+
+import (
+	"net/http"
+	"net/textproto"
+	"strings"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+const (
+	connectionHeader = "Connection"
+	upgradeHeader    = "Upgrade"
+)
+
+// Remover removes hop-by-hop headers listed in the "Connection" header.
+// See RFC 7230, section 6.1.
+func Remover(next http.Handler) http.HandlerFunc {
+	return func(rw http.ResponseWriter, req *http.Request) {
+		var reqUpType string
+		if httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeHeader) {
+			reqUpType = req.Header.Get(upgradeHeader)
+		}
+
+		removeConnectionHeaders(req.Header)
+
+		if reqUpType != "" {
+			req.Header.Set(connectionHeader, upgradeHeader)
+			req.Header.Set(upgradeHeader, reqUpType)
+		} else {
+			req.Header.Del(connectionHeader)
+		}
+
+		next.ServeHTTP(rw, req)
+	}
+}
+
+func removeConnectionHeaders(h http.Header) {
+	for _, f := range h[connectionHeader] {
+		for _, sf := range strings.Split(f, ",") {
+			if sf = textproto.TrimString(sf); sf != "" {
+				h.Del(sf)
+			}
+		}
+	}
+}
+
+===== pkg/middlewares/auth/forward.go:1-39 =====
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/opentracing/opentracing-go/ext"
+	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+	"github.com/traefik/traefik/v2/pkg/log"
+	"github.com/traefik/traefik/v2/pkg/middlewares"
+	"github.com/traefik/traefik/v2/pkg/tracing"
+	"github.com/vulcand/oxy/v2/forward"
+	"github.com/vulcand/oxy/v2/utils"
+)
+
+const (
+	xForwardedURI     = "X-Forwarded-Uri"
+	xForwardedMethod  = "X-Forwarded-Method"
+	forwardedTypeName = "ForwardedAuthType"
+)
+
+// hopHeaders Hop-by-hop headers to be removed in the authentication request.
+// http://www.w3.org/Protocols/rfc2616/rfc2616-sec13.html
+// Proxy-Authorization header is forwarded to the authentication server (see https://tools.ietf.org/html/rfc7235#section-4.4).
+var hopHeaders = []string{
+	forward.Connection,
+	forward.KeepAlive,
+	forward.Te, // canonicalized version of "TE"
+	forward.Trailers,
+	forward.TransferEncoding,
+	forward.Upgrade,
+}
+
+===== pkg/middlewares/auth/forward.go:52-95 =====
+// NewForward creates a forward auth middleware.
+func NewForward(ctx context.Context, next http.Handler, config dynamic.ForwardAuth, name string) (http.Handler, error) {
+	log.FromContext(middlewares.GetLoggerCtx(ctx, name, forwardedTypeName)).Debug("Creating middleware")
+
+	fa := &forwardAuth{
+		address:             config.Address,
+		authResponseHeaders: config.AuthResponseHeaders,
+		next:                next,
+		name:                name,
+		trustForwardHeader:  config.TrustForwardHeader,
+		authRequestHeaders:  config.AuthRequestHeaders,
+	}
+
+	// Ensure our request client does not follow redirects
+	fa.client = http.Client{
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Timeout: 30 * time.Second,
+	}
+
+	if config.TLS != nil {
+		tlsConfig, err := config.TLS.CreateTLSConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create client TLS configuration: %w", err)
+		}
+
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = tlsConfig
+		fa.client.Transport = tr
+	}
+
+	if config.AuthResponseHeadersRegex != "" {
+		re, err := regexp.Compile(config.AuthResponseHeadersRegex)
+		if err != nil {
+			return nil, fmt.Errorf("error compiling regular expression %s: %w", config.AuthResponseHeadersRegex, err)
+		}
+		fa.authResponseHeadersRegex = re
+	}
+
+	return Remover(fa), nil
+}
+
+func (fa *forwardAuth) GetTracingInformation() (string, ext.SpanKindEnum) {
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:1-81 =====
+package forwardedheaders
+
+import (
+	"net"
+	"net/http"
+	"net/textproto"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/traefik/traefik/v2/pkg/ip"
+	"golang.org/x/net/http/httpguts"
+)
+
+const (
+	xForwardedProto             = "X-Forwarded-Proto"
+	xForwardedFor               = "X-Forwarded-For"
+	xForwardedHost              = "X-Forwarded-Host"
+	xForwardedPort              = "X-Forwarded-Port"
+	xForwardedServer            = "X-Forwarded-Server"
+	xForwardedURI               = "X-Forwarded-Uri"
+	xForwardedMethod            = "X-Forwarded-Method"
+	xForwardedTLSClientCert     = "X-Forwarded-Tls-Client-Cert"
+	xForwardedTLSClientCertInfo = "X-Forwarded-Tls-Client-Cert-Info"
+	xRealIP                     = "X-Real-Ip"
+	connection                  = "Connection"
+	upgrade                     = "Upgrade"
+)
+
+var xHeaders = []string{
+	xForwardedProto,
+	xForwardedFor,
+	xForwardedHost,
+	xForwardedPort,
+	xForwardedServer,
+	xForwardedURI,
+	xForwardedMethod,
+	xForwardedTLSClientCert,
+	xForwardedTLSClientCertInfo,
+	xRealIP,
+}
+
+// XForwarded is an HTTP handler wrapper that sets the X-Forwarded headers,
+// and other relevant headers for a reverse-proxy.
+// Unless insecure is set,
+// it first removes all the existing values for those headers if the remote address is not one of the trusted ones.
+type XForwarded struct {
+	insecure          bool
+	trustedIPs        []string
+	connectionHeaders []string
+	ipChecker         *ip.Checker
+	next              http.Handler
+	hostname          string
+}
+
+// NewXForwarded creates a new XForwarded.
+func NewXForwarded(insecure bool, trustedIPs []string, connectionHeaders []string, next http.Handler) (*XForwarded, error) {
+	var ipChecker *ip.Checker
+	if len(trustedIPs) > 0 {
+		var err error
+		ipChecker, err = ip.NewChecker(trustedIPs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "localhost"
+	}
+
+	return &XForwarded{
+		insecure:          insecure,
+		trustedIPs:        trustedIPs,
+		connectionHeaders: connectionHeaders,
+		ipChecker:         ipChecker,
+		next:              next,
+		hostname:          hostname,
+	}, nil
+}
+
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:139-246 =====
+func (x *XForwarded) rewrite(outreq *http.Request) {
+	if clientIP, _, err := net.SplitHostPort(outreq.RemoteAddr); err == nil {
+		clientIP = removeIPv6Zone(clientIP)
+
+		if unsafeHeader(outreq.Header).Get(xRealIP) == "" {
+			unsafeHeader(outreq.Header).Set(xRealIP, clientIP)
+		}
+	}
+
+	xfProto := unsafeHeader(outreq.Header).Get(xForwardedProto)
+	if xfProto == "" {
+		// TODO: is this expected to set the X-Forwarded-Proto header value to
+		// ws(s) as the underlying request used to upgrade the connection is
+		// made over HTTP(S)?
+		if isWebsocketRequest(outreq) {
+			if outreq.TLS != nil {
+				unsafeHeader(outreq.Header).Set(xForwardedProto, "wss")
+			} else {
+				unsafeHeader(outreq.Header).Set(xForwardedProto, "ws")
+			}
+		} else {
+			if outreq.TLS != nil {
+				unsafeHeader(outreq.Header).Set(xForwardedProto, "https")
+			} else {
+				unsafeHeader(outreq.Header).Set(xForwardedProto, "http")
+			}
+		}
+	}
+
+	if xfPort := unsafeHeader(outreq.Header).Get(xForwardedPort); xfPort == "" {
+		unsafeHeader(outreq.Header).Set(xForwardedPort, forwardedPort(outreq))
+	}
+
+	if xfHost := unsafeHeader(outreq.Header).Get(xForwardedHost); xfHost == "" && outreq.Host != "" {
+		unsafeHeader(outreq.Header).Set(xForwardedHost, outreq.Host)
+	}
+
+	// Per https://www.rfc-editor.org/rfc/rfc2616#section-4.2, the Forwarded IPs list is in
+	// the same order as the values in the X-Forwarded-For header(s).
+	if xffs := unsafeHeader(outreq.Header).Values(xForwardedFor); len(xffs) > 0 {
+		unsafeHeader(outreq.Header).Set(xForwardedFor, strings.Join(xffs, ", "))
+	}
+
+	if x.hostname != "" {
+		unsafeHeader(outreq.Header).Set(xForwardedServer, x.hostname)
+	}
+}
+
+// ServeHTTP implements http.Handler.
+func (x *XForwarded) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !x.insecure && !x.isTrustedIP(r.RemoteAddr) {
+		for _, h := range xHeaders {
+			unsafeHeader(r.Header).Del(h)
+		}
+	}
+
+	x.rewrite(r)
+
+	x.removeConnectionHeaders(r)
+
+	x.next.ServeHTTP(w, r)
+}
+
+func (x *XForwarded) removeConnectionHeaders(req *http.Request) {
+	var reqUpType string
+	if httpguts.HeaderValuesContainsToken(req.Header[connection], upgrade) {
+		reqUpType = unsafeHeader(req.Header).Get(upgrade)
+	}
+
+	var connectionHopByHopHeaders []string
+	for _, f := range req.Header[connection] {
+		for _, sf := range strings.Split(f, ",") {
+			if sf = textproto.TrimString(sf); sf != "" {
+				// Connection header cannot dictate to remove X- headers managed by Traefik,
+				// as per rfc7230 https://datatracker.ietf.org/doc/html/rfc7230#section-6.1,
+				// A proxy or gateway MUST ... and then remove the Connection header field itself
+				// (or replace it with the intermediary's own connection options for the forwarded message).
+				if slices.Contains(xHeaders, sf) {
+					continue
+				}
+
+				// Keep headers allowed through the middleware chain.
+				if slices.Contains(x.connectionHeaders, sf) {
+					connectionHopByHopHeaders = append(connectionHopByHopHeaders, sf)
+					continue
+				}
+
+				// Apply Connection header option.
+				req.Header.Del(sf)
+			}
+		}
+	}
+
+	if reqUpType != "" {
+		connectionHopByHopHeaders = append(connectionHopByHopHeaders, upgrade)
+		unsafeHeader(req.Header).Set(upgrade, reqUpType)
+	}
+	if len(connectionHopByHopHeaders) > 0 {
+		unsafeHeader(req.Header).Set(connection, strings.Join(connectionHopByHopHeaders, ","))
+		return
+	}
+
+	unsafeHeader(req.Header).Del(connection)
+}
+
+// unsafeHeader allows to manage Header values.
+// Must be used only when the header name is already a canonical key.
+type unsafeHeader map[string][]string
+
+===== pkg/middlewares/headers/headers.go:1-18 =====
+// Package headers Middleware based on https://github.com/unrolled/secure.
+package headers
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/opentracing/opentracing-go/ext"
+	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+	"github.com/traefik/traefik/v2/pkg/log"
+	"github.com/traefik/traefik/v2/pkg/middlewares"
+	"github.com/traefik/traefik/v2/pkg/tracing"
+)
+
+const (
+	typeName = "Headers"
+)
+
+===== pkg/middlewares/headers/headers.go:43-82 =====
+// New creates a Headers middleware.
+func New(ctx context.Context, next http.Handler, cfg dynamic.Headers, name string) (http.Handler, error) {
+	// HeaderMiddleware -> SecureMiddleWare -> next
+	mCtx := middlewares.GetLoggerCtx(ctx, name, typeName)
+	logger := log.FromContext(mCtx)
+	logger.Debug("Creating middleware")
+
+	handleDeprecation(mCtx, &cfg)
+
+	hasSecureHeaders := cfg.HasSecureHeadersDefined()
+	hasCustomHeaders := cfg.HasCustomHeadersDefined()
+	hasCorsHeaders := cfg.HasCorsHeadersDefined()
+
+	if !hasSecureHeaders && !hasCustomHeaders && !hasCorsHeaders {
+		return nil, errors.New("headers configuration not valid")
+	}
+
+	var handler http.Handler
+	nextHandler := next
+
+	if hasSecureHeaders {
+		logger.Debugf("Setting up secureHeaders from %v", cfg)
+		handler = newSecure(next, cfg, name)
+		nextHandler = handler
+	}
+
+	if hasCustomHeaders || hasCorsHeaders {
+		logger.Debugf("Setting up customHeaders/Cors from %v", cfg)
+		var err error
+		handler, err = NewHeader(nextHandler, cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &headers{
+		handler: handler,
+		name:    name,
+	}, nil
+}
+
+===== pkg/server/server_entrypoint_tcp.go:552-656 =====
+func createHTTPServer(ctx context.Context, ln net.Listener, configuration *static.EntryPoint, withH2c bool, reqDecorator *requestdecorator.RequestDecorator) (*httpServer, error) {
+	if configuration.HTTP2.MaxConcurrentStreams < 0 {
+		return nil, errors.New("max concurrent streams value must be greater than or equal to zero")
+	}
+
+	httpSwitcher := middlewares.NewHandlerSwitcher(router.BuildDefaultHTTPRouter())
+
+	next, err := alice.New(requestdecorator.WrapHandler(reqDecorator)).Then(httpSwitcher)
+	if err != nil {
+		return nil, err
+	}
+
+	var handler http.Handler
+	handler, err = forwardedheaders.NewXForwarded(
+		configuration.ForwardedHeaders.Insecure,
+		configuration.ForwardedHeaders.TrustedIPs,
+		configuration.ForwardedHeaders.Connection,
+		next)
+	if err != nil {
+		return nil, err
+	}
+
+	handler = denyFragment(handler)
+	if configuration.HTTP.EncodeQuerySemicolons {
+		handler = encodeQuerySemicolons(handler)
+	} else {
+		handler = http.AllowQuerySemicolons(handler)
+	}
+
+	if withH2c {
+		handler = h2c.NewHandler(handler, &http2.Server{
+			MaxConcurrentStreams: uint32(configuration.HTTP2.MaxConcurrentStreams),
+		})
+	}
+
+	debugConnection := os.Getenv(debugConnectionEnv) != ""
+	if debugConnection || (configuration.Transport != nil && (configuration.Transport.KeepAliveMaxTime > 0 || configuration.Transport.KeepAliveMaxRequests > 0)) {
+		handler = newKeepAliveMiddleware(handler, configuration.Transport.KeepAliveMaxRequests, configuration.Transport.KeepAliveMaxTime)
+	}
+
+	serverHTTP := &http.Server{
+		Handler:      handler,
+		ErrorLog:     httpServerLogger,
+		ReadTimeout:  time.Duration(configuration.Transport.RespondingTimeouts.ReadTimeout),
+		WriteTimeout: time.Duration(configuration.Transport.RespondingTimeouts.WriteTimeout),
+		IdleTimeout:  time.Duration(configuration.Transport.RespondingTimeouts.IdleTimeout),
+	}
+	if debugConnection || (configuration.Transport != nil && (configuration.Transport.KeepAliveMaxTime > 0 || configuration.Transport.KeepAliveMaxRequests > 0)) {
+		serverHTTP.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+			cState := &connState{Start: time.Now()}
+			if debugConnection {
+				clientConnectionStatesMu.Lock()
+				clientConnectionStates[getConnKey(c)] = cState
+				clientConnectionStatesMu.Unlock()
+			}
+			return context.WithValue(ctx, connStateKey, cState)
+		}
+
+		if debugConnection {
+			serverHTTP.ConnState = func(c net.Conn, state http.ConnState) {
+				clientConnectionStatesMu.Lock()
+				if clientConnectionStates[getConnKey(c)] != nil {
+					clientConnectionStates[getConnKey(c)].State = state.String()
+				}
+				clientConnectionStatesMu.Unlock()
+			}
+		}
+	}
+
+	prevConnContext := serverHTTP.ConnContext
+	serverHTTP.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		// This adds an empty struct in order to store a RoundTripper in the ConnContext in case of Kerberos or NTLM.
+		ctx = service.AddTransportOnContext(ctx)
+		if prevConnContext != nil {
+			return prevConnContext(ctx, c)
+		}
+		return ctx
+	}
+
+	// ConfigureServer configures HTTP/2 with the MaxConcurrentStreams option for the given server.
+	// Also keeping behavior the same as
+	// https://cs.opensource.google/go/go/+/refs/tags/go1.17.7:src/net/http/server.go;l=3262
+	if !strings.Contains(os.Getenv("GODEBUG"), "http2server=0") {
+		err = http2.ConfigureServer(serverHTTP, &http2.Server{
+			MaxConcurrentStreams: uint32(configuration.HTTP2.MaxConcurrentStreams),
+			NewWriteScheduler:    func() http2.WriteScheduler { return http2.NewPriorityWriteScheduler(nil) },
+		})
+		if err != nil {
+			return nil, fmt.Errorf("configure HTTP/2 server: %w", err)
+		}
+	}
+
+	listener := newHTTPForwarder(ln)
+	go func() {
+		err := serverHTTP.Serve(listener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.FromContext(ctx).Errorf("Error while starting server: %v", err)
+		}
+	}()
+	return &httpServer{
+		Server:    serverHTTP,
+		Forwarder: listener,
+		Switcher:  httpSwitcher,
+	}, nil
+}

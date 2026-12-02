@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-985r-q3qp-299h",
+  "summary": "The first patch guarded only overwritePassword(). Three other endpoints in the same file still take a userId from the request body and change that user without checking who is asking. The second patch adds the same rule to all three: a non-SuperAdmin cannot change a SuperAdmin or a protected account.",
+  "bypass_reasons": [
+    {
+      "check": "phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php, editUser(): the only check is userHasPermission(USER_EDIT). Nothing checks whether the caller is a SuperAdmin or whether the target is a SuperAdmin or protected account.",
+      "bypass": "A non-SuperAdmin admin with the delegable edit_user right sends PUT admin/api/user/edit with a valid update-user-data CSRF token, its own (or any) userId, and is_superadmin set to a truthy value. The request reaches $user->setSuperAdmin((bool)$isSuperAdmin) and gives that account full SuperAdmin rights. The same request can also change the status of a SuperAdmin or protected account, reset its 2FA, or edit its user data, which works around the overwritePassword guard.",
+      "fixed_by": "editUser() now reads $actingIsSuperAdmin. It returns 403 when a non-SuperAdmin sends a truthy is_superadmin, and 403 when a non-SuperAdmin targets a SuperAdmin or protected user. setSuperAdmin() is now called only when the caller is a SuperAdmin."
+    },
+    {
+      "check": "phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php, updateUserRights(): the only check is userHasPermission(USER_EDIT). The caller may grant rights it does not hold itself, and nothing checks whether the target is protected.",
+      "bypass": "A non-SuperAdmin admin with edit_user sends admin/api/user/update-rights with its own or another userId and a userRights list containing rights it lacks, such as editconfig. The request runs refuseAllUserRights() and then grantUserRight() for each right, so the caller can escalate privileges or rewrite the rights of a SuperAdmin or protected account.",
+      "fixed_by": "updateUserRights() now checks, for a non-SuperAdmin caller, that the caller holds every requested right (perm->hasPermission(actingUserId, right)) and returns 403 otherwise. It also returns 403 when a non-SuperAdmin targets a SuperAdmin or protected user, and both checks run before refuseAllUserRights() and grantUserRight()."
+    },
+    {
+      "check": "phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php, activate(): looks up the user from the userId in the request and calls activateUser() without checking the target.",
+      "bypass": "A non-SuperAdmin admin calls admin/api/user/activate with the userId of a SuperAdmin or protected account. activateUser() then changes that account's status (and may reset its password or send a notification), even though the patched invariant says such accounts must not be altered. This one has lower impact than the other two.",
+      "fixed_by": "activate() now returns 403 after getUserById() when the caller is not a SuperAdmin and the target is a SuperAdmin or has status 'protected'."
+    }
+  ]
+}

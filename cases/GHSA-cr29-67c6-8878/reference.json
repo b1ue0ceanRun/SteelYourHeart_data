@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-cr29-67c6-8878",
+  "summary": "The first patch only checks parameters for CR/LF; the command name, which can be any caller-supplied string via SmtpCommand.valueOf, is still unchecked. The second patch checks it in the SmtpCommand constructor.",
+  "bypass_reasons": [
+    {
+      "check": "codec-smtp SmtpCommand constructor / SmtpCommand.valueOf (and DefaultSmtpRequest(CharSequence command, ...)): the first patch's SmtpUtils.validateSMTPParameters is only applied to the parameters in DefaultSmtpRequest's constructors. Nothing checks the command name for CR/LF.",
+      "bypass": "A caller-controlled command name containing CRLF, e.g. new DefaultSmtpRequest(\"NOOP\\r\\nMAIL FROM:<ceo@trusted.com>\\r\\nRCPT TO:<victim@x>\\r\\nDATA\\r\\n...\") or SmtpCommand.valueOf(...) with such a string. valueOf creates a new SmtpCommand for unknown names without any checks. SmtpRequestEncoder then writes the command name to the connection as-is, so arbitrary SMTP commands are injected and emails can be forged, even when all parameters are clean.",
+      "fixed_by": "codec-smtp SmtpCommand.java private constructor SmtpCommand(AsciiString name) now calls SmtpUtils.validateSMTPParameter(name), made package-private in SmtpUtils.java. Every command name, including those created by valueOf, is checked, and CR or LF throws IllegalArgumentException."
+    }
+  ]
+}

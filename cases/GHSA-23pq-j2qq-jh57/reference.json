@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-23pq-j2qq-jh57",
+  "summary": "The first patch added the users_can_register check only in Wpfnl_Public's opt-in submit callback, so it covered one of the three registration paths. The two AJAX handlers in Ajax_Handler still decided whether to register from a value in the request and never checked the site-wide setting. The second patch adds the site-wide check inside create_user_optin_allow_registration(), which all three paths call, and makes both AJAX paths read the registration switch from saved form or block settings instead of the request.",
+  "bypass_reasons": [
+    {
+      "check": "includes/core/classes/class-wpfnl-ajax-handler.php, Ajax_Handler::optin_form_submission (Elementor/shortcode opt-in AJAX handler). After the first patch it still calls create_user_optin_allow_registration() whenever $user_info['optin_allow_registration'] == 'yes'. It never checks get_option('users_can_register'), and its nonce check (check_ajax_referer) is commented out.",
+      "bypass": "An unauthenticated attacker sends a POST to the opt-in AJAX action with step_id and postData. postData includes an email and optin_allow_registration=yes. The handler takes the flag from the request and calls Ajax_Handler::create_user_optin_allow_registration(), which creates a subscriber account even though site registration is turned off.",
+      "fixed_by": "The second patch makes create_user_optin_allow_registration() return early when get_option('users_can_register') is false. The call site now checks the saved $form['settings']['allow_registration'] instead of the request value. The patch also restores check_ajax_referer('optin_form_nonce', 'security') in optin_form_submission."
+    },
+    {
+      "check": "includes/core/classes/class-wpfnl-ajax-handler.php, the Gutenberg opt-in form handler in Ajax_Handler. It still calls create_user_optin_allow_registration() whenever $post_data['optin_allow_registration'] == 'yes', without checking users_can_register.",
+      "bypass": "An unauthenticated attacker submits the Gutenberg opt-in form AJAX request with an email and optin_allow_registration=yes in the post data. This reaches create_user_optin_allow_registration() and creates a WordPress account even though site registration is turned off.",
+      "fixed_by": "The same early return on users_can_register in create_user_optin_allow_registration() closes this path. The call condition now uses the server-side block attribute $block_attr['registration_checkbox'] instead of the request-supplied optin_allow_registration."
+    }
+  ]
+}

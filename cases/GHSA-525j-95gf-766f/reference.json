@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-525j-95gf-766f",
+  "summary": "The second patch also includes changes that don't relate to this fix: owner checks on share delete and patch, a switch to html/template, and SourceURL/CanEditShare fields. They don't close a bypass of the first patch's password protection, so they are not listed as gaps.",
+  "bypass_reasons": [
+    {
+      "check": "backend/http/share.go, shareInfoHandler (public /public/api/share/info, formerly /public/api/shareinfo). The first patch only stopped this handler from setting DownloadURL with getShareURL(r, hash, true, shareLink.Token). It never cleared the DownloadURL field that commonShare copies from shareLink.CommonShare. Separately, convertToFrontendShareResponse sets s.DownloadURL = getShareURL(r, s.Hash, true, s.Token) on the share.Link object it is given. That object comes from the share store, so the tokenized URL stays on the stored share.",
+      "bypass": "First, the owner creates, lists, gets or updates the share through an authenticated handler (sharePostHandler, shareListHandler, shareGetHandler or sharePatchHandler). Each one calls convertToFrontendShareResponse, which writes the tokenized DownloadURL onto the stored Link. After that, an unauthenticated user with only the share hash calls GET /public/api/share/info?hash=<hash>. The response still contains downloadURL=.../public/api/resources/download?hash=<hash>&token=<share token>, along with hasPassword:true. Opening that URL downloads the password-protected file without the password.",
+      "fixed_by": "The second patch adds commonShare.DownloadURL = \"\" in backend/http/share.go, shareInfoHandler, before the JSON response is rendered. Now the public share info endpoint never returns a stored tokenized download URL, whatever earlier handlers wrote onto the stored Link."
+    }
+  ]
+}

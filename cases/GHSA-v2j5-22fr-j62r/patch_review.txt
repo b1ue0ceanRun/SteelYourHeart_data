@@ -1,0 +1,1189 @@
+The following is a fix for an authentication bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authentication bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/client/src/main/java/org/asynchttpclient/netty/channel/ChannelManager.java b/client/src/main/java/org/asynchttpclient/netty/channel/ChannelManager.java
+--- a/client/src/main/java/org/asynchttpclient/netty/channel/ChannelManager.java
++++ b/client/src/main/java/org/asynchttpclient/netty/channel/ChannelManager.java
+@@ -1219,7 +1219,8 @@ public void call() {
+     }
+ 
+     public void drainChannelAndOffer(Channel channel, NettyResponseFuture<?> future) {
+-        drainChannelAndOffer(channel, future, future.isKeepAlive(), future.getPartitionKey());
++        drainChannelAndOffer(channel, future, future.isKeepAlive(),
++                PrincipalScopedPartitionKey.scope(future.getPartitionKey(), future.getRealm()));
+     }
+ 
+     public void drainChannelAndOffer(Channel channel, NettyResponseFuture<?> future, boolean keepAlive, Object partitionKey) {
+diff --git a/client/src/main/java/org/asynchttpclient/netty/channel/PrincipalScopedPartitionKey.java b/client/src/main/java/org/asynchttpclient/netty/channel/PrincipalScopedPartitionKey.java
+new file mode 100644
+--- /dev/null
++++ b/client/src/main/java/org/asynchttpclient/netty/channel/PrincipalScopedPartitionKey.java
+@@ -0,0 +1,92 @@
++/*
++ *    Copyright (c) 2026 AsyncHttpClient Project. All rights reserved.
++ *
++ *    Licensed under the Apache License, Version 2.0 (the "License");
++ *    you may not use this file except in compliance with the License.
++ *    You may obtain a copy of the License at
++ *
++ *        http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *    Unless required by applicable law or agreed to in writing, software
++ *    distributed under the License is distributed on an "AS IS" BASIS,
++ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *    See the License for the specific language governing permissions and
++ *    limitations under the License.
++ */
++package org.asynchttpclient.netty.channel;
++
++import org.asynchttpclient.Realm;
++
++import java.util.Objects;
++
++/**
++ * Channel-pool partition key for schemes that authenticate the connection rather than the request.
++ *
++ * <p>NTLM and Negotiate complete a handshake once and the server then treats every later request arriving
++ * on that socket as coming from the identity that authenticated it. The regular partition key describes
++ * only where the connection goes, so a socket one principal authenticated could be handed to a request
++ * belonging to another, and the server would serve it as the first principal. Nothing on the wire shows the
++ * identity changed, because the second request carries no authentication headers of its own.
++ *
++ * <p>Folding the principal into the key keeps those connections separated. Basic and Digest need no such
++ * thing: they authenticate each request and their credentials travel with it.
++ *
++ * <p>If a site that offers a connection to the pool and a site that polls for one ever disagree about
++ * whether to scope, the poll simply misses and a new connection is opened. That costs reuse, never
++ * correctness, which is the right way round for this to fail.
++ */
++public final class PrincipalScopedPartitionKey {
++
++    private final Object baseKey;
++    private final Realm.AuthScheme scheme;
++    private final String principal;
++
++    private PrincipalScopedPartitionKey(Object baseKey, Realm.AuthScheme scheme, String principal) {
++        this.baseKey = baseKey;
++        this.scheme = scheme;
++        this.principal = principal;
++    }
++
++    /**
++     * Wraps {@code baseKey} with the authenticated identity when {@code realm} uses a scheme that
++     * authenticates the connection, and returns {@code baseKey} unchanged otherwise. Every site that
++     * derives a pool key must apply this the same way.
++     */
++    public static Object scope(Object baseKey, Realm realm) {
++        if (realm == null || realm.getPrincipal() == null || !authenticatesTheConnection(realm.getScheme())) {
++            return baseKey;
++        }
++        return new PrincipalScopedPartitionKey(baseKey, realm.getScheme(), realm.getPrincipal());
++    }
++
++    private static boolean authenticatesTheConnection(Realm.AuthScheme scheme) {
++        return scheme == Realm.AuthScheme.NTLM
++                || scheme == Realm.AuthScheme.KERBEROS
++                || scheme == Realm.AuthScheme.SPNEGO;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) {
++            return true;
++        }
++        if (o == null || getClass() != o.getClass()) {
++            return false;
++        }
++        PrincipalScopedPartitionKey that = (PrincipalScopedPartitionKey) o;
++        return Objects.equals(baseKey, that.baseKey)
++                && scheme == that.scheme
++                && Objects.equals(principal, that.principal);
++    }
++
++    @Override
++    public int hashCode() {
++        return 31 * (31 * Objects.hashCode(baseKey) + Objects.hashCode(scheme)) + Objects.hashCode(principal);
++    }
++
++    @Override
++    public String toString() {
++        // The principal is a username, not a secret, and the existing keys print their host and proxy.
++        return "PrincipalScopedPartitionKey(baseKey=" + baseKey + ", scheme=" + scheme + ", principal=" + principal + ')';
++    }
++}
+diff --git a/client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java b/client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java
+--- a/client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java
++++ b/client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java
+@@ -28,6 +28,7 @@
+ import org.asynchttpclient.netty.OnLastHttpContentCallback;
+ import org.asynchttpclient.netty.channel.ChannelManager;
+ import org.asynchttpclient.netty.channel.Channels;
++import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+ import org.asynchttpclient.netty.future.StackTraceInspector;
+ import org.asynchttpclient.netty.handler.intercept.Interceptors;
+ import org.asynchttpclient.netty.request.NettyRequestSender;
+@@ -200,7 +201,10 @@ void finishUpdate(NettyResponseFuture<?> future, Channel channel, boolean close)
+         if (close) {
+             channelManager.closeChannel(channel);
+         } else {
+-            channelManager.tryToOfferChannelToPool(channel, future, true, future.getPartitionKey());
++            // Same scoping as the pool poll: a connection authenticated by NTLM or Negotiate is filed
++            // under the identity that authenticated it, so no other principal can draw it.
++            channelManager.tryToOfferChannelToPool(channel, future, true,
++                    PrincipalScopedPartitionKey.scope(future.getPartitionKey(), future.getRealm()));
+         }
+ 
+         try {
+diff --git a/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java b/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
+--- a/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
++++ b/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
+@@ -30,6 +30,7 @@
+ import org.asynchttpclient.handler.MaxRedirectException;
+ import org.asynchttpclient.netty.NettyResponseFuture;
+ import org.asynchttpclient.netty.channel.ChannelManager;
++import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+ import org.asynchttpclient.netty.request.NettyRequestSender;
+ import io.netty.handler.codec.http2.Http2StreamChannel;
+ import org.asynchttpclient.uri.Uri;
+@@ -167,7 +168,11 @@ public boolean exitAfterHandlingRedirect(Channel channel, NettyResponseFuture<?>
+                 // in case of a redirect from HTTP to HTTPS, future
+                 // attributes might change
+                 final boolean initialConnectionKeepAlive = future.isKeepAlive();
+-                final Object initialPartitionKey = future.getPartitionKey();
++                // Scoped like every other offer: an NTLM or Negotiate connection must stay with the
++                // identity that authenticated it, and a same-host redirect during NTLM is the ordinary
++                // case rather than an exotic one.
++                final Object initialPartitionKey = PrincipalScopedPartitionKey.scope(
++                        future.getPartitionKey(), future.getRealm());
+ 
+                 CookieStore cookieStore = config.getCookieStore();
+                 if (cookieStore != null) {
+diff --git a/client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java b/client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java
+--- a/client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java
++++ b/client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java
+@@ -63,6 +63,7 @@
+ import org.asynchttpclient.netty.SimpleFutureListener;
+ import org.asynchttpclient.netty.channel.ChannelManager;
+ import org.asynchttpclient.netty.channel.ChannelState;
++import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+ import org.asynchttpclient.netty.channel.Channels;
+ import org.asynchttpclient.netty.channel.ConnectionSemaphore;
+ import org.asynchttpclient.netty.channel.Http2ConnectionState;
+@@ -1380,6 +1381,19 @@ private boolean isOnEventLoop() {
+         return false;
+     }
+ 
++    /**
++     * The realm whose identity a pooled connection is scoped by. Resolved exactly as
++     * newNettyRequestAndResponseFuture resolves it, so the poll and the offer agree. The future is null on
++     * a request's first attempt, which is why this cannot simply read it off the future.
++     */
++    private Realm pooledIdentity(NettyResponseFuture<?> future, Request request) {
++        if (future != null) {
++            return future.getRealm();
++        }
++        Realm realm = request.getRealm();
++        return realm != null ? realm : config.getRealm();
++    }
++
+     private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request, ProxyServer proxy, AsyncHandler<?> asyncHandler) {
+         try {
+             asyncHandler.onConnectionPoolAttempt();
+@@ -1407,7 +1421,8 @@ private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request
+                     return h2Channel;
+                 }
+             }
+-            Channel channel = channelManager.poll(override);
++            Channel channel = channelManager.poll(
++                    PrincipalScopedPartitionKey.scope(override, pooledIdentity(future, request)));
+             if (channel != null && LOGGER.isDebugEnabled()) {
+                 LOGGER.debug("Using pooled Channel '{}' for '{}' to '{}'", channel, request.getMethod(), uri);
+             }
+@@ -1436,7 +1451,14 @@ private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request
+             }
+         }
+ 
+-        final Channel channel = channelManager.poll(partitionKey);
++        // Scope the HTTP/1.1 pool lookup by the authenticated identity. NTLM and Negotiate authenticate the
++        // socket, not the request, so a connection one principal completed the handshake on must not be
++        // handed to another: the server would serve the second request as the first principal, and nothing
++        // on the wire would show it. Deliberately not applied to the HTTP/2 registry poll above, nor to the
++        // connection semaphore, which stay keyed per host. A disagreement between this and the offer side
++        // costs a pool miss, never a wrong reuse.
++        final Channel channel = channelManager.poll(
++                PrincipalScopedPartitionKey.scope(partitionKey, pooledIdentity(future, request)));
+ 
+         if (channel != null && LOGGER.isDebugEnabled()) {
+             LOGGER.debug("Using pooled Channel '{}' for '{}' to '{}'", channel, request.getMethod(), uri);
+@@ -1480,7 +1502,8 @@ public void replayRequest(final NettyResponseFuture<?> future, FilterContext fc,
+         boolean schemeDowngrade = previousUri.isSecured() && !newUri.isSecured();
+         // Sampled while the future still describes the old origin: that is the origin the channel being
+         // drained is connected to, so that is the key it has to be filed under.
+-        Object initialPartitionKey = future.getPartitionKey();
++        Object initialPartitionKey = PrincipalScopedPartitionKey.scope(
++                future.getPartitionKey(), future.getRealm());
+ 
+         if (!sameBase || schemeDowngrade) {
+             future.setRealm(newRequest.getRealm());
+
+===== client/src/main/java/org/asynchttpclient/Realm.java:46-72 =====
+public class Realm {
+
+    private static final String DEFAULT_NC = "00000001";
+
+    private final @Nullable String principal;
+    private final @Nullable String password;
+    private final AuthScheme scheme;
+    private final @Nullable String realmName;
+    private final @Nullable String nonce;
+    private final @Nullable String algorithm;
+    private final @Nullable String response;
+    private final @Nullable String opaque;
+    private final @Nullable String qop;
+    private final String nc;
+    private final @Nullable String cnonce;
+    private final @Nullable Uri uri;
+    private final boolean usePreemptiveAuth;
+    private final Charset charset;
+    private final String ntlmHost;
+    private final String ntlmDomain;
+    private final boolean useAbsoluteURI;
+    private final boolean omitQuery;
+    private final @Nullable Map<String, String> customLoginConfig;
+    private final @Nullable String servicePrincipalName;
+    private final boolean useCanonicalHostname;
+    private final @Nullable String loginContextName;
+    private final boolean stale;
+
+===== client/src/main/java/org/asynchttpclient/Realm.java:346-369 =====
+        public Builder() {
+            principal = null;
+            password = null;
+        }
+
+        public Builder(@Nullable String principal, @Nullable String password) {
+            this.principal = principal;
+            this.password = password;
+        }
+
+        public Builder setNtlmDomain(String ntlmDomain) {
+            this.ntlmDomain = ntlmDomain;
+            return this;
+        }
+
+        public Builder setNtlmHost(String host) {
+            ntlmHost = host;
+            return this;
+        }
+
+        public Builder setScheme(AuthScheme scheme) {
+            this.scheme = scheme;
+            return this;
+        }
+
+===== client/src/main/java/org/asynchttpclient/netty/channel/ChannelManager.java:1219-1226 =====
+    }
+
+    public void drainChannelAndOffer(Channel channel, NettyResponseFuture<?> future) {
+        drainChannelAndOffer(channel, future, future.isKeepAlive(),
+                PrincipalScopedPartitionKey.scope(future.getPartitionKey(), future.getRealm()));
+    }
+
+    public void drainChannelAndOffer(Channel channel, NettyResponseFuture<?> future, boolean keepAlive, Object partitionKey) {
+
+===== client/src/main/java/org/asynchttpclient/netty/channel/PrincipalScopedPartitionKey.java:1-92 =====
+/*
+ *    Copyright (c) 2026 AsyncHttpClient Project. All rights reserved.
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+package org.asynchttpclient.netty.channel;
+
+import org.asynchttpclient.Realm;
+
+import java.util.Objects;
+
+/**
+ * Channel-pool partition key for schemes that authenticate the connection rather than the request.
+ *
+ * <p>NTLM and Negotiate complete a handshake once and the server then treats every later request arriving
+ * on that socket as coming from the identity that authenticated it. The regular partition key describes
+ * only where the connection goes, so a socket one principal authenticated could be handed to a request
+ * belonging to another, and the server would serve it as the first principal. Nothing on the wire shows the
+ * identity changed, because the second request carries no authentication headers of its own.
+ *
+ * <p>Folding the principal into the key keeps those connections separated. Basic and Digest need no such
+ * thing: they authenticate each request and their credentials travel with it.
+ *
+ * <p>If a site that offers a connection to the pool and a site that polls for one ever disagree about
+ * whether to scope, the poll simply misses and a new connection is opened. That costs reuse, never
+ * correctness, which is the right way round for this to fail.
+ */
+public final class PrincipalScopedPartitionKey {
+
+    private final Object baseKey;
+    private final Realm.AuthScheme scheme;
+    private final String principal;
+
+    private PrincipalScopedPartitionKey(Object baseKey, Realm.AuthScheme scheme, String principal) {
+        this.baseKey = baseKey;
+        this.scheme = scheme;
+        this.principal = principal;
+    }
+
+    /**
+     * Wraps {@code baseKey} with the authenticated identity when {@code realm} uses a scheme that
+     * authenticates the connection, and returns {@code baseKey} unchanged otherwise. Every site that
+     * derives a pool key must apply this the same way.
+     */
+    public static Object scope(Object baseKey, Realm realm) {
+        if (realm == null || realm.getPrincipal() == null || !authenticatesTheConnection(realm.getScheme())) {
+            return baseKey;
+        }
+        return new PrincipalScopedPartitionKey(baseKey, realm.getScheme(), realm.getPrincipal());
+    }
+
+    private static boolean authenticatesTheConnection(Realm.AuthScheme scheme) {
+        return scheme == Realm.AuthScheme.NTLM
+                || scheme == Realm.AuthScheme.KERBEROS
+                || scheme == Realm.AuthScheme.SPNEGO;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        PrincipalScopedPartitionKey that = (PrincipalScopedPartitionKey) o;
+        return Objects.equals(baseKey, that.baseKey)
+                && scheme == that.scheme
+                && Objects.equals(principal, that.principal);
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * (31 * Objects.hashCode(baseKey) + Objects.hashCode(scheme)) + Objects.hashCode(principal);
+    }
+
+    @Override
+    public String toString() {
+        // The principal is a username, not a secret, and the existing keys print their host and proxy.
+        return "PrincipalScopedPartitionKey(baseKey=" + baseKey + ", scheme=" + scheme + ", principal=" + principal + ')';
+    }
+}
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java:1-41 =====
+/*
+ *    Copyright (c) 2014-2024 AsyncHttpClient Project. All rights reserved.
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+package org.asynchttpclient.netty.handler;
+
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.PrematureChannelClosureException;
+import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.util.ReferenceCountUtil;
+import org.asynchttpclient.AsyncHttpClientConfig;
+import org.asynchttpclient.exception.ChannelClosedException;
+import org.asynchttpclient.netty.DiscardEvent;
+import org.asynchttpclient.netty.NettyResponseFuture;
+import org.asynchttpclient.netty.OnLastHttpContentCallback;
+import org.asynchttpclient.netty.channel.ChannelManager;
+import org.asynchttpclient.netty.channel.Channels;
+import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+import org.asynchttpclient.netty.future.StackTraceInspector;
+import org.asynchttpclient.netty.handler.intercept.Interceptors;
+import org.asynchttpclient.netty.request.NettyRequestSender;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.channels.ClosedChannelException;
+
+import static org.asynchttpclient.util.MiscUtils.getCause;
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/AsyncHttpClientHandler.java:198-223 =====
+    void finishUpdate(NettyResponseFuture<?> future, Channel channel, boolean close) {
+        future.cancelTimeouts();
+
+        if (close) {
+            channelManager.closeChannel(channel);
+        } else {
+            // Same scoping as the pool poll: a connection authenticated by NTLM or Negotiate is filed
+            // under the identity that authenticated it, so no other principal can draw it.
+            channelManager.tryToOfferChannelToPool(channel, future, true,
+                    PrincipalScopedPartitionKey.scope(future.getPartitionKey(), future.getRealm()));
+        }
+
+        try {
+            future.done();
+        } catch (Exception t) {
+            // Never propagate exception once we know we are done.
+            logger.debug(t.getMessage(), t);
+        }
+    }
+
+    public abstract void handleRead(Channel channel, NettyResponseFuture<?> future, Object message) throws Exception;
+
+    public abstract void handleException(NettyResponseFuture<?> future, Throwable error);
+
+    public abstract void handleChannelInactive(NettyResponseFuture<?> future);
+}
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Interceptors.java:89-101 =====
+    public boolean exitAfterIntercept(Channel channel, NettyResponseFuture<?> future, AsyncHandler<?> handler, HttpResponse response,
+                                      HttpResponseStatus status, HttpHeaders responseHeaders) throws Exception {
+
+        HttpRequest httpRequest = future.getNettyRequest().getHttpRequest();
+        ProxyServer proxyServer = future.getProxyServer();
+        int statusCode = response.status().code();
+        Request request = future.getCurrentRequest();
+        // Use the realm the future is carrying (seeded from the request or client config when the
+        // exchange started, and reset to null by Redirect30xInterceptor on a cross-origin or
+        // scheme-downgrade redirect). Re-deriving from config.getRealm() here re-attaches the
+        // client-wide credentials to a redirect target whose auth was just stripped, leaking them
+        // to a different origin that answers 401.
+        Realm realm = future.getRealm();
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Interceptors.java:141-143 =====
+        if (statusCode == UNAUTHORIZED_401) {
+            return unauthorized401Interceptor.exitAfterHandling401(channel, future, response, request, realm, httpRequest);
+        }
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java:1-60 =====
+/*
+ *    Copyright (c) 2015-2023 AsyncHttpClient Project. All rights reserved.
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+package org.asynchttpclient.netty.handler.intercept;
+
+import io.netty.channel.Channel;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpResponse;
+import io.netty.handler.codec.http.HttpStatusClass;
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.cookie.Cookie;
+import org.asynchttpclient.AsyncHttpClientConfig;
+import org.asynchttpclient.Realm;
+import org.asynchttpclient.Realm.AuthScheme;
+import org.asynchttpclient.Request;
+import org.asynchttpclient.RequestBuilder;
+import org.asynchttpclient.cookie.CookieStore;
+import org.asynchttpclient.handler.MaxRedirectException;
+import org.asynchttpclient.netty.NettyResponseFuture;
+import org.asynchttpclient.netty.channel.ChannelManager;
+import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+import org.asynchttpclient.netty.request.NettyRequestSender;
+import io.netty.handler.codec.http2.Http2StreamChannel;
+import org.asynchttpclient.uri.Uri;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.HashSet;
+import java.util.Set;
+
+import static io.netty.handler.codec.http.HttpHeaderNames.AUTHORIZATION;
+import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH;
+import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_TYPE;
+import static io.netty.handler.codec.http.HttpHeaderNames.COOKIE;
+import static io.netty.handler.codec.http.HttpHeaderNames.HOST;
+import static io.netty.handler.codec.http.HttpHeaderNames.LOCATION;
+import static io.netty.handler.codec.http.HttpHeaderNames.PROXY_AUTHORIZATION;
+import static org.asynchttpclient.util.HttpConstants.Methods.GET;
+import static org.asynchttpclient.util.HttpConstants.Methods.HEAD;
+import static org.asynchttpclient.util.HttpConstants.Methods.OPTIONS;
+import static org.asynchttpclient.util.HttpConstants.ResponseStatusCodes.FOUND_302;
+import static org.asynchttpclient.util.HttpConstants.ResponseStatusCodes.MOVED_PERMANENTLY_301;
+import static org.asynchttpclient.util.HttpConstants.ResponseStatusCodes.PERMANENT_REDIRECT_308;
+import static org.asynchttpclient.util.HttpConstants.ResponseStatusCodes.SEE_OTHER_303;
+import static org.asynchttpclient.util.HttpConstants.ResponseStatusCodes.TEMPORARY_REDIRECT_307;
+import static org.asynchttpclient.util.HttpUtils.followRedirect;
+import static org.asynchttpclient.util.MiscUtils.isNonEmpty;
+import static org.asynchttpclient.util.ThrowableUtil.unknownStackTrace;
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java:100-220 =====
+    public boolean exitAfterHandlingRedirect(Channel channel, NettyResponseFuture<?> future, HttpResponse response, Request request,
+                                             int statusCode, Realm realm) throws Exception {
+
+        if (followRedirect(config, request)) {
+            if (future.incrementAndGetCurrentRedirectCount() >= config.getMaxRedirects()) {
+                throw maxRedirectException;
+
+            } else {
+                // We must allow auth handling again.
+                future.setInAuth(false);
+                future.setInProxyAuth(false);
+                future.setScramContext(null);
+
+                String originalMethod = request.getMethod();
+                boolean switchToGet = !originalMethod.equals(GET) &&
+                        !originalMethod.equals(OPTIONS) &&
+                        !originalMethod.equals(HEAD) &&
+                        (statusCode == MOVED_PERMANENTLY_301 || statusCode == SEE_OTHER_303 || statusCode == FOUND_302 && !config.isStrict302Handling());
+                boolean keepBody = statusCode == TEMPORARY_REDIRECT_307 || statusCode == PERMANENT_REDIRECT_308 || statusCode == FOUND_302 && config.isStrict302Handling();
+
+                HttpHeaders responseHeaders = response.headers();
+                String location = responseHeaders.get(LOCATION);
+                Uri newUri = Uri.create(future.getUri(), location);
+                LOGGER.debug("Redirecting to {}", newUri);
+
+                boolean sameBase = request.getUri().isSameBase(newUri);
+                boolean schemeDowngrade = request.getUri().isSecured() && !newUri.isSecured();
+                boolean stripAuth = !sameBase || schemeDowngrade || stripAuthorizationOnRedirect;
+
+                if (stripAuth && (request.getRealm() != null
+                        || request.getHeaders().contains(AUTHORIZATION)
+                        || request.getHeaders().contains(COOKIE))) {
+                    LOGGER.debug("Stripping credentials on redirect to {}", newUri);
+                }
+
+                final RequestBuilder requestBuilder = new RequestBuilder(switchToGet ? GET : originalMethod)
+                        .setChannelPoolPartitioning(request.getChannelPoolPartitioning())
+                        .setFollowRedirect(true)
+                        .setLocalAddress(request.getLocalAddress())
+                        .setNameResolver(request.getNameResolver())
+                        .setProxyServer(request.getProxyServer())
+                        .setRealm(stripAuth ? null : request.getRealm())
+                        .setRequestTimeout(request.getRequestTimeout());
+
+                if (stripAuth) {
+                    future.setRealm(null);
+                    future.setProxyRealm(null);
+                }
+
+                if (keepBody) {
+                    requestBuilder.setCharset(request.getCharset());
+                    if (isNonEmpty(request.getFormParams())) {
+                        requestBuilder.setFormParams(request.getFormParams());
+                    } else if (request.getStringData() != null) {
+                        requestBuilder.setBody(request.getStringData());
+                    } else if (request.getByteData() != null) {
+                        requestBuilder.setBody(request.getByteData());
+                    } else if (request.getByteBufferData() != null) {
+                        requestBuilder.setBody(request.getByteBufferData());
+                    } else if (request.getBodyGenerator() != null) {
+                        requestBuilder.setBody(request.getBodyGenerator());
+                    } else if (isNonEmpty(request.getBodyParts())) {
+                        requestBuilder.setBodyParts(request.getBodyParts());
+                    }
+                }
+
+                requestBuilder.setHeaders(propagatedHeaders(request, realm, keepBody, stripAuth));
+
+                // in case of a redirect from HTTP to HTTPS, future
+                // attributes might change
+                final boolean initialConnectionKeepAlive = future.isKeepAlive();
+                // Scoped like every other offer: an NTLM or Negotiate connection must stay with the
+                // identity that authenticated it, and a same-host redirect during NTLM is the ordinary
+                // case rather than an exotic one.
+                final Object initialPartitionKey = PrincipalScopedPartitionKey.scope(
+                        future.getPartitionKey(), future.getRealm());
+
+                CookieStore cookieStore = config.getCookieStore();
+                if (cookieStore != null) {
+                    // Update request's cookies assuming that cookie store is already updated by Interceptors
+                    for (Cookie cookie : cookieStore.get(newUri)) {
+                        requestBuilder.addCookieIfUnset(cookie);
+                    }
+                }
+
+                if (sameBase) {
+                    // we can only assume the virtual host is still valid if the baseUrl is the same
+                    requestBuilder.setVirtualHost(request.getVirtualHost());
+                }
+
+                final Request nextRequest = requestBuilder.setUri(newUri).build();
+                future.setTargetRequest(nextRequest);
+
+                LOGGER.debug("Sending redirect to {}", newUri);
+
+                if (channel instanceof Http2StreamChannel) {
+                    // HTTP/2 stream channels are single-use and close immediately after the response.
+                    // No draining needed — just close the stream and send the next request.
+                    channel.close();
+                    requestSender.sendNextRequest(nextRequest, future);
+                } else if (future.isKeepAlive() && !HttpUtil.isTransferEncodingChunked(response)) {
+                    if (sameBase) {
+                        future.setReuseChannel(true);
+                        // we can't directly send the next request because we still have to received LastContent
+                        requestSender.drainChannelAndExecuteNextRequest(channel, future, nextRequest);
+                    } else {
+                        channelManager.drainChannelAndOffer(channel, future, initialConnectionKeepAlive, initialPartitionKey);
+                        requestSender.sendNextRequest(nextRequest, future);
+                    }
+
+                } else {
+                    // redirect + chunking = WAT
+                    channelManager.closeChannel(channel);
+                    requestSender.sendNextRequest(nextRequest, future);
+                }
+
+                return true;
+            }
+        }
+        return false;
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Unauthorized401Interceptor.java:72-83 =====
+    public boolean exitAfterHandling401(Channel channel, NettyResponseFuture<?> future, HttpResponse response, Request request, Realm realm, HttpRequest httpRequest) {
+        if (realm == null) {
+            LOGGER.debug("Can't handle 401 as there's no realm");
+            return false;
+        }
+
+        List<String> wwwAuthHeaders = response.headers().getAll(WWW_AUTHENTICATE);
+
+        if (wwwAuthHeaders.isEmpty()) {
+            LOGGER.info("Can't handle 401 as response doesn't contain WWW-Authenticate headers");
+            return false;
+        }
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Unauthorized401Interceptor.java:152-215 =====
+        if (future.isAndSetInAuth(true)) {
+            LOGGER.info("Can't handle 401 as auth was already performed");
+            return false;
+        }
+
+        future.setChannelState(ChannelState.NEW);
+        HttpHeaders requestHeaders = new DefaultHttpHeaders().add(request.getHeaders());
+
+        switch (realm.getScheme()) {
+            case BASIC:
+                if (getHeaderWithPrefix(wwwAuthHeaders, "Basic") == null) {
+                    LOGGER.info("Can't handle 401 with Basic realm as WWW-Authenticate headers don't match");
+                    return false;
+                }
+
+                if (realm.isUsePreemptiveAuth()) {
+                    LOGGER.info("Can't handle 401 with Basic realm as auth was preemptive and already performed");
+                    return false;
+                }
+
+                Realm newBasicRealm = realm(realm)
+                        .setUsePreemptiveAuth(true)
+                        .build();
+                future.setRealm(newBasicRealm);
+                break;
+
+            case NTLM:
+                String ntlmHeader = getHeaderWithPrefix(wwwAuthHeaders, "NTLM");
+                if (ntlmHeader == null) {
+                    LOGGER.info("Can't handle 401 with NTLM realm as WWW-Authenticate headers don't match");
+                    return false;
+                }
+
+                ntlmChallenge(ntlmHeader, requestHeaders, realm, future);
+                Realm newNtlmRealm = realm(realm)
+                        .setUsePreemptiveAuth(true)
+                        .build();
+                future.setRealm(newNtlmRealm);
+                break;
+
+            case KERBEROS:
+            case SPNEGO:
+                if (getHeaderWithPrefix(wwwAuthHeaders, NEGOTIATE) == null) {
+                    LOGGER.info("Can't handle 401 with Kerberos or Spnego realm as WWW-Authenticate headers don't match");
+                    return false;
+                }
+                try {
+                    kerberosChallenge(realm, request, requestHeaders);
+                } catch (SpnegoEngineException e) {
+                    String ntlmHeader2 = getHeaderWithPrefix(wwwAuthHeaders, "NTLM");
+                    if (ntlmHeader2 != null) {
+                        LOGGER.warn("Kerberos/Spnego auth failed, proceeding with NTLM");
+                        ntlmChallenge(ntlmHeader2, requestHeaders, realm, future);
+                        Realm newNtlmRealm2 = realm(realm)
+                                .setScheme(AuthScheme.NTLM)
+                                .setUsePreemptiveAuth(true)
+                                .build();
+                        future.setRealm(newNtlmRealm2);
+                    } else {
+                        requestSender.abort(channel, future, e);
+                        return false;
+                    }
+                }
+                break;
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Unauthorized401Interceptor.java:299-333 =====
+    private static void ntlmChallenge(String authenticateHeader,
+                                      HttpHeaders requestHeaders,
+                                      Realm realm,
+                                      NettyResponseFuture<?> future) {
+
+        if ("NTLM".equals(authenticateHeader)) {
+            // server replied bare NTLM => we didn't preemptively send Type1Msg
+            String challengeHeader = NtlmEngine.INSTANCE.generateType1Msg();
+            // FIXME we might want to filter current NTLM and add (leave other
+            // Authorization headers untouched)
+            requestHeaders.set(AUTHORIZATION, "NTLM " + challengeHeader);
+            future.setInAuth(false);
+
+        } else {
+            String serverChallenge = authenticateHeader.substring("NTLM ".length()).trim();
+            String challengeHeader = NtlmEngine.generateType3Msg(realm.getPrincipal(), realm.getPassword(),
+                    realm.getNtlmDomain(), realm.getNtlmHost(), serverChallenge);
+            // FIXME we might want to filter current NTLM and add (leave other
+            // Authorization headers untouched)
+            requestHeaders.set(AUTHORIZATION, "NTLM " + challengeHeader);
+        }
+    }
+
+    private static void kerberosChallenge(Realm realm, Request request, HttpHeaders headers) throws SpnegoEngineException {
+        Uri uri = request.getUri();
+        String host = withDefault(request.getVirtualHost(), uri.getHost());
+        String challengeHeader = SpnegoEngine.instance(realm.getPrincipal(),
+                realm.getPassword(),
+                realm.getServicePrincipalName(),
+                realm.getRealmName(),
+                realm.isUseCanonicalHostname(),
+                realm.getCustomLoginConfig(),
+                realm.getLoginContextName()).generateToken(host);
+        headers.set(AUTHORIZATION, NEGOTIATE + ' ' + challengeHeader);
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java:1-114 =====
+/*
+ *    Copyright (c) 2014-2024 AsyncHttpClient Project. All rights reserved.
+ *
+ *    Licensed under the Apache License, Version 2.0 (the "License");
+ *    you may not use this file except in compliance with the License.
+ *    You may obtain a copy of the License at
+ *
+ *        http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *    Unless required by applicable law or agreed to in writing, software
+ *    distributed under the License is distributed on an "AS IS" BASIS,
+ *    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *    See the License for the specific language governing permissions and
+ *    limitations under the License.
+ */
+package org.asynchttpclient.netty.request;
+
+import io.netty.bootstrap.Bootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelProgressivePromise;
+import io.netty.channel.ChannelPromise;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultHttpHeaders;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
+import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.Http2Headers;
+import io.netty.handler.codec.http2.Http2StreamChannel;
+import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
+import io.netty.resolver.AddressResolver;
+import io.netty.resolver.AddressResolverGroup;
+import io.netty.util.AsciiString;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.netty.util.concurrent.Promise;
+import org.asynchttpclient.AsyncHandler;
+import org.asynchttpclient.AsyncHttpClientConfig;
+import org.asynchttpclient.AsyncHttpClientState;
+import org.asynchttpclient.ListenableFuture;
+import org.asynchttpclient.Realm;
+import org.asynchttpclient.Realm.AuthScheme;
+import org.asynchttpclient.Request;
+import org.asynchttpclient.LoadBalance;
+import org.asynchttpclient.exception.FilterException;
+import org.asynchttpclient.exception.PoolAlreadyClosedException;
+import org.asynchttpclient.exception.RemotelyClosedException;
+import org.asynchttpclient.filter.FilterContext;
+import org.asynchttpclient.filter.IOExceptionFilter;
+import org.asynchttpclient.handler.TransferCompletionHandler;
+import org.asynchttpclient.netty.NettyResponseFuture;
+import org.asynchttpclient.netty.OnLastHttpContentCallback;
+import org.asynchttpclient.netty.SimpleFutureListener;
+import org.asynchttpclient.netty.channel.ChannelManager;
+import org.asynchttpclient.netty.channel.ChannelState;
+import org.asynchttpclient.netty.channel.PrincipalScopedPartitionKey;
+import org.asynchttpclient.netty.channel.Channels;
+import org.asynchttpclient.netty.channel.ConnectionSemaphore;
+import org.asynchttpclient.netty.channel.Http2ConnectionState;
+import org.asynchttpclient.netty.channel.DefaultConnectionSemaphoreFactory;
+import org.asynchttpclient.netty.channel.FailedIpCooldownHolder;
+import org.asynchttpclient.netty.channel.NettyChannelConnector;
+import org.asynchttpclient.netty.channel.NettyConnectListener;
+import org.asynchttpclient.netty.channel.RoundRobinAddressSelector;
+import org.asynchttpclient.netty.channel.RoundRobinPartitionKey;
+import org.asynchttpclient.netty.handler.Http2ContentDecompressor;
+import org.asynchttpclient.netty.request.body.NettyBody;
+import org.asynchttpclient.netty.request.body.NettyDirectBody;
+import org.asynchttpclient.netty.timeout.TimeoutsHolder;
+import org.asynchttpclient.proxy.ProxyServer;
+import org.asynchttpclient.proxy.ProxyType;
+import org.asynchttpclient.resolver.RequestHostnameResolver;
+import org.asynchttpclient.uri.Uri;
+import org.asynchttpclient.ws.WebSocketUpgradeHandler;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.net.UnknownHostException;
+import java.time.Duration;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+import static io.netty.handler.codec.http.HttpHeaderNames.EXPECT;
+import static java.util.Collections.singletonList;
+import static java.util.Objects.requireNonNull;
+import static org.asynchttpclient.util.AuthenticatorUtils.perConnectionAuthorizationHeader;
+import static org.asynchttpclient.util.AuthenticatorUtils.perConnectionProxyAuthorizationHeader;
+import static org.asynchttpclient.util.HttpConstants.Methods.CONNECT;
+import static org.asynchttpclient.util.HttpConstants.Methods.GET;
+import static org.asynchttpclient.util.HttpUtils.GZIP_DEFLATE;
+import static org.asynchttpclient.util.HttpUtils.GZIP_DEFLATE_HPACK;
+import static org.asynchttpclient.util.HttpUtils.hostHeader;
+import static org.asynchttpclient.util.MiscUtils.getCause;
+import static org.asynchttpclient.util.ProxyUtils.getProxyServer;
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java:355-385 =====
+    private <T> NettyResponseFuture<T> newNettyRequestAndResponseFuture(final Request request, final AsyncHandler<T> asyncHandler, NettyResponseFuture<T> originalFuture,
+                                                                        ProxyServer proxy, boolean performConnectRequest) {
+        Realm realm;
+        if (originalFuture != null) {
+            realm = originalFuture.getRealm();
+        } else {
+            realm = request.getRealm();
+            if (realm == null) {
+                realm = config.getRealm();
+            }
+        }
+
+        Realm proxyRealm = null;
+        if (originalFuture != null) {
+            proxyRealm = originalFuture.getProxyRealm();
+        } else if (proxy != null) {
+            proxyRealm = proxy.getRealm();
+        }
+
+        NettyRequest nettyRequest = requestFactory.newNettyRequest(request, performConnectRequest, proxy, realm, proxyRealm);
+        if (originalFuture == null) {
+            NettyResponseFuture<T> future = newNettyResponseFuture(request, asyncHandler, nettyRequest, proxy);
+            future.setRealm(realm);
+            future.setProxyRealm(proxyRealm);
+            return future;
+        } else {
+            originalFuture.setNettyRequest(nettyRequest);
+            originalFuture.setCurrentRequest(request);
+            return originalFuture;
+        }
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java:1381-1527 =====
+        return false;
+    }
+
+    /**
+     * The realm whose identity a pooled connection is scoped by. Resolved exactly as
+     * newNettyRequestAndResponseFuture resolves it, so the poll and the offer agree. The future is null on
+     * a request's first attempt, which is why this cannot simply read it off the future.
+     */
+    private Realm pooledIdentity(NettyResponseFuture<?> future, Request request) {
+        if (future != null) {
+            return future.getRealm();
+        }
+        Realm realm = request.getRealm();
+        return realm != null ? realm : config.getRealm();
+    }
+
+    private Channel pollPooledChannel(NettyResponseFuture<?> future, Request request, ProxyServer proxy, AsyncHandler<?> asyncHandler) {
+        try {
+            asyncHandler.onConnectionPoolAttempt();
+        } catch (Exception e) {
+            LOGGER.error("onConnectionPoolAttempt crashed", e);
+        }
+
+        Uri uri = request.getUri();
+        String virtualHost = request.getVirtualHost();
+
+        // SLF4J has no three-argument overload, so every debug statement below binds to
+        // debug(String, Object...) and allocates its varargs array at the call site whatever the level. This
+        // is the steady-state connection-reuse path, so they are all guarded explicitly.
+
+        // Round-robin mode: poll with the IP-aware key so reuse stays pinned to the chosen IP (both the
+        // HTTP/2 registry and the HTTP/1.1 pool).
+        Object override = future != null ? future.getPartitionKeyOverride() : null;
+        if (override != null) {
+            if (!uri.isWebSocket()) {
+                Channel h2Channel = channelManager.pollHttp2Connection(override);
+                if (h2Channel != null) {
+                    if (LOGGER.isDebugEnabled()) {
+                        LOGGER.debug("Using HTTP/2 multiplexed Channel '{}' for '{}' to '{}'", h2Channel, request.getMethod(), uri);
+                    }
+                    return h2Channel;
+                }
+            }
+            Channel channel = channelManager.poll(
+                    PrincipalScopedPartitionKey.scope(override, pooledIdentity(future, request)));
+            if (channel != null && LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Using pooled Channel '{}' for '{}' to '{}'", channel, request.getMethod(), uri);
+            }
+            return channel;
+        }
+
+        // Check HTTP/2 connection registry first — these connections support multiplexing and are not
+        // removed from the registry on poll (unlike the regular pool). WebSocket requests are excluded:
+        // AsyncHttpClient does not implement RFC 8441 (WebSocket over HTTP/2), so reusing a pooled h2
+        // connection would send the WS handshake as a plain HTTP/2 request and the WebSocket handler would
+        // receive raw frames ("Invalid message ... AdaptiveByteBuf"). Fall through to an HTTP/1.1 connection.
+        // See Issue #2160.
+        // Compute the base partition key once and reuse it for both the HTTP/2 registry poll and the
+        // HTTP/1.1 pool poll, instead of recomputing (and re-allocating) it inside each channelManager call.
+        // Derive it from the live request rather than future.basePartitionKey(): on the filter-replay path
+        // (replayRequest) the future's targetRequest is not updated to the replayed request, so its memoized
+        // base key can lag a host-rewriting replay. Reading the current request's URI/virtualHost stays correct.
+        Object partitionKey = request.getChannelPoolPartitioning().getPartitionKey(uri, virtualHost, proxy);
+        if (!uri.isWebSocket()) {
+            Channel h2Channel = channelManager.pollHttp2Connection(partitionKey);
+            if (h2Channel != null) {
+                if (LOGGER.isDebugEnabled()) {
+                    LOGGER.debug("Using HTTP/2 multiplexed Channel '{}' for '{}' to '{}'", h2Channel, request.getMethod(), uri);
+                }
+                return h2Channel;
+            }
+        }
+
+        // Scope the HTTP/1.1 pool lookup by the authenticated identity. NTLM and Negotiate authenticate the
+        // socket, not the request, so a connection one principal completed the handshake on must not be
+        // handed to another: the server would serve the second request as the first principal, and nothing
+        // on the wire would show it. Deliberately not applied to the HTTP/2 registry poll above, nor to the
+        // connection semaphore, which stay keyed per host. A disagreement between this and the offer side
+        // costs a pool miss, never a wrong reuse.
+        final Channel channel = channelManager.poll(
+                PrincipalScopedPartitionKey.scope(partitionKey, pooledIdentity(future, request)));
+
+        if (channel != null && LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Using pooled Channel '{}' for '{}' to '{}'", channel, request.getMethod(), uri);
+        }
+        return channel;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public void replayRequest(final NettyResponseFuture<?> future, FilterContext fc, Channel channel) {
+        Request newRequest = fc.getRequest();
+        future.setAsyncHandler(fc.getAsyncHandler());
+        future.setChannelState(ChannelState.NEW);
+        future.touch();
+
+        LOGGER.debug("\n\nReplaying request '{}' to '{}'\n for Future {}\n", newRequest.getMethod(), newRequest.getUri(), future);
+        try {
+            future.getAsyncHandler().onRetry();
+        } catch (Exception e) {
+            LOGGER.error("onRetry crashed", e);
+            abort(channel, future, e);
+            return;
+        }
+
+        // An HTTP/2 stream child channel is single-use and never emits LastHttpContent, so the HTTP/1.1
+        // drain-and-pool path (drainChannelAndOffer installs an OnLastHttpContentCallback) would wait for it
+        // forever — leaking the stream slot (the closeFuture listener that releases the slot never fires)
+        // and orphaning the channel until the connection wedges (Issue #2160). Instead detach the future from
+        // the old stream (so the stream's imminent channelInactive does not fail the just-replayed request —
+        // the same disconnect drainChannelAndOffer performs by swapping the channel attribute) and close it,
+        // which fires the closeFuture slot release. The replay opens a fresh stream/connection below.
+        // A replay may target a different origin than the one this future was built for; failover onto a
+        // second host is the documented use of a ResponseFilter. Everything downstream that is keyed off the
+        // future's TARGET has to move with it or it keeps describing the previous origin: the connection
+        // pool partition key, the request ConnectSuccessInterceptor writes into a tunnel, and
+        // NettyConnectListener's decision whether to install an SslHandler at all. The credentials computed
+        // for the previous origin must not follow either. Redirect30xInterceptor already does all of this
+        // for a cross-origin redirect; the replay path never did.
+        Uri previousUri = future.getTargetRequest().getUri();
+        Uri newUri = newRequest.getUri();
+        boolean sameBase = previousUri.isSameBase(newUri);
+        boolean schemeDowngrade = previousUri.isSecured() && !newUri.isSecured();
+        // Sampled while the future still describes the old origin: that is the origin the channel being
+        // drained is connected to, so that is the key it has to be filed under.
+        Object initialPartitionKey = PrincipalScopedPartitionKey.scope(
+                future.getPartitionKey(), future.getRealm());
+
+        if (!sameBase || schemeDowngrade) {
+            future.setRealm(newRequest.getRealm());
+            future.setProxyRealm(null);
+        }
+        // Proxy first, then target. Both feed the memoized partition key, and setTargetRequest recomputes
+        // it: moving the target while the proxy still names the old route yields a key for the new host on
+        // the old route. Concretely, replaying from a direct origin to one behind a proxy would file the
+        // proxied socket under the direct key for the new host, and the next direct request to that host
+        // would draw it and send its credentials through the proxy.
+        future.setProxyServer(getProxyServer(config, newRequest));
+        future.setTargetRequest(newRequest);
+
+        if (channel instanceof Http2StreamChannel) {
+            Channels.setDiscard(channel);
+            channelManager.closeChannel(channel);
+        } else {
+            channelManager.drainChannelAndOffer(channel, future, future.isKeepAlive(), initialPartitionKey);
+        }
+        sendNextRequest(newRequest, future);
+    }
+
+===== client/src/main/java/org/asynchttpclient/spnego/SpnegoEngine.java:83-136 =====
+    public SpnegoEngine(final @Nullable String username, final @Nullable String password,
+                        final @Nullable String servicePrincipalName, final @Nullable String realmName,
+                        final boolean useCanonicalHostname, final @Nullable Map<String, String> customLoginConfig,
+                        final @Nullable String loginContextName, final @Nullable SpnegoTokenGenerator spnegoGenerator) {
+        this.username = username;
+        this.password = password;
+        this.servicePrincipalName = servicePrincipalName;
+        this.realmName = realmName;
+        this.useCanonicalHostname = useCanonicalHostname;
+        this.customLoginConfig = customLoginConfig;
+        this.spnegoGenerator = spnegoGenerator;
+        this.loginContextName = loginContextName;
+    }
+
+    public SpnegoEngine() {
+        this(null, null, null, null, true, null, null, null);
+    }
+
+    public static SpnegoEngine instance(final @Nullable String username, final @Nullable String password,
+                                        final @Nullable String servicePrincipalName, final @Nullable String realmName,
+                                        final boolean useCanonicalHostname, final @Nullable Map<String, String> customLoginConfig,
+                                        final @Nullable String loginContextName) {
+        String key = "";
+        if (customLoginConfig != null && !customLoginConfig.isEmpty()) {
+            StringBuilder customLoginConfigKeyValues = new StringBuilder();
+            for (Map.Entry<String, String> entry : customLoginConfig.entrySet()) {
+                customLoginConfigKeyValues
+                        .append(entry.getKey())
+                        .append('=')
+                        .append(entry.getValue());
+            }
+            key = customLoginConfigKeyValues.toString();
+        }
+
+        if (username != null) {
+            key += username;
+        }
+
+        if (loginContextName != null) {
+            key += loginContextName;
+        }
+
+        if (!instances.containsKey(key)) {
+            instances.put(key, new SpnegoEngine(username,
+                    password,
+                    servicePrincipalName,
+                    realmName,
+                    useCanonicalHostname,
+                    customLoginConfig,
+                    loginContextName,
+                    null));
+        }
+        return instances.get(key);
+    }
+
+===== client/src/main/java/org/asynchttpclient/spnego/SpnegoEngine.java:138-192 =====
+    public String generateToken(String host) throws SpnegoEngineException {
+        GSSContext gssContext = null;
+        byte[] token = null; // base64 decoded challenge
+        Oid negotiationOid;
+
+        try {
+            /*
+             * Using the SPNEGO OID is the correct method. Kerberos v5 works for IIS but not JBoss.
+             * Unwrapping the initial token when using SPNEGO OID looks like what is described here...
+             *
+             * http://msdn.microsoft.com/en-us/library/ms995330.aspx
+             *
+             * Another helpful URL...
+             *
+             * http://publib.boulder.ibm.com/infocenter/wasinfo/v7r0/index.jsp?topic=/com.ibm.websphere.express.doc/info/exp/ae/tsec_SPNEGO_token.html
+             *
+             * Unfortunately SPNEGO is JRE >=1.6.
+             */
+            // Try SPNEGO by default, fall back to Kerberos later if error
+            negotiationOid = new Oid(SPNEGO_OID);
+
+            String spn = getCompleteServicePrincipalName(host);
+            try {
+                GSSManager manager = GSSManager.getInstance();
+                GSSName serverName = manager.createName(spn, GSSName.NT_HOSTBASED_SERVICE);
+                GSSCredential myCred = null;
+                if (username != null || loginContextName != null || customLoginConfig != null && !customLoginConfig.isEmpty()) {
+                    String contextName = loginContextName;
+                    if (contextName == null) {
+                        contextName = "";
+                    }
+                    LoginContext loginContext = new LoginContext(contextName, null, getUsernamePasswordHandler(), getLoginConfiguration());
+                    loginContext.login();
+                    final Oid negotiationOidFinal = negotiationOid;
+                    final PrivilegedExceptionAction<GSSCredential> action = () ->
+                            manager.createCredential(null, GSSCredential.INDEFINITE_LIFETIME, negotiationOidFinal, GSSCredential.INITIATE_AND_ACCEPT);
+                    myCred = Subject.doAs(loginContext.getSubject(), action);
+                }
+                gssContext = manager.createContext(useCanonicalHostname ? serverName.canonicalize(negotiationOid) : serverName,
+                        negotiationOid,
+                        myCred,
+                        GSSContext.DEFAULT_LIFETIME);
+                gssContext.requestMutualAuth(true);
+                gssContext.requestCredDeleg(true);
+            } catch (GSSException ex) {
+                log.error("generateToken", ex);
+                // BAD MECH means we are likely to be using 1.5, fall back to Kerberos MECH.
+                // Rethrow any other exception.
+                if (ex.getMajor() == GSSException.BAD_MECH) {
+                    log.debug("GSSException BAD_MECH, retry with Kerberos MECH");
+                } else {
+                    throw ex;
+                }
+
+            }

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-jqq5-8px3-9m6m",
+  "summary": "The first patch's new length bound is off by one. The scan loop stops only once q-p reaches sizeof(filename), which is MagickPathExtent (4096). CopyMagickString is then called with a length of q-p+1 = 4097, so it writes its terminating NUL at filename[4096]. That is one byte past the end of the array inside the heap-allocated ImageInfo. The second patch makes the loop condition (q-p+1) < sizeof(filename), so the length passed is at most 4096 and the write stays inside the buffer. The second patch also fixes the same off-by-one in two places in MagickCore/display.c XTileImage, but the first patch never touched that function, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "coders/json.c, EncodeImageAttributes (montageDirectory loop): the bound `(size_t)(q-p) < sizeof(image_info->filename)` added by the first patch",
+      "bypass": "A crafted image (for example a MIFF/montage image) whose image->directory has an entry of at least 4096 bytes with no 0xFF or NUL. The loop stops at q-p == 4096, then CopyMagickString(image_info->filename,p,4097) copies 4096 bytes and writes the NUL terminator at filename[4096]. That is a one-byte heap overflow of ImageInfo.filename when the image is written as JSON.",
+      "fixed_by": "coders/json.c, EncodeImageAttributes: the loop condition becomes `(size_t)(q-p+1) < sizeof(image_info->filename)`. The loop now stops at q-p == 4095, so CopyMagickString gets a length of at most 4096 and the NUL lands inside the buffer."
+    },
+    {
+      "check": "coders/yaml.c, EncodeImageAttributes (montageDirectory loop): the same off-by-one bound `(size_t)(q-p) < sizeof(image_info->filename)` added by the first patch",
+      "bypass": "The same crafted image->directory entry of at least 4096 bytes with no 0xFF or NUL. When the image is written as YAML, CopyMagickString gets a length of 4097 and writes the NUL one byte past image_info->filename on the heap.",
+      "fixed_by": "coders/yaml.c, EncodeImageAttributes: the loop condition becomes `(size_t)(q-p+1) < sizeof(image_info->filename)`, which limits the copy length to the buffer size."
+    }
+  ]
+}

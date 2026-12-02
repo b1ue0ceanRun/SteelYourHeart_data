@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-pmc9-f5qr-2pcr",
+  "summary": "The first patch added the href check in SanitizeSVG with a plain strings.HasPrefix(val, \"javascript:\"). TrimSpace only removes whitespace at the ends of the value, so tab, LF or CR characters inside it get through. The second patch deletes those characters before any check runs.",
+  "bypass_reasons": [
+    {
+      "check": "kernel/util/misc.go, SanitizeSVG: the href / xlink:href filter normalizes the value with strings.TrimSpace(strings.ToLower(a.Val)) and then checks strings.HasPrefix(val, \"javascript:\"). It does not strip ASCII tab, LF or CR inside the value. The data: check (HasPrefix \"data:\" plus Contains \"text/html\" / \"image/svg+xml\" / \"application/xhtml+xml\") has the same flaw.",
+      "bypass": "An unauthenticated request to GET /api/icon/getDynamicIcon?type=8&content=</text><a href=\"java&#9;script:alert(document.domain)\"><text ...>Click me</text></a><text> works the same way with &#10;, &#13;, or several such characters mixed in, e.g. j&#9;a&#10;v&#13;a... html.Parse decodes the entity into a literal tab. The value then fails the \"javascript:\" prefix match, so the href is kept and rendered unchanged into the image/svg+xml response. The browser's URL parser (WHATWG) strips tab and newline characters, so the link becomes javascript:alert(...). When the victim clicks it, the script runs in the SiYuan origin. This is reflected XSS that can call authenticated APIs. The same trick, putting whitespace inside data: or its MIME type, also gets past the data: URI filter.",
+      "fixed_by": "In kernel/util/misc.go, SanitizeSVG, the second patch adds a strings.Map step right after the TrimSpace/ToLower normalization. It removes every '\\t', '\\n' and '\\r' from val before the on*, href (javascript:/data:) and style checks. Values like \"java\\tscript:\" become \"javascript:\", match the prefix check, and the attribute is dropped."
+    }
+  ]
+}

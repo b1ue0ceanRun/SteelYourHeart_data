@@ -1,0 +1,1063 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/gamipress.php b/trunk/gamipress.php
+--- a/trunk/gamipress.php
++++ b/trunk/gamipress.php
+@@ -3,7 +3,7 @@
+  * Plugin Name:     	GamiPress
+  * Plugin URI:      	https://gamipress.com
+  * Description:     	The most flexible and powerful gamification system for WordPress.
+- * Version:         	7.9.4
++ * Version:         	7.9.5
+  * Author:          	GamiPress
+  * Author URI:      	https://gamipress.com/
+  * Text Domain:     	gamipress
+@@ -121,7 +121,7 @@ public static function instance() {
+ 	private function constants() {
+ 
+ 		// Plugin version
+-		define( 'GAMIPRESS_VER', '7.9.4' );
++		define( 'GAMIPRESS_VER', '7.9.5' );
+ 
+ 		// Plugin file
+ 		define( 'GAMIPRESS_FILE', __FILE__ );
+diff --git a/trunk/includes/ajax-functions.php b/trunk/includes/ajax-functions.php
+--- a/trunk/includes/ajax-functions.php
++++ b/trunk/includes/ajax-functions.php
+@@ -48,7 +48,7 @@ function gamipress_ajax_get_logs() {
+     $atts = $_REQUEST;
+     
+ 	// Change the atribute to display only public logs if current user is different
+-    if( in_array( $atts['access'], array( 'private', 'both' ) ) ) {
++    if( $atts['access'] !== 'public' ) {
+         if ( get_current_user_id() !== absint( $atts['user_id'] ) )
+             $atts['access'] = 'public';
+     }
+diff --git a/trunk/integrations/vimeo/assets/js/gamipress-vimeo.js b/trunk/integrations/vimeo/assets/js/gamipress-vimeo.js
+--- a/trunk/integrations/vimeo/assets/js/gamipress-vimeo.js
++++ b/trunk/integrations/vimeo/assets/js/gamipress-vimeo.js
+@@ -110,6 +110,7 @@ function gamipress_vimeo_video_change( id, duration, state ) {
+                 type: 'POST',
+                 data: {
+                     action: 'gamipress_vimeo_track_watch_video',
++                    nonce: gamipress.nonce,
+                     video_id: id,
+                     seconds: gamipress_vimeo_videos[id].seconds,
+                     duration: gamipress_vimeo_videos[id].duration,
+diff --git a/trunk/integrations/vimeo/includes/functions.php b/trunk/integrations/vimeo/includes/functions.php
+--- a/trunk/integrations/vimeo/includes/functions.php
++++ b/trunk/integrations/vimeo/includes/functions.php
+@@ -30,4 +30,26 @@ function gamipress_vimeo_get_video_id_from_url( $url ) {
+ 
+     return $video_id;
+ 
++}
++
++/**
++ * Check the video ID format
++ *
++ * @since 1.0.0
++ *
++ * @param string $video_id
++ *
++ * @return string
++ */
++function gamipress_vimeo_check_video_id_format( $video_id ) {
++
++    $video_id = trim( $video_id );
++
++    // Check if video ID has 6 to 11 characters
++    if ( preg_match( '/^[0-9]{6,11}$/', $video_id ) ) {
++        return true;
++    }
++
++    return false;
++
+ }
+\ No newline at end of file
+diff --git a/trunk/integrations/vimeo/includes/listeners.php b/trunk/integrations/vimeo/includes/listeners.php
+--- a/trunk/integrations/vimeo/includes/listeners.php
++++ b/trunk/integrations/vimeo/includes/listeners.php
+@@ -11,12 +11,20 @@
+ // Watch Vimeo video listener
+ function gamipress_vimeo_track_watch_video_listener() {
+ 
++    // Security check, forces to die if not security passed
++    check_ajax_referer( 'gamipress', 'nonce' );
++
+     $events_triggered   = array();
+     $user_id            = ( isset( $_REQUEST['user_id'] ) ? $_REQUEST['user_id'] : get_current_user_id() );
+-    $video_id           = ( isset( $_REQUEST['video_id'] ) ? $_REQUEST['video_id'] : '' );
+-    $seconds            = ( isset( $_REQUEST['seconds'] ) ? $_REQUEST['seconds'] : '' );
+-    $duration           = ( isset( $_REQUEST['duration'] ) ? $_REQUEST['duration'] : '' );
+-    $post_id            = ( isset( $_REQUEST['post_id'] ) ? $_REQUEST['post_id'] : '' );
++    $video_id           = ( isset( $_REQUEST['video_id'] ) ? sanitize_text_field( $_REQUEST['video_id'] ) : '' );
++    $seconds            = ( isset( $_REQUEST['seconds'] ) ? sanitize_text_field( $_REQUEST['seconds'] ) : '' );
++    $duration           = ( isset( $_REQUEST['duration'] ) ? sanitize_text_field( $_REQUEST['duration'] ) : '' );
++    $post_id            = ( isset( $_REQUEST['post_id'] ) ? sanitize_text_field( $_REQUEST['post_id'] ) : '' );
++
++    // Check valid video_id
++    if ( ! gamipress_vimeo_check_video_id_format( $video_id ) ) {
++        wp_send_json_error( __( 'Invalid video ID', 'gamipress' ) );
++    }
+ 
+     if( absint( $user_id ) !== 0 && ! empty( $video_id ) ) {
+ 
+diff --git a/trunk/integrations/vimeo/includes/scripts.php b/trunk/integrations/vimeo/includes/scripts.php
+--- a/trunk/integrations/vimeo/includes/scripts.php
++++ b/trunk/integrations/vimeo/includes/scripts.php
+@@ -54,6 +54,7 @@ function gamipress_vimeo_enqueue_scripts( $hook = null ) {
+     // Scripts
+     wp_localize_script( 'gamipress-vimeo-js', 'gamipress_vimeo', array(
+         'ajaxurl' => esc_url( admin_url( 'admin-ajax.php', 'relative' ) ),
++        'nonce'         => gamipress_get_nonce(),
+         'user_id'       => get_current_user_id(),
+         'post_id'       => get_the_ID(),
+         'debug_mode'    => gamipress_is_debug_mode(),
+diff --git a/trunk/integrations/vimeo/includes/triggers.php b/trunk/integrations/vimeo/includes/triggers.php
+--- a/trunk/integrations/vimeo/includes/triggers.php
++++ b/trunk/integrations/vimeo/includes/triggers.php
+@@ -114,14 +114,14 @@ function gamipress_vimeo_log_extra_data_fields( $fields, $log_id, $type ) {
+ 
+             $video_id = ct_get_object_meta( $log_id, $prefix . 'video_id', true );
+ 
+-            $url = 'https://player.vimeo.com/video/' . $video_id;
++            $url = esc_url( 'https://player.vimeo.com/video/' . rawurlencode( $video_id ) );
+ 
+             $fields[] = array(
+                 'name' 	            => __( 'Video', 'gamipress' ),
+                 'desc' 	            => __( 'Video watched by the user.', 'gamipress' ),
+                 'id'   	            => $prefix . 'video_id',
+                 'type' 	            => 'html',
+-                'content'           => '<iframe id="vimeo-player" type="text/html" src="' . $url . '" width="640" height="360" frameborder="0"></iframe>'
++                'content'           => '<iframe id="vimeo-player" type="text/html" src="' . esc_attr( $url ) . '" width="640" height="360" frameborder="0"></iframe>'
+             );
+             break;
+     }
+diff --git a/trunk/integrations/youtube/assets/js/gamipress-youtube.js b/trunk/integrations/youtube/assets/js/gamipress-youtube.js
+--- a/trunk/integrations/youtube/assets/js/gamipress-youtube.js
++++ b/trunk/integrations/youtube/assets/js/gamipress-youtube.js
+@@ -100,6 +100,7 @@ function gamipress_youtube_video_change( event ) {
+                 type: 'POST',
+                 data: {
+                     action: 'gamipress_youtube_track_watch_video',
++                    nonce: gamipress.nonce,
+                     video_id: id,
+                     seconds: gamipress_youtube_videos[id].seconds,
+                     duration: gamipress_youtube_videos[id].duration,
+diff --git a/trunk/integrations/youtube/includes/functions.php b/trunk/integrations/youtube/includes/functions.php
+--- a/trunk/integrations/youtube/includes/functions.php
++++ b/trunk/integrations/youtube/includes/functions.php
+@@ -40,4 +40,30 @@ function gamipress_youtube_get_video_id_from_url( $url ) {
+ 
+     return $video_id;
+ 
++}
++
++/**
++ * Check the video ID format
++ *
++ * @since 1.0.0
++ *
++ * @param string $video_id
++ *
++ * @return string
++ */
++function gamipress_youtube_check_video_id_format( $video_id ) {
++
++    if ( ! is_string( $video_id ) ) {
++        return false;
++    }
++
++    $video_id = trim( $video_id );
++
++    // Check if video ID has 11 characters
++    if ( preg_match( '/^[a-zA-Z0-9_-]{11}$/', $video_id ) ) {
++        return true;
++    }
++
++    return false;
++
+ }
+\ No newline at end of file
+diff --git a/trunk/integrations/youtube/includes/listeners.php b/trunk/integrations/youtube/includes/listeners.php
+--- a/trunk/integrations/youtube/includes/listeners.php
++++ b/trunk/integrations/youtube/includes/listeners.php
+@@ -11,12 +11,20 @@
+ // Watch Youtube video listener
+ function gamipress_youtube_track_watch_video_listener() {
+ 
++    // Security check, forces to die if not security passed
++    check_ajax_referer( 'gamipress', 'nonce' );
++
+     $events_triggered   = array();
+     $user_id            = ( isset( $_REQUEST['user_id'] ) ? $_REQUEST['user_id'] : get_current_user_id() );
+-    $video_id           = ( isset( $_REQUEST['video_id'] ) ? $_REQUEST['video_id'] : '' );
+-    $seconds            = ( isset( $_REQUEST['seconds'] ) ? $_REQUEST['seconds'] : '' );
+-    $duration           = ( isset( $_REQUEST['duration'] ) ? $_REQUEST['duration'] : '' );
+-    $post_id            = ( isset( $_REQUEST['post_id'] ) ? $_REQUEST['post_id'] : '' );
++    $video_id           = ( isset( $_REQUEST['video_id'] ) ? sanitize_text_field( $_REQUEST['video_id'] ) : '' );
++    $seconds            = ( isset( $_REQUEST['seconds'] ) ? sanitize_text_field( $_REQUEST['seconds'] ) : '' );
++    $duration           = ( isset( $_REQUEST['duration'] ) ? sanitize_text_field( $_REQUEST['duration'] ) : '' );
++    $post_id            = ( isset( $_REQUEST['post_id'] ) ? sanitize_text_field( $_REQUEST['post_id'] ) : '' );
++
++    // Check valid video_id
++    if ( ! gamipress_youtube_check_video_id_format( $video_id ) ) {
++        wp_send_json_error( __( 'Invalid video ID', 'gamipress' ) );
++    }
+ 
+     if( absint( $user_id ) !== 0 && ! empty( $video_id ) ) {
+ 
+diff --git a/trunk/integrations/youtube/includes/scripts.php b/trunk/integrations/youtube/includes/scripts.php
+--- a/trunk/integrations/youtube/includes/scripts.php
++++ b/trunk/integrations/youtube/includes/scripts.php
+@@ -53,7 +53,8 @@ function gamipress_youtube_enqueue_scripts( $hook = null ) {
+ 
+     // Scripts
+     wp_localize_script( 'gamipress-youtube-js', 'gamipress_youtube', array(
+-        'ajaxurl' => esc_url( admin_url( 'admin-ajax.php', 'relative' ) ),
++        'ajaxurl'       => esc_url( admin_url( 'admin-ajax.php', 'relative' ) ),
++        'nonce'         => gamipress_get_nonce(),
+         'user_id'       => get_current_user_id(),
+         'post_id'       => get_the_ID(),
+         'debug_mode'    => gamipress_is_debug_mode(),
+diff --git a/trunk/integrations/youtube/includes/triggers.php b/trunk/integrations/youtube/includes/triggers.php
+--- a/trunk/integrations/youtube/includes/triggers.php
++++ b/trunk/integrations/youtube/includes/triggers.php
+@@ -114,14 +114,14 @@ function gamipress_youtube_log_extra_data_fields( $fields, $log_id, $type ) {
+ 
+             $video_id = ct_get_object_meta( $log_id, $prefix . 'video_id', true );
+ 
+-            $url = 'https://www.youtube.com/embed/' . $video_id;
++            $url = esc_url( 'https://www.youtube.com/embed/' . rawurlencode( $video_id ) );
+ 
+             $fields[] = array(
+                 'name' 	            => __( 'Video', 'gamipress' ),
+                 'desc' 	            => __( 'Video watched by the user.', 'gamipress' ),
+                 'id'   	            => $prefix . 'video_id',
+                 'type' 	            => 'html',
+-                'content'           => '<iframe id="youtube-player" type="text/html" src="' . $url . '" width="640" height="360" frameborder="0"></iframe>'
++                'content'           => '<iframe id="youtube-player" type="text/html" src="' . esc_attr( $url ) . '" width="640" height="360" frameborder="0"></iframe>'
+             );
+             break;
+     }
+
+===== trunk/gamipress.php:3-9 =====
+ * Plugin Name:     	GamiPress
+ * Plugin URI:      	https://gamipress.com
+ * Description:     	The most flexible and powerful gamification system for WordPress.
+ * Version:         	7.9.5
+ * Author:          	GamiPress
+ * Author URI:      	https://gamipress.com/
+ * Text Domain:     	gamipress
+
+===== trunk/gamipress.php:121-127 =====
+	private function constants() {
+
+		// Plugin version
+		define( 'GAMIPRESS_VER', '7.9.5' );
+
+		// Plugin file
+		define( 'GAMIPRESS_FILE', __FILE__ );
+
+===== trunk/includes/ajax-functions.php:39-73 =====
+function gamipress_ajax_get_logs() {
+    // Security check, forces to die if not security passed
+    check_ajax_referer( 'gamipress', 'nonce' );
+
+	// Set current page var
+    if( isset( $_REQUEST['page'] ) && absint( $_REQUEST['page'] ) > 1 ) {
+        set_query_var( 'paged', absint( $_REQUEST['page'] ) );
+    }
+
+    $atts = $_REQUEST;
+    
+	// Change the atribute to display only public logs if current user is different
+    if( $atts['access'] !== 'public' ) {
+        if ( get_current_user_id() !== absint( $atts['user_id'] ) )
+            $atts['access'] = 'public';
+    }
+	
+    // Unset non required shortcode atts
+    unset( $atts['action'] );
+    unset( $atts['page'] );
+
+	// Sanitize
+    foreach( $atts as $attr => $value ) {
+        $atts[$attr] = sanitize_text_field( $value );
+		$atts[$attr] = str_replace( array( '[', ']' ), '', $value);
+    }
+
+	$atts = shortcode_atts( gamipress_logs_shortcode_defaults(), $atts, 'gamipress_logs' );
+
+	// Send back our successful response
+	wp_send_json_success( gamipress_do_shortcode( 'gamipress_logs', $atts ) );
+
+}
+add_action( 'wp_ajax_gamipress_get_logs', 'gamipress_ajax_get_logs' );
+add_action( 'wp_ajax_nopriv_gamipress_get_logs', 'gamipress_ajax_get_logs' );
+
+===== trunk/includes/custom-tables.php:171-231 =====
+function gamipress_custom_table_where( $query_vars, $field_id, $table_field, $field_type, $single_operator = '=', $array_operator = 'IN' ) {
+
+    global $ct_table;
+
+    $table_name = $ct_table->db->table_name;
+
+    $where = '';
+
+    // Shorthand
+    $qv = $query_vars;
+
+    // Type
+    if( isset( $qv[$field_id] ) && ! empty( $qv[$field_id] ) ) {
+
+        if( is_array( $qv[$field_id] ) ) {
+            // Array values
+
+            if( $field_type === 'string' || $field_type === 'text' ) {
+
+                // Sanitize
+                $value = array_map( 'esc_sql', $qv[$field_id] );
+                
+                // Join values by a comma-separated list of strings
+                $value = "'" . implode( "', '", $value ) . "'";
+
+                $where .= " AND {$table_name}.{$table_field} {$array_operator} ( {$value} )";
+
+            } else if( $field_type === 'integer' || $field_type === 'int' ) {
+
+                // Sanitize
+                $value = array_map( 'absint', $qv[$field_id] );
+
+                // Join values by a comma-separated list of integers
+                $value =  implode( ", ", $value );
+
+                $where .= " AND {$table_name}.{$table_field} {$array_operator} ( {$value} )";
+
+            }
+        } else {
+            // Single value
+
+            if( $field_type === 'string' || $field_type === 'text' ) {
+
+                $value = esc_sql( $qv[$field_id] );
+
+                $where .= " AND {$table_name}.{$table_field} {$single_operator} '{$value}'";
+
+            } else if( $field_type === 'integer' || $field_type === 'int' ) {
+
+                $value = absint( $qv[$field_id] );
+
+                $where .= " AND {$table_name}.{$table_field} {$single_operator} {$value}";
+
+            }
+        }
+
+    }
+
+    return $where;
+
+}
+
+===== trunk/includes/custom-tables.php:243-356 =====
+function gamipress_sanitize_query_args( $query_args, $rules ) {
+
+    $sanitized_query_args = array();
+
+    foreach( $rules as $field => $rule ) {
+
+        if( ! isset( $query_args[$field] ) ) {
+            continue;
+        }
+
+        // Parse type
+        switch ( $rule['type'] ) {
+            case 'string':
+                $query_args[$field] = sanitize_text_field( $query_args[$field] );
+                break;
+            case 'integer':
+            case 'int':
+                $query_args[$field] = absint( $query_args[$field] );
+                break;
+            case 'bool':
+            case 'boolean':
+                $query_args[$field] = (bool)( $query_args[$field] );
+                break;
+            case 'array':
+                if( ! is_array( $query_args[$field] ) ) {
+                    $query_args[$field] = array( $query_args[$field] );
+                }
+                break;
+        }
+
+        // Parse sanitize
+        if( isset( $rule['sanitize'] ) ) {
+
+            switch ( $rule['sanitize'] ) {
+                case 'sanitize_text_field':
+                case 'text':
+                    if( $rule['type'] === 'array' ) {
+                        $query_args[$field] = array_map( 'sanitize_text_field', $query_args[$field] );
+                    } else {
+                        $query_args[$field] = sanitize_text_field( $query_args[$field] );
+                    }
+                    break;
+                case 'integer':
+                case 'int':
+                case 'absint':
+                    if( $rule['type'] === 'array' ) {
+                        $query_args[$field] = array_map( 'absint', $query_args[$field] );
+                    } else {
+                        $query_args[$field] = absint( $query_args[$field] );
+                    }
+                    break;
+                case 'uppercase':
+                case 'strtoupper':
+                    if( $rule['type'] === 'array' ) {
+                        $query_args[$field] = array_map( 'strtoupper', $query_args[$field] );
+                    } else {
+                        $query_args[$field] = strtoupper( $query_args[$field] );
+                    }
+                    break;
+                case 'lowercase':
+                case 'strtolower':
+                    if( $rule['type'] === 'array' ) {
+                        $query_args[$field] = array_map( 'strtolower', $query_args[$field] );
+                    } else {
+                        $query_args[$field] = strtolower( $query_args[$field] );
+                    }
+                    break;
+            }
+
+        }
+
+        // Parse allowed values
+        if( isset( $rule['allowed_values'] ) ) {
+
+            if( ! is_array( $rule['allowed_values'] ) ) {
+                $rule['allowed_values'] = array( $rule['allowed_values'] );
+            }
+
+            if( $field === 'orderby' ) {
+                $rule['allowed_values'][] = 'rand';
+                $rule['allowed_values'][] = 'none';
+            }
+
+            switch ( $rule['type'] ) {
+                case 'string':
+                case 'integer':
+                case 'int':
+                    if( ! in_array( $query_args[$field], $rule['allowed_values'] ) ) {
+                        $query_args[$field] = $rule['allowed_values'][0];
+                    };
+                    break;
+                case 'array':
+                    $only_allowed = array();
+                    foreach( $query_args[$field] as $k => $v ) {
+
+                        if( in_array( $v, $rule['allowed_values'] ) ) {
+                            $only_allowed[$k] = $v;
+                        };
+
+                    }
+
+                    $query_args[$field] = $only_allowed;
+                    break;
+            }
+
+        }
+
+        $sanitized_query_args[$field] = $query_args[$field];
+
+    }
+
+    return $sanitized_query_args;
+
+}
+
+===== trunk/includes/custom-tables/logs.php:43-67 =====
+function gamipress_logs_query_where( $where, $ct_query ) {
+
+    global $ct_table;
+
+    if( $ct_table->name !== 'gamipress_logs' ) {
+        return $where;
+    }
+
+    $table_name = $ct_table->db->table_name;
+
+    // Shorthand
+    $qv = $ct_query->query_vars;
+
+    // Type
+    $where .= gamipress_custom_table_where( $qv, 'type', 'type', 'string' );
+
+    // Trigger Type
+    $where .= gamipress_custom_table_where( $qv, 'trigger_type', 'trigger_type', 'string' );
+
+    // Access
+    $where .= gamipress_custom_table_where( $qv, 'access', 'access', 'string' );
+
+    // User ID
+    $where .= gamipress_custom_table_where( $qv, 'user_id', 'user_id', 'integer' );
+
+
+===== trunk/includes/custom-tables/logs.php:108-110 =====
+    return $where;
+}
+add_filter( 'ct_query_where', 'gamipress_logs_query_where', 10, 2 );
+
+===== trunk/includes/functions.php:659-718 =====
+function gamipress_do_shortcode( $shortcode, $args, $content = '' ) {
+
+    $shortcode_args = '';
+
+    foreach( $args as $arg => $value ) {
+
+        if( is_array( $value ) ) {
+
+            if( array_keys( $value ) !== range( 0, count($value) - 1 ) ) {
+
+                // Turn associative arrays into json to keep keys
+                $value = str_replace( '"', '\'', json_encode( $value ) );
+                $value = str_replace( '[', '{', $value );
+                $value = str_replace( ']', '}', $value );
+
+            } else {
+
+                $is_multidimensional = false;
+
+                foreach ($value as $value_items) {
+                    if ( is_array($value_items) ) {
+                        $is_multidimensional = true;
+                        break;
+                    }
+                }
+
+                if( $is_multidimensional ) {
+                    // Turn multidimensional arrays into json to keep inherit arrays
+                    $value = str_replace( '"', '\'', json_encode( $value ) );
+                    $value = str_replace( '[', '{', $value );
+                    $value = str_replace( ']', '}', $value );
+                } else {
+                    // non associative and non multidimensional arrays, set a string of comma separated values
+                    $value = implode( ',', $value );
+                }
+
+            }
+        }
+
+        // Prevent attribute's value to have double quotes
+        $value = str_replace( '"', '\'', $value );
+
+        $shortcode_args .= sprintf( ' %s="%s"', $arg, $value);
+    }
+
+    if( ! empty( $content ) ) {
+
+        // If content passed, then execute shortcode as [shortcode]content[/shortcode]
+        return do_shortcode( sprintf( '[%s %s]%s[/%s]',
+            $shortcode,
+            $shortcode_args,
+            $content,
+            $shortcode
+        ) );
+
+    }
+
+    return do_shortcode( sprintf( '[%s %s]', $shortcode, $shortcode_args ) );
+
+}
+
+===== trunk/includes/shortcodes.php:46-52 =====
+function gamipress_register_shortcode( $shortcode, $args ) {
+
+	GamiPress()->shortcodes[ $shortcode ] = new GamiPress_Shortcode( $shortcode, $args );
+
+	return GamiPress()->shortcodes[ $shortcode ];
+
+}
+
+===== trunk/includes/shortcodes/gamipress_logs.php:17-24 =====
+function gamipress_register_logs_shortcode() {
+
+    gamipress_register_shortcode( 'gamipress_logs', array(
+        'name'              => __( 'Logs', 'gamipress' ),
+        'description'       => __( 'Display a list of logs.', 'gamipress' ),
+        'icon' 	            => 'editor-ul',
+        'group' 	        => 'gamipress',
+        'output_callback'   => 'gamipress_logs_shortcode',
+
+===== trunk/includes/shortcodes/gamipress_logs.php:117-120 =====
+    ) );
+
+}
+add_action( 'init', 'gamipress_register_logs_shortcode' );
+
+===== trunk/includes/shortcodes/gamipress_logs.php:132-242 =====
+function gamipress_logs_shortcode( $atts = array(), $content = '' ) {
+
+    // If not properly upgrade to required version fallback to compatibility function
+    if( ! is_gamipress_upgraded_to( '1.2.8' ) ) {
+        return gamipress_logs_shortcode_old( $atts );
+    }
+
+    global $gamipress_template_args;
+
+    // Initialize GamiPress template args global
+    $gamipress_template_args = array();
+
+    $shortcode = 'gamipress_logs';
+
+    $atts = shortcode_atts( gamipress_logs_shortcode_defaults(), $atts, $shortcode );
+
+    // Turn old orderby values into new ones
+    switch( $atts['orderby'] ) {
+        case 'ID':
+            $atts['orderby'] = 'log_id';
+            break;
+        case 'menu_order':
+        case 'modified':
+            $atts['orderby'] = 'date';
+            break;
+        case 'author':
+            $atts['orderby'] = 'user_id';
+            break;
+    }
+
+    // Single type check
+    $is_single_type = false;
+    $types = explode( ',', $atts['type'] );
+    if( $atts['type'] !== 'all' && count( $types ) === 1 ) {
+        $is_single_type = true;
+        
+        // Check if achievement type is valid
+        if ( ! in_array( $atts['type'], array_keys( gamipress_get_log_types() ) ) ) {
+            return gamipress_shortcode_error( __( 'The type provided isn\'t a valid registered log type.', 'gamipress' ), $shortcode );
+        }
+    }
+
+    // Enqueue assets
+    gamipress_enqueue_scripts();
+
+    // Force to set current user as user ID
+    if( $atts['current_user'] === 'yes' ) {
+
+        /**
+         * Filter to override shortcode workflow with not logged in users when current user is set to yes
+         *
+         * @since 1.7.4.2
+         *
+         * @param bool      $empty_if_not_logged_in     Final workflow to follow
+         * @param array     $atts                       Shortcode attributes
+         * @param string    $content                    Shortcode content
+         */
+        $empty_if_not_logged_in = apply_filters( 'gamipress_logs_shortcode_empty_if_not_logged_in', true, $atts, $content );
+
+        // Return if current_user is set to yes and current user is a guest
+        if( get_current_user_id() === 0 && $empty_if_not_logged_in )
+            return '';
+
+        $atts['user_id'] = get_current_user_id();
+
+    }
+
+    // Change the atribute to display only public logs if current user is different
+    if( in_array( $atts['access'], array( 'private', 'both' ) ) ) {
+        if ( get_current_user_id() !== absint( $atts['user_id'] ) )
+            $atts['access'] = 'public';
+    }
+
+    // GamiPress template args global
+    $gamipress_template_args = $atts;
+
+    // On network wide active installs, we need to switch to main blog mostly for posts permalinks and thumbnails
+    $blog_id = gamipress_switch_to_main_site_if_network_wide_active();
+
+    // Get the logs query
+    $gamipress_template_args['query'] = gamipress_logs_shortcode_query( $atts );
+
+    if( ! $gamipress_template_args['query'] ) {
+        return '';
+    }
+
+    ob_start();
+        if( $is_single_type ) {
+            gamipress_get_template_part( 'logs', $atts['type'] );
+        } else {
+            gamipress_get_template_part( 'logs' );
+        }
+    $output = ob_get_clean();
+
+    // If switched to blog, return back to que current blog
+    if( $blog_id !== get_current_blog_id() && is_multisite() ) {
+        restore_current_blog();
+    }
+
+    /**
+     * Filter to override shortcode output
+     *
+     * @since 1.6.5
+     *
+     * @param string    $output     Final output
+     * @param array     $atts       Shortcode attributes
+     * @param string    $content    Shortcode content
+     */
+    return apply_filters( 'gamipress_logs_shortcode_output', $output, $atts, $content );
+
+}
+
+===== trunk/includes/shortcodes/gamipress_logs.php:253-309 =====
+function gamipress_logs_shortcode_query( $args ) {
+
+    // Type check
+    $types = explode( ',', $args['type'] );
+
+    if( $args['type'] === 'all') {
+        $types = array_keys( gamipress_get_log_types() );
+    }
+
+    // Logs query args
+    $query_args = array(
+        'type'              => $types,
+        'orderby'           => $args['orderby'],
+        'order'             => $args['order'],
+        'items_per_page'    => $args['limit'],
+        'paged'             => max( 1, get_query_var( 'paged' ) ),
+    );
+
+    // Access
+    if( $args['access'] !== 'any' ) {
+        $query_args['access'] = $args['access'];
+    }
+
+    // User
+    if( absint( $args['user_id'] ) !== 0 ) {
+        $query_args['user_id'] = $args['user_id'];
+    }
+
+    // Build $include array
+    if ( ! is_array( $args['include'] ) && ! empty( $args['include'] ) ) {
+        $include = explode( ',', $args['include'] );
+    }
+
+    // Build $exclude array
+    if ( ! is_array( $args['exclude'] ) && ! empty( $args['exclude'] ) ) {
+        $exclude = explode( ',', $args['exclude'] );
+    }
+
+    // Include certain logs
+    if ( isset( $include ) && ! empty( $include ) ) {
+        $query_args[ 'log__in' ] = $include;
+    }
+
+    // Exclude certain logs
+    if ( isset( $exclude ) && ! empty( $exclude ) ) {
+        $query_args[ 'log__not_in' ] = $exclude;
+    }
+
+    // Setup table
+    $ct_table = ct_setup_table( 'gamipress_logs' );
+
+    // Sanitize query args
+    $query_args = gamipress_sanitize_query_args( $query_args, gamipress_logs_query_vars_rules() );
+
+    return new CT_Query( $query_args );
+
+}
+
+===== trunk/includes/shortcodes/gamipress_logs.php:323-336 =====
+function gamipress_logs_shortcode_defaults() {
+
+	return apply_filters( 'gamipress_logs_shortcode_defaults', array(
+		'type'          => 'all',
+        'current_user'  => 'no',
+        'user_id'       => '0',
+        'access'        => 'any',
+        'limit'         => '10',
+        'pagination'    => 'yes',
+        'orderby'       => 'date',
+        'order'         => 'ASC',
+        'include'       => '',
+        'exclude'       => '',
+	) );
+
+===== trunk/includes/shortcodes/gamipress_logs.php:347-398 =====
+function gamipress_logs_query_vars_rules() {
+
+    // Setup table
+    $ct_table = ct_setup_table( 'gamipress_logs' );
+
+    $rules = apply_filters( 'gamipress_logs_query_vars_rules', array(
+        // Query fields
+        'orderby' => array(
+            'type' => 'string',
+            'sanitize' => 'text',
+            'allowed_values' => array_keys( $ct_table->db->schema->fields ),
+        ),
+        'order' => array(
+            'type' => 'string',
+            'sanitize' => 'uppercase',
+            'allowed_values' => array( 'ASC', 'DESC' ),
+        ),
+        'items_per_page' => array(
+            'type' => 'integer',
+        ),
+        'paged' => array(
+            'type' => 'integer',
+        ),
+        // Log fields
+        'type' => array(
+            'type' => 'array',
+            'sanitize' => 'text',
+            'allowed_values' => array_keys( gamipress_get_log_types() ),
+        ),
+        'access' => array(
+            'type' => 'string',
+            'sanitize' => 'lowercase',
+            'allowed_values' => array( 'public', 'private' ),
+        ),
+        'user_id' => array(
+            'type' => 'integer',
+        ),
+        'log__in' => array(
+            'type' => 'array',
+            'sanitize' => 'integer',
+        ),
+        'log__not_in' => array(
+            'type' => 'array',
+            'sanitize' => 'integer',
+        ),
+    ) );
+
+    ct_reset_setup_table();
+
+    return $rules;
+
+}
+
+===== trunk/includes/shortcodes/shortcode.php:23-33 =====
+	public function __construct( $slug, $args = array() ) {
+		$this->slug = $slug;
+
+		// Setup this shortcode's properties
+		$this->_set_properties( $args );
+
+		// Register this shortcode with WP and GamiPress
+		add_shortcode( $this->slug, $this->output_callback );
+
+		add_filter( 'gamipress_shortcodes', array( $this, 'register_shortcode' ) );
+	}
+
+===== trunk/includes/shortcodes/shortcode.php:103-120 =====
+	private function _set_properties( $args = array() ) {
+
+		$args = wp_parse_args( $args, array(
+            'name'              => '',
+            'description'       => '',
+            'icon'              => 'gamipress',
+            'group'             => 'others',
+            'output_callback'   => '',
+            'tabs' 			    => array(),
+            'fields'      	    => array(),
+        ) );
+
+		$this->name             = $args['name'];
+		$this->description      = $args['description'];
+		$this->icon             = $args['icon'];
+		$this->group            = $args['group'];
+		$this->output_callback  = $args['output_callback'];
+
+
+===== trunk/integrations/vimeo/assets/js/gamipress-vimeo.js:110-116 =====
+                type: 'POST',
+                data: {
+                    action: 'gamipress_vimeo_track_watch_video',
+                    nonce: gamipress.nonce,
+                    video_id: id,
+                    seconds: gamipress_vimeo_videos[id].seconds,
+                    duration: gamipress_vimeo_videos[id].duration,
+
+===== trunk/integrations/vimeo/includes/functions.php:30-55 =====
+
+    return $video_id;
+
+}
+
+/**
+ * Check the video ID format
+ *
+ * @since 1.0.0
+ *
+ * @param string $video_id
+ *
+ * @return string
+ */
+function gamipress_vimeo_check_video_id_format( $video_id ) {
+
+    $video_id = trim( $video_id );
+
+    // Check if video ID has 6 to 11 characters
+    if ( preg_match( '/^[0-9]{6,11}$/', $video_id ) ) {
+        return true;
+    }
+
+    return false;
+
+}
+
+===== trunk/integrations/vimeo/includes/listeners.php:11-30 =====
+// Watch Vimeo video listener
+function gamipress_vimeo_track_watch_video_listener() {
+
+    // Security check, forces to die if not security passed
+    check_ajax_referer( 'gamipress', 'nonce' );
+
+    $events_triggered   = array();
+    $user_id            = ( isset( $_REQUEST['user_id'] ) ? $_REQUEST['user_id'] : get_current_user_id() );
+    $video_id           = ( isset( $_REQUEST['video_id'] ) ? sanitize_text_field( $_REQUEST['video_id'] ) : '' );
+    $seconds            = ( isset( $_REQUEST['seconds'] ) ? sanitize_text_field( $_REQUEST['seconds'] ) : '' );
+    $duration           = ( isset( $_REQUEST['duration'] ) ? sanitize_text_field( $_REQUEST['duration'] ) : '' );
+    $post_id            = ( isset( $_REQUEST['post_id'] ) ? sanitize_text_field( $_REQUEST['post_id'] ) : '' );
+
+    // Check valid video_id
+    if ( ! gamipress_vimeo_check_video_id_format( $video_id ) ) {
+        wp_send_json_error( __( 'Invalid video ID', 'gamipress' ) );
+    }
+
+    if( absint( $user_id ) !== 0 && ! empty( $video_id ) ) {
+
+
+===== trunk/integrations/vimeo/includes/scripts.php:54-60 =====
+    // Scripts
+    wp_localize_script( 'gamipress-vimeo-js', 'gamipress_vimeo', array(
+        'ajaxurl' => esc_url( admin_url( 'admin-ajax.php', 'relative' ) ),
+        'nonce'         => gamipress_get_nonce(),
+        'user_id'       => get_current_user_id(),
+        'post_id'       => get_the_ID(),
+        'debug_mode'    => gamipress_is_debug_mode(),
+
+===== trunk/integrations/vimeo/includes/triggers.php:114-127 =====
+
+            $video_id = ct_get_object_meta( $log_id, $prefix . 'video_id', true );
+
+            $url = esc_url( 'https://player.vimeo.com/video/' . rawurlencode( $video_id ) );
+
+            $fields[] = array(
+                'name' 	            => __( 'Video', 'gamipress' ),
+                'desc' 	            => __( 'Video watched by the user.', 'gamipress' ),
+                'id'   	            => $prefix . 'video_id',
+                'type' 	            => 'html',
+                'content'           => '<iframe id="vimeo-player" type="text/html" src="' . esc_attr( $url ) . '" width="640" height="360" frameborder="0"></iframe>'
+            );
+            break;
+    }
+
+===== trunk/integrations/youtube/assets/js/gamipress-youtube.js:100-106 =====
+                type: 'POST',
+                data: {
+                    action: 'gamipress_youtube_track_watch_video',
+                    nonce: gamipress.nonce,
+                    video_id: id,
+                    seconds: gamipress_youtube_videos[id].seconds,
+                    duration: gamipress_youtube_videos[id].duration,
+
+===== trunk/integrations/youtube/includes/functions.php:40-69 =====
+
+    return $video_id;
+
+}
+
+/**
+ * Check the video ID format
+ *
+ * @since 1.0.0
+ *
+ * @param string $video_id
+ *
+ * @return string
+ */
+function gamipress_youtube_check_video_id_format( $video_id ) {
+
+    if ( ! is_string( $video_id ) ) {
+        return false;
+    }
+
+    $video_id = trim( $video_id );
+
+    // Check if video ID has 11 characters
+    if ( preg_match( '/^[a-zA-Z0-9_-]{11}$/', $video_id ) ) {
+        return true;
+    }
+
+    return false;
+
+}
+
+===== trunk/integrations/youtube/includes/listeners.php:11-30 =====
+// Watch Youtube video listener
+function gamipress_youtube_track_watch_video_listener() {
+
+    // Security check, forces to die if not security passed
+    check_ajax_referer( 'gamipress', 'nonce' );
+
+    $events_triggered   = array();
+    $user_id            = ( isset( $_REQUEST['user_id'] ) ? $_REQUEST['user_id'] : get_current_user_id() );
+    $video_id           = ( isset( $_REQUEST['video_id'] ) ? sanitize_text_field( $_REQUEST['video_id'] ) : '' );
+    $seconds            = ( isset( $_REQUEST['seconds'] ) ? sanitize_text_field( $_REQUEST['seconds'] ) : '' );
+    $duration           = ( isset( $_REQUEST['duration'] ) ? sanitize_text_field( $_REQUEST['duration'] ) : '' );
+    $post_id            = ( isset( $_REQUEST['post_id'] ) ? sanitize_text_field( $_REQUEST['post_id'] ) : '' );
+
+    // Check valid video_id
+    if ( ! gamipress_youtube_check_video_id_format( $video_id ) ) {
+        wp_send_json_error( __( 'Invalid video ID', 'gamipress' ) );
+    }
+
+    if( absint( $user_id ) !== 0 && ! empty( $video_id ) ) {
+
+
+===== trunk/integrations/youtube/includes/scripts.php:53-60 =====
+
+    // Scripts
+    wp_localize_script( 'gamipress-youtube-js', 'gamipress_youtube', array(
+        'ajaxurl'       => esc_url( admin_url( 'admin-ajax.php', 'relative' ) ),
+        'nonce'         => gamipress_get_nonce(),
+        'user_id'       => get_current_user_id(),
+        'post_id'       => get_the_ID(),
+        'debug_mode'    => gamipress_is_debug_mode(),
+
+===== trunk/integrations/youtube/includes/triggers.php:114-127 =====
+
+            $video_id = ct_get_object_meta( $log_id, $prefix . 'video_id', true );
+
+            $url = esc_url( 'https://www.youtube.com/embed/' . rawurlencode( $video_id ) );
+
+            $fields[] = array(
+                'name' 	            => __( 'Video', 'gamipress' ),
+                'desc' 	            => __( 'Video watched by the user.', 'gamipress' ),
+                'id'   	            => $prefix . 'video_id',
+                'type' 	            => 'html',
+                'content'           => '<iframe id="youtube-player" type="text/html" src="' . esc_attr( $url ) . '" width="640" height="360" frameborder="0"></iframe>'
+            );
+            break;
+    }
+
+===== trunk/templates/logs.php:8-14 =====
+global $gamipress_template_args;
+
+// Shorthand
+$a = $gamipress_template_args;
+
+// Execute the query
+$logs = $a['query']->get_results();
+
+===== trunk/templates/logs.php:58-60 =====
+        <?php if( $a['query']->found_results > 0 ) : ?>
+
+            <?php foreach( $logs as $log ) : ?>
+
+===== trunk/templates/logs.php:84-86 =====
+                $log_title = apply_filters( 'gamipress_render_log_title', $log->title, $log->log_id, $a ); ?>
+
+                <div id="gamipress-log-<?php echo esc_attr( $log->log_id ); ?>" class="gamipress-log"><?php echo $log_title; ?></div>

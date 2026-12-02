@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-m63r-m9jh-3vc6",
+  "summary": "The first patch looks for '..' only in the URL path. The local-file read that comes later splits the whole URL string, query string included, so a traversal placed in the query string gets past the check.",
+  "bypass_reasons": [
+    {
+      "check": "objects/aVideoEncoderReceiveImage.json.php, the $securityChecks loop. It looks for '..' only in urldecode(parse_url($_REQUEST[$value], PHP_URL_PATH)), so anything in the query string or fragment is never checked. objects/functionsFile.php, try_get_contents_from_local(), does not confirm that the file path it builds stays inside the videos directory.",
+      "bypass": "An authenticated user with upload permission sends downloadURL_image, downloadURL_gifimage, downloadURL_webpimage or downloadURL_spectrumimage with a URL on the site's own host and the traversal in the query string, e.g. http://TARGET/x?a=/videos/../../../../../../etc/passwd. The parsed path is '/x', so the '..' check passes. isValidURL accepts the URL, and isSSRFSafeURL returns early because the host matches webSiteRootURL. url_get_contents() then calls try_get_contents_from_local(). That function runs explode('/videos/', $url) on the whole URL, so $parts[1] becomes '../../../../../../etc/passwd'. It builds {systemRootPath}[Encoder/]videos/../../../../../../etc/passwd and calls file_get_contents() on it. The result is written to the video's thumbnail path, which gives arbitrary file read: image files can be fully downloaded, and other files leak their existence and size through jpgDestSize. There is also a race window before deleteInvalidImage() removes the written file.",
+      "fixed_by": "objects/aVideoEncoderReceiveImage.json.php: the second patch URL-decodes the full $_REQUEST[$value] string, path plus query plus fragment, and unsets the parameter if '..' appears anywhere in it. objects/functionsFile.php try_get_contents_from_local(): it also adds a defense-in-depth check. It calls realpath() on the built $tryFile and on the videos base directory, and returns false, with a log entry, unless the resolved file path starts with the videos directory followed by DIRECTORY_SEPARATOR."
+    }
+  ]
+}

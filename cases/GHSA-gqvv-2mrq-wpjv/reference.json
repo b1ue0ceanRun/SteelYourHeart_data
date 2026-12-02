@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-gqvv-2mrq-wpjv",
+  "summary": "The first patch added ensureWithinOutDir, but it normalizes paths with the same joinPaths/handleParent routine that builds them. That routine mishandles runs of consecutive '..' segments. The check also adds a '/' to the front of both paths, so it treats relative, absolute, drive-letter and UNC roots as the same.",
+  "bypass_reasons": [
+    {
+      "check": "src/helper/ssg/utils.ts handleParent/handleSegments (used by joinPaths), and therefore ensureWithinOutDir and generateFilePath in src/helper/ssg/ssg.ts",
+      "bypass": "handleParent uses a beforeParentFlag: after one '..', every following consecutive '..' is pushed as a literal segment instead of removing the previous one. So a run of parent segments is not collapsed correctly. Example: ssgParams value '../../../x' with outDir 'a/b' gives 'a/../../x'-style results. The same flawed routine both builds the file path and normalizes it again with '/' in front inside ensureWithinOutDir. As a result, the string-prefix check can accept a path that the filesystem resolves outside outDir. saveContentToFile then runs mkdir/writeFile on that path, so the handler's output is written outside the output directory.",
+      "fixed_by": "The second patch drops beforeParentFlag. handleParent now pushes '..' only when resultPaths is empty or its last element is already '..', and otherwise pops, so runs of '..' collapse correctly. ensureWithinOutDir now compares segment arrays rather than string prefixes: the file path must be strictly longer than outDir, every outDir segment must match, and it rejects the path if the segment right after the outDir segments is '..' (climbsAboveOutDir)."
+    },
+    {
+      "check": "src/helper/ssg/utils.ts ensureWithinOutDir (adds '/' to the front of both paths via joinPaths('/', ...)) and joinPaths (drops the UNC '//' prefix)",
+      "bypass": "Both outDir and filePath are re-rooted at '/' before comparing. This erases the difference between relative and absolute paths, drive-relative and drive-absolute Windows paths, different drive letters, and UNC '//server/share' versus '/server/share'. A generated path can therefore pass the prefix check because it looks like it is under outDir after re-rooting, even though its actual root is different and it resolves outside the output directory.",
+      "fixed_by": "The second patch adds getPathRoot, which classifies paths as unc:server/share, drive-absolute/drive-relative with the drive letter, absolute, or relative. ensureWithinOutDir throws when outDir and filePath have different roots (hasMismatchedPathRoot) and no longer adds '/' to the front. joinPaths now keeps a UNC '//' prefix (getUncRoot). saveContentToFile skips mkdir when dirPath is '', which happens when outDir is the current directory under the new normalization."
+    }
+  ]
+}

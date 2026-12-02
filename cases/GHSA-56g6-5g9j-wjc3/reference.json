@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-56g6-5g9j-wjc3",
+  "summary": "The first patch only rejects an overlong 2-byte sequence when the lead byte's data bits are zero (0xC0). Lead byte 0xC1 is also always overlong and still decodes to ASCII 0x40-0x7F, including '\\'. The second patch changes the check to codepoint < 2. Its other additions (surrogate and >0x10FFFF rejection, U+FFFD for invalid lead bytes 0x80-0xBF/0xF8-0xFF) are hardening that does not produce ASCII path characters.",
+  "bypass_reasons": [
+    {
+      "check": "base/gp_utf8.c, decode_utf8: the 2-byte branch only rejects (leading_byte & 0x1F) == 0, i.e. lead byte 0xC0",
+      "bypass": "Lead byte 0xC1 followed by a continuation byte (0xC1 0x80-0xBF) passes the check and decodes to U+0040-U+007F, an overlong encoding of ASCII. For example, 0xC1 0x9C decodes to '\\', the Windows path separator. A path such as \"..\\xC1\\x9C...\" gets past separator and traversal checks done on the raw UTF-8 string, then gp_utf8_to_uint16 turns it into \"..\\\" when the wide-char path is opened, which allows directory traversal. Overlong forms of other ASCII characters in that range can likewise get past name filters.",
+      "fixed_by": "base/gp_utf8.c, decode_utf8 (second patch): the 2-byte branch now uses `if (codepoint < 2) goto fail_overlong;`, so both 0xC0 and 0xC1 lead bytes are rejected and return U+FFFD."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-5gvw-p9qm-jgwh",
+  "summary": "The first patch added the active-view check only to processUnwrappedCreatorProperties(). The sibling method processUnwrapped() handles field and setter @JsonUnwrapped properties, and it still replayed buffered JSON into them without any view check. The second patch adds the same visibleInView guard there. The nested-unwrapped, merge/withValueToUpdate and builder variants in the bypass report all go through this same method, so they count as one gap.",
+  "bypass_reasons": [
+    {
+      "check": "UnwrappedPropertyHandler.processUnwrapped() (src/main/java/com/fasterxml/jackson/databind/deser/impl/UnwrappedPropertyHandler.java). Its loop over _properties never calls prop.visibleInView(ctxt.getActiveView()). The first patch added that call only to processUnwrappedCreatorProperties().",
+      "bypass": "Take a field or setter property (not a constructor parameter) annotated with both @JsonView(AdminView.class) and @JsonUnwrapped, for example AccountFlags{role, approved, creditBalance}. Deserialize it with readerWithView(PublicView.class). The parent BeanDeserializer.deserializeWithUnwrapped buffers the unmatched input, such as {\"role\":\"ADMIN\",\"approved\":true,\"creditBalance\":1000000}, then calls processUnwrapped(). That method runs prop.deserializeAndSet() on the container property no matter which view is active, so the attacker writes view-restricted state (mass assignment or privilege escalation). The same path is reached by nested unwrapped-in-unwrapped properties, by merge/partial updates (readerWithView(...).withValueToUpdate(...)), and by BuilderBasedDeserializer.",
+      "fixed_by": "The second patch changes UnwrappedPropertyHandler.processUnwrapped() to read ctxt.getActiveView() and, in the property loop, skip any prop where activeView != null && !prop.visibleInView(activeView). This matches the [databind#6060] guard used in processUnwrappedCreatorProperties()."
+    }
+  ]
+}

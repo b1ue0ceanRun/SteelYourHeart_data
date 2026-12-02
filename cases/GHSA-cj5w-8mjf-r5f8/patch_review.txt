@@ -1,0 +1,45 @@
+The following is a fix for a command injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/commandsAndMenu.tsx b/src/commandsAndMenu.tsx
+--- a/src/commandsAndMenu.tsx
++++ b/src/commandsAndMenu.tsx
+@@ -160,7 +160,11 @@       const main = (await commands.execute(
+           terminal.session.send({
+             type: 'stdin',
+             content: [
+-              `cd "${gitModel.pathRepository.split('"').join('\\"')}"\n`
++              `cd "${gitModel.pathRepository
++                .split('"')
++                .join('\\"')
++                .split('`')
++                .join('\\`')}"\n`
+             ]
+           });
+         }
+
+===== src/commandsAndMenu.tsx:153-177 =====
+        'terminal:create-new',
+        args
+      )) as MainAreaWidget<ITerminal.ITerminal>;
+
+      try {
+        if (gitModel.pathRepository !== null) {
+          const terminal = main.content;
+          terminal.session.send({
+            type: 'stdin',
+            content: [
+              `cd "${gitModel.pathRepository
+                .split('"')
+                .join('\\"')
+                .split('`')
+                .join('\\`')}"\n`
+            ]
+          });
+        }
+
+        return main;
+      } catch (e) {
+        console.error(e);
+        main.dispose();
+      }
+    },

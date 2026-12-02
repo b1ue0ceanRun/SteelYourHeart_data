@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-j989-533p-q6pg",
+  "summary": "The first patch put the per-function nonce check (sfs_process_<func>) only in the AJAX handler sfs_handle_ajax_sfs_process(). ss_addtoallowlist::process() still read $_POST['email'] with no check of its own. The second patch adds the check inside the module.",
+  "bypass_reasons": [
+    {
+      "check": "classes/ss_addtoallowlist.php, ss_addtoallowlist::process(): after the first patch it has no nonce check of its own. It reads $_POST['email'] and relies on the caller sfs_handle_ajax_sfs_process() (includes/ss-admin-options.php), which is the only place the first patch added the func_nonce check.",
+      "bypass": "ss_addtoallowlist is a module loaded through be_load() and can run outside the protected AJAX handler. When it runs in an admin's request reached by a forged cross-site POST that carries an 'email' field (and no valid nonce), process() runs is_email()/sanitize_email() on the attacker's value and saves it to the allowlist with ss_set_options(). The result is that an attacker-chosen email gets allowlisted through CSRF.",
+      "fixed_by": "The second patch changes classes/ss_addtoallowlist.php, ss_addtoallowlist::process(). Before it uses $_POST['email'], it now requires $_POST['func_nonce'] to pass wp_verify_nonce() for the action 'sfs_process_add_white', and returns false otherwise. So the email can only be added with a valid nonce, whichever path calls the module. The same check (action 'sfs_process_add_black') is added to the new email handling in ss_addtoblocklist::process()."
+    }
+  ]
+}

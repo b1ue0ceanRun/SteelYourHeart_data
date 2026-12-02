@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-7fv3-hq52-c73p",
+  "summary": "The second patch closes two of the three bypasses in the report: the display-name formats and the member-directory bio. It does not close the double-bracket [[tag]] bypass. strip_shortcodes() turns an escaped [[tag]] into a live [tag]. The second patch only adds more strip_shortcodes() calls and never re-escapes or rejects the result, so that bypass is left out of the gaps.",
+  "bypass_reasons": [
+    {
+      "check": "src/ShortcodeParser/Builder/FrontendProfileBuilder.php, profile_display_name(): the format branches (first_last_names, last_first_names, first_name_initial_l, f_initial_last_name). The first patch added strip_shortcodes() only to profile_first_name() and profile_last_name(). These branches still build the name by joining the raw self::$user_data->first_name and last_name.",
+      "bypass": "A subscriber saves first_name or last_name with shortcode text, such as a profile update containing [some_privileged_shortcode ...]. That value does not go through RegistrationAuth's new strip_shortcodes(). When a profile template renders [profile-display-name format=\"first_last_names\"] (or one of the other formats), the raw name goes into the output without stripping. The outer do_shortcode() then runs the attacker's shortcode.",
+      "fixed_by": "The second patch, in FrontendProfileBuilder.php profile_display_name(), wraps every first_name/last_name piece in all four format branches with strip_shortcodes(), including the first-character [0] variants."
+    },
+    {
+      "check": "src/Themes/DragDrop/MemberDirectoryListing.php, the 'profile-bio' field branch. The first patch only sanitized FrontendProfileBuilder::profile_bio(). The member directory listing reads the raw 'description' user meta again with get_user_meta() and passes it to the ppress_md_profile_bio filter unchanged.",
+      "bypass": "A subscriber puts shortcode text in their biographical info (the description meta). In a drag-and-drop member directory that shows the profile-bio field, the unstripped bio becomes the parsed field output, so the shortcode runs in the shortcode-processed directory render. This avoids the strip_shortcodes() that was added only to the single-profile [profile-bio] path.",
+      "fixed_by": "The second patch, in MemberDirectoryListing.php, changes this to apply_filters('ppress_md_profile_bio', strip_shortcodes($bio), $this->user_id), so shortcodes are removed from the bio that was fetched again."
+    }
+  ]
+}

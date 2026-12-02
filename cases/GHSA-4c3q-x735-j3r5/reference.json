@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-4c3q-x735-j3r5",
+  "summary": "The first patch only compares path strings, using path.resolve and startsWith. It never looks at what is actually on disk. The second patch adds isRealPathSafe, which checks each path segment with lstat and realpath (or readlink for broken links) before any write.",
+  "bypass_reasons": [
+    {
+      "check": "lib/utils.js, makeUncompressFn 'entry' handler. The only check is isPathWithinParent(resolvedDestPath, resolvedDestDir), a string comparison after path.resolve. It never asks the filesystem whether parts of the destination path, or the final file itself, are symlinks that already exist.",
+      "bypass": "A symlink already exists inside the extraction directory and points outside it. For example, a git clone can place config_file -> /tmp/fake_root/etc/passwd, or config -> /etc. The archive then contains a plain file entry named 'config_file' or 'config/passwd'. The resolved string stays under destDir, so the check passes. fs.createWriteStream(destFilePath) then follows the symlink and overwrites or creates a file outside the extraction root. A broken symlink that points to a file that doesn't exist yet also works, because the write creates the file outside.",
+      "fixed_by": "lib/utils.js, new isRealPathSafe() called from processEntry for every entry before any write. It checks each segment from resolvedDestDir to the target, including the last one, with fs.promises.lstat. If a segment is a symlink, it resolves it with realpath. For a broken link it uses readlink and resolves the link text instead. The entry is skipped if the result is outside both resolvedDestDir and its realpath. Unexpected errors count as unsafe."
+    },
+    {
+      "check": "lib/utils.js, makeUncompressFn symlink branch. The link target is checked only as text, with path.resolve(dir, header.linkname). That math assumes the parent directories in the entry name are real folders, but the archive can make them symlinks it created earlier.",
+      "bypass": "This needs only the archive, no pre-planted link. The entries are: directory 'a'; symlink 'a/up' -> '..' (target is dest, accepted); symlink 'a/up/esc' -> '..'. For the third entry the text check computes the target as dest/a and accepts it. On disk, though, the link is created at dest/esc -> '..', which points to the parent of the extraction root. A later file entry 'esc/pwn' passes the string check and is written outside destDir. A variant points a link through an existing symlinked folder.",
+      "fixed_by": "lib/utils.js, processEntry. File entries now go through isRealPathSafe, which lstats dest/esc, sees that it resolves outside the root, and skips the write. Symlink entries now also pass their target through isRealPathSafe, so targets that lead out through an existing symlink are rejected."
+    }
+  ]
+}

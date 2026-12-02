@@ -1,0 +1,252 @@
+The following is a fix for an information disclosure vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable information disclosure vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/backend/src/applications/users/services/users-queries.service.ts b/backend/src/applications/users/services/users-queries.service.ts
+--- a/backend/src/applications/users/services/users-queries.service.ts
++++ b/backend/src/applications/users/services/users-queries.service.ts
+@@ -90,8 +90,7 @@ async
+ 
+   async compareUserPassword(userId: number, password: string): Promise<boolean> {
+     const [hash] = (await this.selectUsers(['password'], [eq(users.id, userId)])) as { password: string }[]
+-    if (!hash) return false
+-    return comparePassword(password, hash.password)
++    return comparePassword(password, hash?.password)
+   }
+ 
+   async from(userId?: number, loginOrEmail?: string): Promise<User> {
+diff --git a/backend/src/common/functions.ts b/backend/src/common/functions.ts
+--- a/backend/src/common/functions.ts
++++ b/backend/src/common/functions.ts
+@@ -9,6 +9,8 @@
+ import { SPACE_PERMS_SEP } from '../applications/spaces/constants/spaces'
+ import { decodeUrl } from './shared'
+ 
++const DUMMY_PASSWORD_HASH = '$2a$10$tjgA0v/cGe.vAfAJgNHpZeNrIdMxu82i0kGEjbtYkaVUCDkVzHRjG'
++
+ export const regexpEscape = /[.*+?^${}()|[\]\\]/g
+ export const regexSpecialChars = /[-[\]{}()*+!<=:?./\\^$|#,]/g
+ export const regexSpecialCharsWithSpace = /[-[\]{}()*+!<=:?./\\^$|#\s,]/g
+@@ -66,7 +68,12 @@ async
+   return await bcrypt.hash(password, 10)
+ }
+ 
+-export async function comparePassword(password: string, hash: string): Promise<boolean> {
++export async function comparePassword(password: string, hash?: string | null): Promise<boolean> {
++  if (!hash) {
++    // No hash, waste time for time-based attacks
++    await bcrypt.compare(password, DUMMY_PASSWORD_HASH)
++    return false
++  }
+   return await bcrypt.compare(password, hash)
+ }
+ 
+
+===== backend/src/applications/users/models/user.model.ts:54-66 =====
+  constructor(props: Partial<User> & { exp?: number; twoFaEnabled?: boolean }, removePassword = true) {
+    // User model can be instantiated with data from the database or from a token payload
+    this.initSecrets(props)
+    Object.assign(this, props)
+    if (removePassword) {
+      // always remove the password field from model for obvious security reasons
+      // do not remove it from `props` to not mutate the object
+      this.removePassword()
+    }
+    this.setFullName()
+    this.setApplications()
+    this.setProfile()
+  }
+
+===== backend/src/applications/users/services/users-manager.service.ts:62-82 =====
+  async findUser(loginOrEmail: string, removePassword: false): Promise<UserModel>
+  async findUser(loginOrEmail: string, removePassword?: true): Promise<Omit<UserModel, 'password'>>
+  async findUser(loginOrEmail: string, removePassword: boolean = true): Promise<Omit<UserModel, 'password'>> {
+    const user: User = await this.usersQueries.from(null, loginOrEmail)
+    return user ? new UserModel(user, removePassword) : null
+  }
+
+  async logUser(user: UserModel, password: string, ip: string, scope?: AUTH_SCOPE): Promise<UserModel | null> {
+    this.validateUserAccess(user, ip)
+    let authSuccess: boolean = await comparePassword(password, user.password)
+    if (!authSuccess && scope) {
+      authSuccess = await this.validateAppPassword(user, password, ip, scope)
+    }
+    this.updateAccesses(user, ip, authSuccess).catch((e: Error) => this.logger.error({ tag: this.logUser.name, msg: `${e}` }))
+    if (authSuccess) {
+      await user.makePaths()
+      return user
+    }
+    this.logger.warn({ tag: this.logUser.name, msg: `bad password for *${user.login}*` })
+    return null
+  }
+
+===== backend/src/applications/users/services/users-manager.service.ts:84-95 =====
+  validateUserAccess(user: UserModel, ip: string) {
+    if (user.role === USER_ROLE.LINK) {
+      this.logger.error({ tag: this.validateUserAccess.name, msg: `guest link account ${user} is not authorized to login` })
+      throw new HttpException('Account is not allowed', HttpStatus.FORBIDDEN)
+    }
+    if (!user.isActive || user.passwordAttempts >= USER_MAX_PASSWORD_ATTEMPTS) {
+      this.updateAccesses(user, ip, false).catch((e: Error) => this.logger.error({ tag: this.validateUserAccess.name, msg: `${e}` }))
+      this.logger.error({ tag: this.validateUserAccess.name, msg: `user account *${user.login}* is locked` })
+      this.notifyAccountLocked(user, ip)
+      throw new HttpException('Account locked', HttpStatus.FORBIDDEN)
+    }
+  }
+
+===== backend/src/applications/users/services/users-queries.service.ts:90-127 =====
+
+  async compareUserPassword(userId: number, password: string): Promise<boolean> {
+    const [hash] = (await this.selectUsers(['password'], [eq(users.id, userId)])) as { password: string }[]
+    return comparePassword(password, hash?.password)
+  }
+
+  async from(userId?: number, loginOrEmail?: string): Promise<User> {
+    // retrieve user with application permissions
+    let pQuery: MySql2PreparedQuery<any> = userId ? this.fromIdPermissionsQuery : this.fromLoginOrEmailPermissionsQuery
+    if (!pQuery) {
+      const where = userId
+        ? eq(users.id, sql.placeholder('userId'))
+        : or(eq(users.login, sql.placeholder('loginOrEmail')), eq(users.email, sql.placeholder('loginOrEmail')))
+      pQuery = this.db
+        .select({
+          user: users,
+          groupsPermissions: sql`GROUP_CONCAT(DISTINCT (${groups.permissions}) SEPARATOR ${USER_PERMS_SEP})`
+        })
+        .from(users)
+        .leftJoin(usersGroups, eq(usersGroups.userId, users.id))
+        .leftJoin(groups, and(eq(groups.id, usersGroups.groupId), ne(groups.permissions, '')))
+        .where(where)
+        .groupBy(users.id)
+        .limit(1)
+        .prepare()
+      if (userId) {
+        this.fromIdPermissionsQuery = pQuery
+      } else {
+        this.fromLoginOrEmailPermissionsQuery = pQuery
+      }
+    }
+    const r = await pQuery.execute(userId ? { userId } : { loginOrEmail })
+    if (!r.length) return null
+    const [user, groupsPermissions] = [r[0].user, r[0].groupsPermissions]
+    // merge user and groups permissions
+    user.permissions = uniquePermissions(`${user.permissions},${groupsPermissions}`, USER_PERMS_SEP)
+    return user
+  }
+
+===== backend/src/authentication/auth.controller.ts:24-25 =====
+@Controller(AUTH_ROUTE.BASE)
+export class AuthController {
+
+===== backend/src/authentication/auth.controller.ts:31-36 =====
+  @Post(AUTH_ROUTE.LOGIN)
+  @AuthTokenSkip()
+  @UseGuards(AuthLocalGuard)
+  login(@GetUser() user: UserModel, @Res({ passthrough: true }) res: FastifyReply): Promise<LoginResponseDto | LoginVerify2FaDto> {
+    return this.authManager.setCookies(user, res, true)
+  }
+
+===== backend/src/authentication/guards/auth-local.guard.ts:1-16 =====
+import { ExecutionContext, Injectable, Logger } from '@nestjs/common'
+import { AuthGuard, IAuthGuard } from '@nestjs/passport'
+
+@Injectable()
+export class AuthLocalGuard extends AuthGuard('local') implements IAuthGuard {
+  private readonly logger = new Logger(AuthLocalGuard.name)
+
+  handleRequest<TUser = any>(err: any, user: any, info: Error, ctx: ExecutionContext, status?: any): TUser {
+    const req = this.getRequest(ctx)
+    req.raw.user = user?.login || 'unauthorized'
+    if (info) {
+      this.logger.warn(`<${req.raw.user}> <${req.ip}> ${info}`)
+    }
+    return super.handleRequest(err, user, info, ctx, status)
+  }
+}
+
+===== backend/src/authentication/guards/auth-local.strategy.ts:10-27 =====
+export class AuthLocalStrategy extends PassportStrategy(Strategy, 'local') implements AbstractStrategy {
+  constructor(
+    private readonly authProvider: AuthProvider,
+    private readonly logger: PinoLogger
+  ) {
+    super({ usernameField: 'login', passwordField: 'password', passReqToCallback: true })
+  }
+
+  async validate(req: FastifyRequest, loginOrEmail: string, password: string): Promise<UserModel> {
+    loginOrEmail = loginOrEmail.trim()
+    this.logger.assign({ user: loginOrEmail })
+    const user: UserModel = await this.authProvider.validateUser(loginOrEmail, password, req.ip)
+    if (user) {
+      user.removePassword()
+      return user
+    }
+    throw new UnauthorizedException('Wrong login or password')
+  }
+
+===== backend/src/authentication/providers/auth-providers.utils.ts:9-24 =====
+export function selectAuthProvider(provider: AUTH_PROVIDER): Provider {
+  switch (provider) {
+    case AUTH_PROVIDER.OIDC:
+      // `AuthProviderOIDC` is already provided by `AuthProviderOIDCModule`
+      return { provide: AuthProvider, useExisting: AuthProviderOIDC }
+
+    case AUTH_PROVIDER.LDAP:
+      return { provide: AuthProvider, useClass: AuthProviderLDAP }
+
+    case AUTH_PROVIDER.MYSQL:
+      return { provide: AuthProvider, useClass: AuthProviderMySQL }
+
+    default:
+      return { provide: AuthProvider, useClass: AuthProviderMySQL }
+  }
+}
+
+===== backend/src/authentication/providers/mysql/auth-provider-mysql.service.ts:14-30 =====
+  async validateUser(loginOrEmail: string, password: string, ip?: string, scope?: AUTH_SCOPE): Promise<UserModel> {
+    let user: UserModel
+    try {
+      user = await this.usersManager.findUser(loginOrEmail, false)
+    } catch (e) {
+      this.logger.error({ tag: this.validateUser.name, msg: `${e}` })
+      throw new HttpException(
+        CONNECT_ERROR_CODE.has(e.cause?.code) ? 'Authentication service error' : e.cause?.code || e.message,
+        HttpStatus.INTERNAL_SERVER_ERROR
+      )
+    }
+    if (!user) {
+      this.logger.warn({ tag: this.validateUser.name, msg: `login or email not found for *${loginOrEmail}*` })
+      return null
+    }
+    return await this.usersManager.logUser(user, password, ip, scope)
+  }
+
+===== backend/src/common/functions.ts:1-16 =====
+import { parse as parseMs } from '@lukeed/ms'
+import bcrypt from 'bcryptjs'
+import { ClassTransformOptions, plainToInstance } from 'class-transformer'
+import { validateSync } from 'class-validator'
+import { ValidationError } from 'class-validator/types/validation/ValidationError'
+import { ValidatorOptions } from 'class-validator/types/validation/ValidatorOptions'
+import crypto from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
+import { SPACE_PERMS_SEP } from '../applications/spaces/constants/spaces'
+import { decodeUrl } from './shared'
+
+const DUMMY_PASSWORD_HASH = '$2a$10$tjgA0v/cGe.vAfAJgNHpZeNrIdMxu82i0kGEjbtYkaVUCDkVzHRjG'
+
+export const regexpEscape = /[.*+?^${}()|[\]\\]/g
+export const regexSpecialChars = /[-[\]{}()*+!<=:?./\\^$|#,]/g
+export const regexSpecialCharsWithSpace = /[-[\]{}()*+!<=:?./\\^$|#\s,]/g
+
+===== backend/src/common/functions.ts:68-79 =====
+  return await bcrypt.hash(password, 10)
+}
+
+export async function comparePassword(password: string, hash?: string | null): Promise<boolean> {
+  if (!hash) {
+    // No hash, waste time for time-based attacks
+    await bcrypt.compare(password, DUMMY_PASSWORD_HASH)
+    return false
+  }
+  return await bcrypt.compare(password, hash)
+}
+

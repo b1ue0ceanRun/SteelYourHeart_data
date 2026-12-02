@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-r4vp-3vw6-r2x5",
+  "summary": "The first patch added PathSecurityValidator.validate_local_path only to the jinja output paths. The sibling author generate commands, plus create and replicate, still join trestle_root with an untrusted --output value and do not check it. The second patch adds the validate_local_path guard to all of them. It also makes is_directory_name_allowed reject absolute paths and any '..' component as a backup check. The SSTI sandboxing, SSRF IP changes and timestamp changes in the second patch fix other issues and are not counted as gaps here.",
+  "bypass_reasons": [
+    {
+      "check": "trestle/core/commands/author/catalog.py, CatalogGenerate._run: markdown_path = trestle_root / args.output is only checked by file_utils.is_directory_name_allowed(), which looks at parts[0] only. validate_local_path is never called on it.",
+      "bypass": "`trestle author catalog-generate -n mycat -o /tmp/X` works because an absolute path replaces trestle_root when joined. `-o subdir/../../../../tmp/X` also works because its first component is harmless and the '..' parts resolve out of the workspace. The value passes is_directory_name_allowed, goes into ControlContext.md_root, and CatalogAPI.write_catalog_as_markdown then mkdirs that directory and writes <control-id>.md files outside the workspace. With --force-overwrite, clear_folder first runs shutil.rmtree on the chosen directory outside the workspace.",
+      "fixed_by": "catalog.py, CatalogGenerate._run: calls PathSecurityValidator.validate_local_path(markdown_path, trestle_root) right after building markdown_path, so an absolute or '..'-escaping path is rejected before generation or clearing. The hardened file_utils.is_directory_name_allowed also rejects absolute paths and '..' components."
+    },
+    {
+      "check": "trestle/core/commands/author/prof.py, ProfileGenerate._run (markdown_path = trestle_root / args.output) and trestle/core/commands/author/ssp.py, SSPGenerate._run (md_path = trestle_root / args.output): only is_directory_name_allowed is applied, with no workspace containment check.",
+      "bypass": "An absolute -o value or a value like 'subdir/../../..' passed to profile-generate or ssp-generate gets through the parts[0] check. Profile or SSP control markdown is then written outside the trestle workspace. With --force-overwrite, the target directory is recursively deleted first through clear_folder.",
+      "fixed_by": "prof.py, ProfileGenerate._run and ssp.py, SSPGenerate._run: both now call PathSecurityValidator.validate_local_path on markdown_path / md_path right after building it. The same is_directory_name_allowed hardening also applies."
+    },
+    {
+      "check": "trestle/core/commands/create.py, CreateCmd._run (desired_model_dir = trestle_root / plural_path / args.output) and trestle/core/commands/replicate.py, ReplicateCmd._run (rep_model_path = trestle_root / plural_path / args.output / ...): there is no traversal or containment check at all.",
+      "bypass": "`trestle create -o /abs/path` or `-o ../../../outside`, and the same for `trestle replicate`, creates a new OSCAL model file outside the workspace. This only creates files: it refuses to overwrite an existing target.",
+      "fixed_by": "create.py, CreateCmd._run now calls PathSecurityValidator.validate_local_path(desired_model_dir, trestle_root). replicate.py, ReplicateCmd._run now calls PathSecurityValidator.validate_local_path(rep_model_path, trestle_root) before writing."
+    }
+  ]
+}

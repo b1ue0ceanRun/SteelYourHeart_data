@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-hr2q-hp5q-x767",
+  "summary": "The first patch only checked a non-empty X-Forwarded-Host against allowedDomains. X-Forwarded-Proto, X-Forwarded-Port, an empty X-Forwarded-Host and host values containing path characters could all still rewrite the request URL. The second patch moves all forwarded-header handling into App.validateForwardedHeaders and App.sanitizeHost.",
+  "bypass_reasons": [
+    {
+      "check": "packages/astro/src/core/app/node.ts, NodeApp.createRequest: the first value of x-forwarded-proto is used as `protocol` with no checks (App#computePathnameFromDomain in packages/astro/src/core/app/index.ts also uses X-Forwarded-Proto without checks).",
+      "bypass": "Because the URL is built as `${protocol}://${hostnamePort}${req.url}`, the header can rewrite the whole URL. `x-forwarded-proto: x:admin?` sent to /admin gives the pathname `admin`, so a middleware check for `pathname === '/admin'` misses it while the router still serves the admin page. `https://evil.com/?a=` swaps in an attacker's host for Astro.url and request.url (SSRF, poisoned links, a way around the X-Forwarded-Host allowlist). `javascript:...//` produces a script URL (stored XSS through a cache). `https://localhost/vulnerable?` forces a 404 that a CDN may cache.",
+      "fixed_by": "App.validateForwardedHeaders (index.ts) only accepts the protocol if it matches /^https?$/, or, when allowedDomains sets protocol patterns, a matching pattern. Anything else is dropped and the real socket protocol is used. createRequest and #computePathnameFromDomain both use only validated.protocol."
+    },
+    {
+      "check": "packages/astro/src/core/app/node.ts, NodeApp.createRequest: the first value of x-forwarded-port is passed straight to getHostnamePort with no checks.",
+      "bypass": "`x-forwarded-port: /vulnerable?` turns the URL into `http://host:/vulnerable?/ssr`. The router sees /vulnerable and returns a 404 (cache-poisoning DoS), and links built from request.url break.",
+      "fixed_by": "App.validateForwardedHeaders only keeps a forwarded port if it exactly equals a `port` in an allowedDomains pattern. Otherwise the port is dropped, and createRequest uses only validated.port."
+    },
+    {
+      "check": "packages/astro/src/core/app/node.ts, NodeApp.createRequest: the X-Forwarded-Host check is guarded by `if (forwardedHostname && ...)`, and then `hostname = forwardedHostname ?? providedHostname`.",
+      "bypass": "An empty `X-Forwarded-Host:` gives forwardedHostname = ''. The falsy guard skips validation, and `??` keeps the empty string, so the URL becomes `http://` followed by req.url. A request path such as `/attacker.com/...` is then read as the host. This defeats the CVE-2025-61925 allowlist completely (attacker-chosen host in Astro.url, SSRF).",
+      "fixed_by": "App.validateForwardedHeaders requires a non-empty forwarded host and a configured, matching allowedDomains entry. Otherwise validated.host is undefined and createRequest falls back to the sanitized Host header."
+    },
+    {
+      "check": "packages/astro/src/core/app/index.ts, App.validateForwardedHost: the check only parses `${protocol}://${forwardedHost}` and matches the resulting hostname, without rejecting path characters. In node.ts, the Host or :authority header (providedHostname) is also used without checks.",
+      "bypass": "An X-Forwarded-Host like `allowed.example.com/evil?` parses with hostname allowed.example.com, so it passes the allowlist. The raw value, slash and all, is then put into the request URL, which changes the path and query (route confusion or cache poisoning on an allowed domain). A Host header containing `/` likewise injects a path.",
+      "fixed_by": "The new App.sanitizeHost rejects any host containing `/` or `\\`. validateForwardedHeaders runs it before pattern matching, and createRequest runs it on providedHostname too."
+    }
+  ]
+}

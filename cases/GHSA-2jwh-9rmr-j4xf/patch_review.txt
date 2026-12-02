@@ -1,0 +1,581 @@
+The following is a fix for an authentication bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authentication bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java b/client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java
+--- a/client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java
++++ b/client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java
+@@ -235,7 +235,7 @@ public <T> ListenableFuture<T> executeRequest(Request request, AsyncHandler<T> h
+                 if (!cookies.isEmpty()) {
+                     RequestBuilder requestBuilder = request.toBuilder();
+                     for (Cookie cookie : cookies) {
+-                        requestBuilder.addOrReplaceCookie(cookie);
++                        requestBuilder.addCookieIfUnset(cookie);
+                     }
+                     request = requestBuilder.build();
+                 }
+diff --git a/client/src/main/java/org/asynchttpclient/RequestBuilderBase.java b/client/src/main/java/org/asynchttpclient/RequestBuilderBase.java
+--- a/client/src/main/java/org/asynchttpclient/RequestBuilderBase.java
++++ b/client/src/main/java/org/asynchttpclient/RequestBuilderBase.java
+@@ -323,6 +323,21 @@ public T addCookie(Cookie cookie) {
+      * @return this
+      */
+     public T addOrReplaceCookie(Cookie cookie) {
++        return maybeAddOrReplaceCookie(cookie, true);
++    }
++
++    /**
++     * Add a cookie based on its name, if it does not exist yet. Cookies that
++     * are already set will be ignored.
++     *
++     * @param cookie the new cookie
++     * @return this
++     */
++    public T addCookieIfUnset(Cookie cookie) {
++        return maybeAddOrReplaceCookie(cookie, false);
++    }
++
++    private T maybeAddOrReplaceCookie(Cookie cookie, boolean allowReplace) {
+         String cookieKey = cookie.name();
+         boolean replace = false;
+         int index = 0;
+@@ -335,10 +350,10 @@ public T addOrReplaceCookie(Cookie cookie) {
+ 
+             index++;
+         }
+-        if (replace) {
+-            cookies.set(index, cookie);
+-        } else {
++        if (!replace) {
+             cookies.add(cookie);
++        } else if (allowReplace) {
++            cookies.set(index, cookie);
+         }
+         return asDerivedType();
+     }
+diff --git a/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java b/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
+--- a/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
++++ b/client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java
+@@ -142,11 +142,8 @@ public boolean exitAfterHandlingRedirect(Channel channel, NettyResponseFuture<?>
+                 CookieStore cookieStore = config.getCookieStore();
+                 if (cookieStore != null) {
+                     // Update request's cookies assuming that cookie store is already updated by Interceptors
+-                    List<Cookie> cookies = cookieStore.get(newUri);
+-                    if (!cookies.isEmpty()) {
+-                        for (Cookie cookie : cookies) {
+-                            requestBuilder.addOrReplaceCookie(cookie);
+-                        }
++                    for (Cookie cookie : cookieStore.get(newUri)) {
++                        requestBuilder.addCookieIfUnset(cookie);
+                     }
+                 }
+ 
+
+===== client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java:95-98 =====
+    public DefaultAsyncHttpClient(AsyncHttpClientConfig config) {
+
+        this.config = config;
+        noRequestFilters = config.getRequestFilters().isEmpty();
+
+===== client/src/main/java/org/asynchttpclient/DefaultAsyncHttpClient.java:230-285 =====
+    @Override
+    public <T> ListenableFuture<T> executeRequest(Request request, AsyncHandler<T> handler) {
+        if (config.getCookieStore() != null) {
+            try {
+                List<Cookie> cookies = config.getCookieStore().get(request.getUri());
+                if (!cookies.isEmpty()) {
+                    RequestBuilder requestBuilder = request.toBuilder();
+                    for (Cookie cookie : cookies) {
+                        requestBuilder.addCookieIfUnset(cookie);
+                    }
+                    request = requestBuilder.build();
+                }
+            } catch (Exception e) {
+                handler.onThrowable(e);
+                return new ListenableFuture.CompletedFailure<>("Failed to set cookies of request", e);
+            }
+        }
+
+        if (noRequestFilters) {
+            return execute(request, handler);
+        } else {
+            FilterContext<T> fc = new FilterContext.FilterContextBuilder<>(handler, request).build();
+            try {
+                fc = preProcessRequest(fc);
+            } catch (Exception e) {
+                handler.onThrowable(e);
+                return new ListenableFuture.CompletedFailure<>("preProcessRequest failed", e);
+            }
+
+            return execute(fc.getRequest(), fc.getAsyncHandler());
+        }
+    }
+
+    @Override
+    public <T> ListenableFuture<T> executeRequest(RequestBuilder requestBuilder, AsyncHandler<T> handler) {
+        return executeRequest(requestBuilder.build(), handler);
+    }
+
+    @Override
+    public ListenableFuture<Response> executeRequest(Request request) {
+        return executeRequest(request, new AsyncCompletionHandlerBase());
+    }
+
+    @Override
+    public ListenableFuture<Response> executeRequest(RequestBuilder requestBuilder) {
+        return executeRequest(requestBuilder.build());
+    }
+
+    private <T> ListenableFuture<T> execute(Request request, final AsyncHandler<T> asyncHandler) {
+        try {
+            return requestSender.sendRequest(request, asyncHandler, null);
+        } catch (Exception e) {
+            asyncHandler.onThrowable(e);
+            return new ListenableFuture.CompletedFailure<>(e);
+        }
+    }
+
+===== client/src/main/java/org/asynchttpclient/DefaultRequest.java:100-105 =====
+        this.method = method;
+        this.uri = uri;
+        this.address = address;
+        this.localAddress = localAddress;
+        this.headers = headers;
+        this.cookies = cookies;
+
+===== client/src/main/java/org/asynchttpclient/DefaultRequest.java:153-161 =====
+    @Override
+    public HttpHeaders getHeaders() {
+        return headers;
+    }
+
+    @Override
+    public List<Cookie> getCookies() {
+        return cookies;
+    }
+
+===== client/src/main/java/org/asynchttpclient/Request.java:205-212 =====
+
+    /**
+     * @return a new request builder using this request as a prototype
+     */
+    default RequestBuilder toBuilder() {
+        return new RequestBuilder(this);
+    }
+}
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilder.java:24-45 =====
+public class RequestBuilder extends RequestBuilderBase<RequestBuilder> {
+
+    public RequestBuilder() {
+        this(GET);
+    }
+
+    public RequestBuilder(String method) {
+        this(method, false);
+    }
+
+    public RequestBuilder(String method, boolean disableUrlEncoding) {
+        super(method, disableUrlEncoding);
+    }
+
+    public RequestBuilder(String method, boolean disableUrlEncoding, boolean validateHeaders) {
+        super(method, disableUrlEncoding, validateHeaders);
+    }
+
+    RequestBuilder(Request prototype) {
+        super(prototype);
+    }
+}
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:74-75 =====
+    protected HttpHeaders headers;
+    protected @Nullable ArrayList<Cookie> cookies;
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:97-125 =====
+    protected RequestBuilderBase(String method, boolean disableUrlEncoding) {
+        this(method, disableUrlEncoding, true);
+    }
+
+    protected RequestBuilderBase(String method, boolean disableUrlEncoding, boolean validateHeaders) {
+        this.method = method;
+        uriEncoder = UriEncoder.uriEncoder(disableUrlEncoding);
+        headers = new DefaultHttpHeaders(validateHeaders);
+    }
+
+    protected RequestBuilderBase(Request prototype) {
+        this(prototype, false, false);
+    }
+
+    protected RequestBuilderBase(Request prototype, boolean disableUrlEncoding, boolean validateHeaders) {
+        method = prototype.getMethod();
+        uriEncoder = UriEncoder.uriEncoder(disableUrlEncoding);
+        uri = prototype.getUri();
+        address = prototype.getAddress();
+        localAddress = prototype.getLocalAddress();
+        headers = new DefaultHttpHeaders(validateHeaders);
+        headers.add(prototype.getHeaders());
+        if (isNonEmpty(prototype.getCookies())) {
+            cookies = new ArrayList<>(prototype.getCookies());
+        }
+        byteData = prototype.getByteData();
+        compositeByteData = prototype.getCompositeByteData();
+        stringData = prototype.getStringData();
+        byteBufferData = prototype.getByteBufferData();
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:186-207 =====
+
+    /**
+     * @param name  header name
+     * @param value header value to set
+     * @return {@code this}
+     * @see #setHeader(CharSequence, Object)
+     */
+    public T setHeader(CharSequence name, String value) {
+        return setHeader(name, (Object) value);
+    }
+
+    /**
+     * Set uni-value header for the request
+     *
+     * @param name  header name
+     * @param value header value to set
+     * @return {@code this}
+     */
+    public T setHeader(CharSequence name, Object value) {
+        headers.set(name, value);
+        return asDerivedType();
+    }
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:301-359 =====
+    @EnsuresNonNull("cookies")
+    private void lazyInitCookies() {
+        if (cookies == null) {
+            cookies = new ArrayList<>(3);
+        }
+    }
+
+    public T setCookies(Collection<Cookie> cookies) {
+        this.cookies = new ArrayList<>(cookies);
+        return asDerivedType();
+    }
+
+    public T addCookie(Cookie cookie) {
+        lazyInitCookies();
+        cookies.add(cookie);
+        return asDerivedType();
+    }
+
+    /**
+     * Add/replace a cookie based on its name
+     *
+     * @param cookie the new cookie
+     * @return this
+     */
+    public T addOrReplaceCookie(Cookie cookie) {
+        return maybeAddOrReplaceCookie(cookie, true);
+    }
+
+    /**
+     * Add a cookie based on its name, if it does not exist yet. Cookies that
+     * are already set will be ignored.
+     *
+     * @param cookie the new cookie
+     * @return this
+     */
+    public T addCookieIfUnset(Cookie cookie) {
+        return maybeAddOrReplaceCookie(cookie, false);
+    }
+
+    private T maybeAddOrReplaceCookie(Cookie cookie, boolean allowReplace) {
+        String cookieKey = cookie.name();
+        boolean replace = false;
+        int index = 0;
+        lazyInitCookies();
+        for (Cookie c : cookies) {
+            if (c.name().equals(cookieKey)) {
+                replace = true;
+                break;
+            }
+
+            index++;
+        }
+        if (!replace) {
+            cookies.add(cookie);
+        } else if (allowReplace) {
+            cookies.set(index, cookie);
+        }
+        return asDerivedType();
+    }
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:580-583 =====
+    private RequestBuilderBase<?> executeSignatureCalculator() {
+        if (signatureCalculator == null) {
+            return this;
+        }
+
+===== client/src/main/java/org/asynchttpclient/RequestBuilderBase.java:656-672 =====
+    public Request build() {
+        updateCharset();
+        RequestBuilderBase<?> rb = executeSignatureCalculator();
+        Uri finalUri = rb.computeUri();
+
+        // make copies of mutable internal collections
+        List<Cookie> cookiesCopy = rb.cookies == null ? Collections.emptyList() : new ArrayList<>(rb.cookies);
+        List<Param> formParamsCopy = rb.formParams == null ? Collections.emptyList() : new ArrayList<>(rb.formParams);
+        List<Part> bodyPartsCopy = rb.bodyParts == null ? Collections.emptyList() : new ArrayList<>(rb.bodyParts);
+
+        return new DefaultRequest(rb.method,
+                finalUri,
+                rb.address,
+                rb.localAddress,
+                rb.headers,
+                cookiesCopy,
+                rb.byteData,
+
+===== client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java:85-181 =====
+    public boolean exitAfterHandlingRedirect(Channel channel, NettyResponseFuture<?> future, HttpResponse response, Request request,
+                                             int statusCode, Realm realm) throws Exception {
+
+        if (followRedirect(config, request)) {
+            if (future.incrementAndGetCurrentRedirectCount() >= config.getMaxRedirects()) {
+                throw maxRedirectException;
+
+            } else {
+                // We must allow auth handling again.
+                future.setInAuth(false);
+                future.setInProxyAuth(false);
+
+                String originalMethod = request.getMethod();
+                boolean switchToGet = !originalMethod.equals(GET) &&
+                        !originalMethod.equals(OPTIONS) &&
+                        !originalMethod.equals(HEAD) &&
+                        (statusCode == MOVED_PERMANENTLY_301 || statusCode == SEE_OTHER_303 || statusCode == FOUND_302 && !config.isStrict302Handling());
+                boolean keepBody = statusCode == TEMPORARY_REDIRECT_307 || statusCode == PERMANENT_REDIRECT_308 || statusCode == FOUND_302 && config.isStrict302Handling();
+
+                final RequestBuilder requestBuilder = new RequestBuilder(switchToGet ? GET : originalMethod)
+                        .setChannelPoolPartitioning(request.getChannelPoolPartitioning())
+                        .setFollowRedirect(true)
+                        .setLocalAddress(request.getLocalAddress())
+                        .setNameResolver(request.getNameResolver())
+                        .setProxyServer(request.getProxyServer())
+                        .setRealm(request.getRealm())
+                        .setRequestTimeout(request.getRequestTimeout());
+
+                if (keepBody) {
+                    requestBuilder.setCharset(request.getCharset());
+                    if (isNonEmpty(request.getFormParams())) {
+                        requestBuilder.setFormParams(request.getFormParams());
+                    } else if (request.getStringData() != null) {
+                        requestBuilder.setBody(request.getStringData());
+                    } else if (request.getByteData() != null) {
+                        requestBuilder.setBody(request.getByteData());
+                    } else if (request.getByteBufferData() != null) {
+                        requestBuilder.setBody(request.getByteBufferData());
+                    } else if (request.getBodyGenerator() != null) {
+                        requestBuilder.setBody(request.getBodyGenerator());
+                    } else if (isNonEmpty(request.getBodyParts())) {
+                        requestBuilder.setBodyParts(request.getBodyParts());
+                    }
+                }
+
+                requestBuilder.setHeaders(propagatedHeaders(request, realm, keepBody));
+
+                // in case of a redirect from HTTP to HTTPS, future
+                // attributes might change
+                final boolean initialConnectionKeepAlive = future.isKeepAlive();
+                final Object initialPartitionKey = future.getPartitionKey();
+
+                HttpHeaders responseHeaders = response.headers();
+                String location = responseHeaders.get(LOCATION);
+                Uri newUri = Uri.create(future.getUri(), location);
+                LOGGER.debug("Redirecting to {}", newUri);
+
+                CookieStore cookieStore = config.getCookieStore();
+                if (cookieStore != null) {
+                    // Update request's cookies assuming that cookie store is already updated by Interceptors
+                    for (Cookie cookie : cookieStore.get(newUri)) {
+                        requestBuilder.addCookieIfUnset(cookie);
+                    }
+                }
+
+                boolean sameBase = request.getUri().isSameBase(newUri);
+                if (sameBase) {
+                    // we can only assume the virtual host is still valid if the baseUrl is the same
+                    requestBuilder.setVirtualHost(request.getVirtualHost());
+                }
+
+                final Request nextRequest = requestBuilder.setUri(newUri).build();
+                future.setTargetRequest(nextRequest);
+
+                LOGGER.debug("Sending redirect to {}", newUri);
+
+                if (future.isKeepAlive() && !HttpUtil.isTransferEncodingChunked(response)) {
+                    if (sameBase) {
+                        future.setReuseChannel(true);
+                        // we can't directly send the next request because we still have to received LastContent
+                        requestSender.drainChannelAndExecuteNextRequest(channel, future, nextRequest);
+                    } else {
+                        channelManager.drainChannelAndOffer(channel, future, initialConnectionKeepAlive, initialPartitionKey);
+                        requestSender.sendNextRequest(nextRequest, future);
+                    }
+
+                } else {
+                    // redirect + chunking = WAT
+                    channelManager.closeChannel(channel);
+                    requestSender.sendNextRequest(nextRequest, future);
+                }
+
+                return true;
+            }
+        }
+        return false;
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestFactory.java:78-88 =====
+public final class NettyRequestFactory {
+
+    private static final Integer ZERO_CONTENT_LENGTH = 0;
+
+    private final AsyncHttpClientConfig config;
+    private final ClientCookieEncoder cookieEncoder;
+
+    NettyRequestFactory(AsyncHttpClientConfig config) {
+        this.config = config;
+        cookieEncoder = config.isUseLaxCookieEncoder() ? ClientCookieEncoder.LAX : ClientCookieEncoder.STRICT;
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestFactory.java:139-177 =====
+    public NettyRequest newNettyRequest(Request request, boolean performConnectRequest, ProxyServer proxyServer, Realm realm, Realm proxyRealm) {
+        Uri uri = request.getUri();
+        HttpMethod method = performConnectRequest ? HttpMethod.CONNECT : HttpMethod.valueOf(request.getMethod());
+        boolean connect = method == HttpMethod.CONNECT;
+
+        HttpVersion httpVersion = HttpVersion.HTTP_1_1;
+        String requestUri = requestUri(uri, proxyServer, connect);
+
+        NettyBody body = connect ? null : body(request);
+
+        NettyRequest nettyRequest;
+        if (body == null) {
+            HttpRequest httpRequest = new DefaultFullHttpRequest(httpVersion, method, requestUri, Unpooled.EMPTY_BUFFER);
+            nettyRequest = new NettyRequest(httpRequest, null);
+
+        } else if (body instanceof NettyDirectBody) {
+            ByteBuf buf = ((NettyDirectBody) body).byteBuf();
+            HttpRequest httpRequest = new DefaultFullHttpRequest(httpVersion, method, requestUri, buf);
+            // body is passed as null as it's written directly with the request
+            nettyRequest = new NettyRequest(httpRequest, null);
+        } else {
+            HttpRequest httpRequest = new DefaultHttpRequest(httpVersion, method, requestUri);
+            nettyRequest = new NettyRequest(httpRequest, body);
+        }
+
+        HttpHeaders headers = nettyRequest.getHttpRequest().headers();
+
+        if (connect) {
+            // assign proxy-auth as configured on request
+            headers.set(PROXY_AUTHORIZATION, request.getHeaders().getAll(PROXY_AUTHORIZATION));
+            headers.set(USER_AGENT, request.getHeaders().getAll(USER_AGENT));
+
+        } else {
+            // assign headers as configured on request
+            headers.set(request.getHeaders());
+
+            if (isNonEmpty(request.getCookies())) {
+                headers.set(COOKIE, cookieEncoder.encode(request.getCookies()));
+            }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java:100-145 =====
+    public <T> ListenableFuture<T> sendRequest(final Request request, final AsyncHandler<T> asyncHandler, NettyResponseFuture<T> future) {
+        if (isClosed()) {
+            throw new IllegalStateException("Closed");
+        }
+
+        validateWebSocketRequest(request, asyncHandler);
+        ProxyServer proxyServer = getProxyServer(config, request);
+
+        // WebSockets use connect tunneling to work with proxies
+        if (proxyServer != null && proxyServer.getProxyType().isHttp() &&
+                (request.getUri().isSecured() || request.getUri().isWebSocket()) &&
+                !isConnectAlreadyDone(request, future)) {
+            // Proxy with HTTPS or WebSocket: CONNECT for sure
+            if (future != null && future.isConnectAllowed()) {
+                // Perform CONNECT
+                return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, true);
+            } else {
+                // CONNECT will depend on if we can pool or connection or if we have to open a new one
+                return sendRequestThroughProxy(request, asyncHandler, future, proxyServer);
+            }
+        } else {
+            // no CONNECT for sure
+            return sendRequestWithCertainForceConnect(request, asyncHandler, future, proxyServer, false);
+        }
+    }
+
+    private static boolean isConnectAlreadyDone(Request request, NettyResponseFuture<?> future) {
+        return future != null
+                && future.getNettyRequest() != null
+                && future.getNettyRequest().getHttpRequest().method() == HttpMethod.CONNECT
+                && !request.getMethod().equals(CONNECT);
+    }
+
+    /**
+     * We know for sure if we have to force to connect or not, so we can build the
+     * HttpRequest right away This reduces the probability of having a pooled
+     * channel closed by the server by the time we build the request
+     */
+    private <T> ListenableFuture<T> sendRequestWithCertainForceConnect(Request request, AsyncHandler<T> asyncHandler, NettyResponseFuture<T> future,
+                                                                       ProxyServer proxyServer, boolean performConnectRequest) {
+        NettyResponseFuture<T> newFuture = newNettyRequestAndResponseFuture(request, asyncHandler, future, proxyServer, performConnectRequest);
+        Channel channel = getOpenChannel(future, request, proxyServer, asyncHandler);
+        return Channels.isChannelActive(channel)
+                ? sendRequestWithOpenChannel(newFuture, asyncHandler, channel)
+                : sendRequestWithNewChannel(request, proxyServer, newFuture, asyncHandler);
+    }
+
+===== client/src/main/java/org/asynchttpclient/netty/request/NettyRequestSender.java:181-210 =====
+    private <T> NettyResponseFuture<T> newNettyRequestAndResponseFuture(final Request request, final AsyncHandler<T> asyncHandler, NettyResponseFuture<T> originalFuture,
+                                                                        ProxyServer proxy, boolean performConnectRequest) {
+        Realm realm;
+        if (originalFuture != null) {
+            realm = originalFuture.getRealm();
+        } else {
+            realm = request.getRealm();
+            if (realm == null) {
+                realm = config.getRealm();
+            }
+        }
+
+        Realm proxyRealm = null;
+        if (originalFuture != null) {
+            proxyRealm = originalFuture.getProxyRealm();
+        } else if (proxy != null) {
+            proxyRealm = proxy.getRealm();
+        }
+
+        NettyRequest nettyRequest = requestFactory.newNettyRequest(request, performConnectRequest, proxy, realm, proxyRealm);
+        if (originalFuture == null) {
+            NettyResponseFuture<T> future = newNettyResponseFuture(request, asyncHandler, nettyRequest, proxy);
+            future.setRealm(realm);
+            future.setProxyRealm(proxyRealm);
+            return future;
+        } else {
+            originalFuture.setNettyRequest(nettyRequest);
+            originalFuture.setCurrentRequest(request);
+            return originalFuture;
+        }
+
+===== client/src/main/java/org/asynchttpclient/uri/Uri.java:42-55 =====
+    private final boolean secured;
+    private final boolean webSocket;
+
+    public Uri(String scheme, @Nullable String userInfo, String host, int port, String path, @Nullable String query, @Nullable String fragment) {
+        this.scheme = assertNotEmpty(scheme, "scheme");
+        this.userInfo = userInfo;
+        this.host = assertNotEmpty(host, "host");
+        this.port = port;
+        this.path = path;
+        this.query = query;
+        this.fragment = fragment;
+        secured = HTTPS.equals(scheme) || WSS.equals(scheme);
+        webSocket = WS.equals(scheme) || WSS.equalsIgnoreCase(scheme);
+    }

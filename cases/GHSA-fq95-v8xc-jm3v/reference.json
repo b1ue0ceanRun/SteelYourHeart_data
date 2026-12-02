@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-fq95-v8xc-jm3v",
+  "summary": "The first patch only exempts the 7 hardcoded X-Forwarded/Forwarded/X-Real-Ip names from the client's Connection header. Fabio also sets three trust headers whose names the operator chooses: ClientIPHeader, TLSHeader and RequestID. None of them are in that list, so Go's ReverseProxy removeHopByHopHeaders still deletes them when a client names them in Connection. The second patch builds the protect set at startup by adding those three configured names to DefaultProtectHeaders. It passes the set into addHeaders through HTTPProxy.ProtectHeaders, so their tokens are removed from Connection. One side note: the patch writes into the global DefaultProtectHeaders map directly instead of a copy, and adds an empty-string key when an option is unset. Neither affects whether the fix works.",
+  "bypass_reasons": [
+    {
+      "check": "proxy/http_headers.go, addHeaders: the Connection-token filter only checks the hardcoded protectHeaders map, which leaves out the operator-configured cfg.ClientIPHeader (proxy.header.clientip)",
+      "bypass": "A client sends e.g. `Connection: close, X-Client-IP` (the configured clientip name). addHeaders keeps that token in Connection and then sets X-Client-IP to the real remote IP. httputil.ReverseProxy's removeHopByHopHeaders then deletes it, so the backend gets no client IP. This can bypass or poison IP-based ACLs and audit logs that trust this header.",
+      "fixed_by": "main.go newHTTPProxy adds textproto.CanonicalMIMEHeaderKey(cfg.Proxy.ClientIPHeader) to the protect set and passes it as HTTPProxy.ProtectHeaders. proxy/http_proxy.go ServeHTTP passes p.ProtectHeaders to addHeaders, which now filters with hdrs[...]. The token is dropped from Connection, so the header survives hop-by-hop removal."
+    },
+    {
+      "check": "proxy/http_headers.go, addHeaders: protectHeaders does not include the configured cfg.Proxy.RequestID header, which HTTPProxy.ServeHTTP sets (proxy/http_proxy.go)",
+      "bypass": "A client sends `Connection: close, X-Request-ID`. ServeHTTP sets the request ID and addHeaders leaves the token in Connection. The ReverseProxy hop-by-hop removal then deletes the header, so the backend never gets fabio's request-id and correlation/audit is lost.",
+      "fixed_by": "main.go newHTTPProxy adds the canonical cfg.Proxy.RequestID name to ProtectHeaders, and addHeaders(r, p.ProtectHeaders, ...) removes that token from the inbound Connection header."
+    },
+    {
+      "check": "proxy/http_headers.go, addHeaders: protectHeaders does not include the configured cfg.TLSHeader (proxy.header.tls), which is set to cfg.TLSHeaderValue on TLS connections",
+      "bypass": "Over TLS, a client sends `Connection: close, X-Secure` (the configured TLS header name). The TLS assertion fabio sets is then removed by ReverseProxy's hop-by-hop removal, so a TLS-terminated request looks like plain HTTP to a backend that relies on this header.",
+      "fixed_by": "main.go newHTTPProxy adds the canonical cfg.Proxy.TLSHeader name to ProtectHeaders, and addHeaders filters that token out of Connection using the passed-in hdrs map."
+    }
+  ]
+}

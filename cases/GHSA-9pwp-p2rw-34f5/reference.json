@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-9pwp-p2rw-34f5",
+  "summary": "The first patch added NULL checks only to the plane_state->update_flags reads in the condition. It still lets the call to dcn20_update_dchubp_dpp() go ahead with a NULL plane_state. The second patch closes this by requiring plane_state before making that call.",
+  "bypass_reasons": [
+    {
+      "check": "drivers/gpu/drm/amd/display/dc/hwss/dcn20/dcn20_hwseq.c, dcn20_program_pipe(): the condition that decides whether to call dcn20_update_dchubp_dpp(). After the first patch, only the plane_state->update_flags.raw term checks for NULL. The pipe_ctx->update_flags.raw and pipe_ctx->stream->update_flags.raw terms are ORed in with no plane_state check.",
+      "bypass": "A pipe with pipe_ctx->plane_state == NULL (for example, a pipe with no plane attached) where pipe_ctx->update_flags.raw or stream->update_flags.raw is set still makes the condition true. The NULL-check clause just evaluates to false. dcn20_update_dchubp_dpp(dc, pipe_ctx, context) is then called, and it reads pipe_ctx->plane_state again and uses its fields directly in several if statements. That dereferences a NULL pointer and crashes the kernel.",
+      "fixed_by": "The second patch, in dcn20_program_pipe() in dcn20_hwseq.c, rewrites the condition as `pipe_ctx->plane_state && (pipe_ctx->update_flags.raw || pipe_ctx->plane_state->update_flags.raw || pipe_ctx->stream->update_flags.raw)`. As a result, dcn20_update_dchubp_dpp() is never called when plane_state is NULL."
+    }
+  ]
+}

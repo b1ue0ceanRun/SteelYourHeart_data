@@ -1,0 +1,876 @@
+The following is a fix for an open redirect vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable open redirect vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/packages/react-router/lib/router/router.ts b/packages/react-router/lib/router/router.ts
+--- a/packages/react-router/lib/router/router.ts
++++ b/packages/react-router/lib/router/router.ts
+@@ -58,6 +58,7 @@
+   convertRoutesToDataRoutes,
+   getPathContributingMatches,
+   getResolveToMatches,
++  isAbsoluteUrl,
+   isUnsupportedLazyRouteObjectKey,
+   isUnsupportedLazyRouteFunctionKey,
+   isRouteErrorResponse,
+@@ -838,9 +839,6 @@ interface RevalidatingFetcher extends FetchLoadMatch {
+   location: undefined,
+ };
+ 
+-const ABSOLUTE_URL_REGEX = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+-export const isAbsoluteUrl = (url: string) => ABSOLUTE_URL_REGEX.test(url);
+-
+ const defaultMapRouteProperties: MapRoutePropertiesFunction = (route) => ({
+   hasErrorBoundary: Boolean(route.hasErrorBoundary),
+ });
+diff --git a/packages/react-router/lib/router/utils.ts b/packages/react-router/lib/router/utils.ts
+--- a/packages/react-router/lib/router/utils.ts
++++ b/packages/react-router/lib/router/utils.ts
+@@ -1571,6 +1571,9 @@ export
+   return pathname === "/" ? basename : joinPaths([basename, pathname]);
+ }
+ 
++const ABSOLUTE_URL_REGEX = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
++export const isAbsoluteUrl = (url: string) => ABSOLUTE_URL_REGEX.test(url);
++
+ /**
+  * Returns a resolved {@link Path} object relative to the given pathname.
+  *
+@@ -1588,11 +1591,29 @@ export
+     hash = "",
+   } = typeof to === "string" ? parsePath(to) : to;
+ 
+-  let pathname = toPathname
+-    ? toPathname.startsWith("/")
+-      ? toPathname
+-      : resolvePathname(toPathname, fromPathname)
+-    : fromPathname;
++  let pathname: string;
++  if (toPathname) {
++    if (isAbsoluteUrl(toPathname)) {
++      pathname = toPathname;
++    } else {
++      if (toPathname.includes("//")) {
++        let oldPathname = toPathname;
++        toPathname = toPathname.replace(/\/\/+/g, "/");
++        warning(
++          false,
++          `Pathnames cannot have embedded double slashes - normalizing ` +
++            `${oldPathname} -> ${toPathname}`,
++        );
++      }
++      if (toPathname.startsWith("/")) {
++        pathname = resolvePathname(toPathname.substring(1), "/");
++      } else {
++        pathname = resolvePathname(toPathname, fromPathname);
++      }
++    }
++  } else {
++    pathname = fromPathname;
++  }
+ 
+   return {
+     pathname,
+diff --git a/packages/react-router/lib/rsc/server.rsc.ts b/packages/react-router/lib/rsc/server.rsc.ts
+--- a/packages/react-router/lib/rsc/server.rsc.ts
++++ b/packages/react-router/lib/rsc/server.rsc.ts
+@@ -12,7 +12,6 @@
+ import { type Location } from "../router/history";
+ import {
+   createStaticHandler,
+-  isAbsoluteUrl,
+   isMutationMethod,
+   isResponse,
+   isRedirectResponse,
+@@ -26,6 +25,7 @@
+   type ShouldRevalidateFunction,
+   type RouterContextProvider,
+   type TrackedPromise,
++  isAbsoluteUrl,
+   isRouteErrorResponse,
+   matchRoutes,
+   prependBasename,
+
+===== packages/react-router/lib/components.tsx:1325-1352 =====
+ * not match the {@link props.basename}
+ */
+export function Router({
+  basename: basenameProp = "/",
+  children = null,
+  location: locationProp,
+  navigationType = NavigationType.Pop,
+  navigator,
+  static: staticProp = false,
+}: RouterProps): React.ReactElement | null {
+  invariant(
+    !useInRouterContext(),
+    `You cannot render a <Router> inside another <Router>.` +
+      ` You should never have more than one in your app.`,
+  );
+
+  // Preserve trailing slashes on basename, so we can let the user control
+  // the enforcement of trailing slashes throughout the app
+  let basename = basenameProp.replace(/^\/*/, "/");
+  let navigationContext = React.useMemo(
+    () => ({
+      basename,
+      navigator,
+      static: staticProp,
+      future: {},
+    }),
+    [basename, navigator, staticProp],
+  );
+
+===== packages/react-router/lib/components.tsx:1396-1400 =====
+  return (
+    <NavigationContext.Provider value={navigationContext}>
+      <LocationContext.Provider children={children} value={locationContext} />
+    </NavigationContext.Provider>
+  );
+
+===== packages/react-router/lib/components.tsx:1439-1444 =====
+export function Routes({
+  children,
+  location,
+}: RoutesProps): React.ReactElement | null {
+  return useRoutes(createRoutesFromChildren(children), location);
+}
+
+===== packages/react-router/lib/context.ts:207-211 =====
+export const RouteContext = React.createContext<RouteContextObject>({
+  outlet: null,
+  matches: [],
+  isDataRoute: false,
+});
+
+===== packages/react-router/lib/dom/lib.tsx:956-989 =====
+export function BrowserRouter({
+  basename,
+  children,
+  window,
+}: BrowserRouterProps) {
+  let historyRef = React.useRef<BrowserHistory>();
+  if (historyRef.current == null) {
+    historyRef.current = createBrowserHistory({ window, v5Compat: true });
+  }
+
+  let history = historyRef.current;
+  let [state, setStateImpl] = React.useState({
+    action: history.action,
+    location: history.location,
+  });
+  let setState = React.useCallback(
+    (newState: { action: NavigationType; location: Location }) => {
+      React.startTransition(() => setStateImpl(newState));
+    },
+    [setStateImpl],
+  );
+
+  React.useLayoutEffect(() => history.listen(setState), [history, setState]);
+
+  return (
+    <Router
+      basename={basename}
+      children={children}
+      location={state.location}
+      navigationType={state.action}
+      navigator={history}
+    />
+  );
+}
+
+===== packages/react-router/lib/hooks.tsx:369-374 =====
+export function useNavigate(): NavigateFunction {
+  let { isDataRoute } = React.useContext(RouteContext);
+  // Conditional usage is OK here because the usage of a data router is static
+  // eslint-disable-next-line react-hooks/rules-of-hooks
+  return isDataRoute ? useNavigateStable() : useNavigateUnstable();
+}
+
+===== packages/react-router/lib/hooks.tsx:376-434 =====
+function useNavigateUnstable(): NavigateFunction {
+  invariant(
+    useInRouterContext(),
+    // TODO: This error is probably because they somehow have 2 versions of the
+    // router loaded. We can help them understand how to avoid that.
+    `useNavigate() may be used only in the context of a <Router> component.`,
+  );
+
+  let dataRouterContext = React.useContext(DataRouterContext);
+  let { basename, navigator } = React.useContext(NavigationContext);
+  let { matches } = React.useContext(RouteContext);
+  let { pathname: locationPathname } = useLocation();
+
+  let routePathnamesJson = JSON.stringify(getResolveToMatches(matches));
+
+  let activeRef = React.useRef(false);
+  useIsomorphicLayoutEffect(() => {
+    activeRef.current = true;
+  });
+
+  let navigate: NavigateFunction = React.useCallback(
+    (to: To | number, options: NavigateOptions = {}) => {
+      warning(activeRef.current, navigateEffectWarning);
+
+      // Short circuit here since if this happens on first render the navigate
+      // is useless because we haven't wired up our history listener yet
+      if (!activeRef.current) return;
+
+      if (typeof to === "number") {
+        navigator.go(to);
+        return;
+      }
+
+      let path = resolveTo(
+        to,
+        JSON.parse(routePathnamesJson),
+        locationPathname,
+        options.relative === "path",
+      );
+
+      // If we're operating within a basename, prepend it to the pathname prior
+      // to handing off to history (but only if we're not in a data router,
+      // otherwise it'll prepend the basename inside of the router).
+      // If this is a root navigation, then we navigate to the raw basename
+      // which allows the basename to have full control over the presence of a
+      // trailing slash on root links
+      if (dataRouterContext == null && basename !== "/") {
+        path.pathname =
+          path.pathname === "/"
+            ? basename
+            : joinPaths([basename, path.pathname]);
+      }
+
+      (!!options.replace ? navigator.replace : navigator.push)(
+        path,
+        options.state,
+        options,
+      );
+    },
+
+===== packages/react-router/lib/hooks.tsx:745-759 =====
+export function useRoutes(
+  routes: RouteObject[],
+  locationArg?: Partial<Location> | string,
+): React.ReactElement | null {
+  return useRoutesImpl(routes, locationArg);
+}
+
+// Internal implementation with accept optional param for RouterProvider usage
+export function useRoutesImpl(
+  routes: RouteObject[],
+  locationArg?: Partial<Location> | string,
+  dataRouterState?: DataRouter["state"],
+  unstable_onError?: unstable_ClientOnErrorFunction,
+  future?: DataRouter["future"],
+): React.ReactElement | null {
+
+===== packages/react-router/lib/hooks.tsx:909-910 =====
+    parentMatches,
+    dataRouterState,
+
+===== packages/react-router/lib/hooks.tsx:1102-1105 =====
+export function _renderMatches(
+  matches: RouteMatch[] | null,
+  parentMatches: RouteMatch[] = [],
+  dataRouterState: DataRouter["state"] | null = null,
+
+===== packages/react-router/lib/hooks.tsx:1248-1258 =====
+        return (
+          <RenderedRoute
+            match={match}
+            routeContext={{
+              outlet,
+              matches,
+              isDataRoute: dataRouterState != null,
+            }}
+            children={children}
+          />
+        );
+
+===== packages/react-router/lib/router/history.ts:359-385 =====
+export function createBrowserHistory(
+  options: BrowserHistoryOptions = {},
+): BrowserHistory {
+  function createBrowserLocation(
+    window: Window,
+    globalHistory: Window["history"],
+  ) {
+    let { pathname, search, hash } = window.location;
+    return createLocation(
+      "",
+      { pathname, search, hash },
+      // state defaults to `null` because `window.history.state` does
+      (globalHistory.state && globalHistory.state.usr) || null,
+      (globalHistory.state && globalHistory.state.key) || "default",
+    );
+  }
+
+  function createBrowserHref(window: Window, to: To) {
+    return typeof to === "string" ? to : createPath(to);
+  }
+
+  return getUrlBasedHistory(
+    createBrowserLocation,
+    createBrowserHref,
+    null,
+    options,
+  );
+
+===== packages/react-router/lib/router/history.ts:530-595 =====
+export function createLocation(
+  current: string | Location,
+  to: To,
+  state: any = null,
+  key?: string,
+): Readonly<Location> {
+  let location: Readonly<Location> = {
+    pathname: typeof current === "string" ? current : current.pathname,
+    search: "",
+    hash: "",
+    ...(typeof to === "string" ? parsePath(to) : to),
+    state,
+    // TODO: This could be cleaned up.  push/replace should probably just take
+    // full Locations now and avoid the need to run through this flow at all
+    // But that's a pretty big refactor to the current test suite so going to
+    // keep as is for the time being and just let any incoming keys take precedence
+    key: (to && (to as Location).key) || key || createKey(),
+  };
+  return location;
+}
+
+/**
+ * Creates a string URL path from the given pathname, search, and hash components.
+ *
+ * @category Utils
+ */
+export function createPath({
+  pathname = "/",
+  search = "",
+  hash = "",
+}: Partial<Path>) {
+  if (search && search !== "?")
+    pathname += search.charAt(0) === "?" ? search : "?" + search;
+  if (hash && hash !== "#")
+    pathname += hash.charAt(0) === "#" ? hash : "#" + hash;
+  return pathname;
+}
+
+/**
+ * Parses a string URL path into its separate pathname, search, and hash components.
+ *
+ * @category Utils
+ */
+export function parsePath(path: string): Partial<Path> {
+  let parsedPath: Partial<Path> = {};
+
+  if (path) {
+    let hashIndex = path.indexOf("#");
+    if (hashIndex >= 0) {
+      parsedPath.hash = path.substring(hashIndex);
+      path = path.substring(0, hashIndex);
+    }
+
+    let searchIndex = path.indexOf("?");
+    if (searchIndex >= 0) {
+      parsedPath.search = path.substring(searchIndex);
+      path = path.substring(0, searchIndex);
+    }
+
+    if (path) {
+      parsedPath.pathname = path;
+    }
+  }
+
+  return parsedPath;
+}
+
+===== packages/react-router/lib/router/history.ts:600-662 =====
+  window?: Window;
+  v5Compat?: boolean;
+};
+
+function getUrlBasedHistory(
+  getLocation: (window: Window, globalHistory: Window["history"]) => Location,
+  createHref: (window: Window, to: To) => string,
+  validateLocation: ((location: Location, to: To) => void) | null,
+  options: UrlHistoryOptions = {},
+): UrlHistory {
+  let { window = document.defaultView!, v5Compat = false } = options;
+  let globalHistory = window.history;
+  let action = Action.Pop;
+  let listener: Listener | null = null;
+
+  let index = getIndex()!;
+  // Index should only be null when we initialize. If not, it's because the
+  // user called history.pushState or history.replaceState directly, in which
+  // case we should log a warning as it will result in bugs.
+  if (index == null) {
+    index = 0;
+    globalHistory.replaceState({ ...globalHistory.state, idx: index }, "");
+  }
+
+  function getIndex(): number {
+    let state = globalHistory.state || { idx: null };
+    return state.idx;
+  }
+
+  function handlePop() {
+    action = Action.Pop;
+    let nextIndex = getIndex();
+    let delta = nextIndex == null ? null : nextIndex - index;
+    index = nextIndex;
+    if (listener) {
+      listener({ action, location: history.location, delta });
+    }
+  }
+
+  function push(to: To, state?: any) {
+    action = Action.Push;
+    let location = createLocation(history.location, to, state);
+    if (validateLocation) validateLocation(location, to);
+
+    index = getIndex() + 1;
+    let historyState = getHistoryState(location, index);
+    let url = history.createHref(location);
+
+    // try...catch because iOS limits us to 100 pushState calls :/
+    try {
+      globalHistory.pushState(historyState, "", url);
+    } catch (error) {
+      // If the exception is because `state` can't be serialized, let that throw
+      // outwards just like a replace call would so the dev knows the cause
+      // https://html.spec.whatwg.org/multipage/nav-history-apis.html#shared-history-push/replace-state-steps
+      // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
+      if (error instanceof DOMException && error.name === "DataCloneError") {
+        throw error;
+      }
+      // They are going to lose state here, but there is no real
+      // way to warn them about it since the page will refresh...
+      window.location.assign(url);
+    }
+
+===== packages/react-router/lib/router/history.ts:688-727 =====
+  let history: History = {
+    get action() {
+      return action;
+    },
+    get location() {
+      return getLocation(window, globalHistory);
+    },
+    listen(fn: Listener) {
+      if (listener) {
+        throw new Error("A history only accepts one active listener");
+      }
+      window.addEventListener(PopStateEventType, handlePop);
+      listener = fn;
+
+      return () => {
+        window.removeEventListener(PopStateEventType, handlePop);
+        listener = null;
+      };
+    },
+    createHref(to) {
+      return createHref(window, to);
+    },
+    createURL,
+    encodeLocation(to) {
+      // Encode a Location the same way window.location would
+      let url = createURL(to);
+      return {
+        pathname: url.pathname,
+        search: url.search,
+        hash: url.hash,
+      };
+    },
+    push,
+    replace,
+    go(n) {
+      return globalHistory.go(n);
+    },
+  };
+
+  return history;
+
+===== packages/react-router/lib/router/router.ts:1-80 =====
+import type { DataRouteMatch, RouteObject } from "../context";
+import type { History, Location, Path, To } from "./history";
+import {
+  Action as NavigationType,
+  createLocation,
+  createPath,
+  createBrowserURLImpl,
+  invariant,
+  parsePath,
+  warning,
+} from "./history";
+import type {
+  unstable_ClientInstrumentation,
+  unstable_InstrumentRouteFunction,
+  unstable_InstrumentRouterFunction,
+  unstable_ServerInstrumentation,
+} from "./instrumentation";
+import {
+  getRouteInstrumentationUpdates,
+  instrumentClientSideRouter,
+} from "./instrumentation";
+import type {
+  AgnosticDataRouteMatch,
+  AgnosticDataRouteObject,
+  DataStrategyMatch,
+  AgnosticRouteObject,
+  DataResult,
+  DataStrategyFunction,
+  DataStrategyFunctionArgs,
+  ErrorResult,
+  FormEncType,
+  FormMethod,
+  HTMLFormMethod,
+  DataStrategyResult,
+  MapRoutePropertiesFunction,
+  MaybePromise,
+  MutationFormMethod,
+  RedirectResult,
+  RouteData,
+  RouteManifest,
+  ShouldRevalidateFunctionArgs,
+  Submission,
+  SuccessResult,
+  UIMatch,
+  AgnosticPatchRoutesOnNavigationFunction,
+  DataWithResponseInit,
+  LoaderFunctionArgs,
+  ActionFunctionArgs,
+  LoaderFunction,
+  ActionFunction,
+  MiddlewareFunction,
+  MiddlewareNextFunction,
+} from "./utils";
+import {
+  ErrorResponseImpl,
+  ResultType,
+  convertRouteMatchToUiMatch,
+  convertRoutesToDataRoutes,
+  getPathContributingMatches,
+  getResolveToMatches,
+  isAbsoluteUrl,
+  isUnsupportedLazyRouteObjectKey,
+  isUnsupportedLazyRouteFunctionKey,
+  isRouteErrorResponse,
+  matchRoutes,
+  matchRoutesImpl,
+  prependBasename,
+  resolveTo,
+  stripBasename,
+  RouterContextProvider,
+  getRoutePattern,
+} from "./utils";
+
+////////////////////////////////////////////////////////////////////////////////
+//#region Types and Constants
+////////////////////////////////////////////////////////////////////////////////
+
+/**
+ * A Router instance manages all navigation and data loading/mutations
+ */
+
+===== packages/react-router/lib/router/router.ts:783-844 =====
+/**
+ * Identified fetcher.load() calls that need to be revalidated
+ */
+interface RevalidatingFetcher extends FetchLoadMatch {
+  key: string;
+  match: AgnosticDataRouteMatch | null;
+  matches: DataStrategyMatch[] | null;
+  request: Request | null;
+  controller: AbortController | null;
+}
+
+const validMutationMethodsArr: MutationFormMethod[] = [
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+];
+const validMutationMethods = new Set<MutationFormMethod>(
+  validMutationMethodsArr,
+);
+
+const validRequestMethodsArr: FormMethod[] = [
+  "GET",
+  ...validMutationMethodsArr,
+];
+const validRequestMethods = new Set<FormMethod>(validRequestMethodsArr);
+
+export const redirectStatusCodes = new Set([301, 302, 303, 307, 308]);
+const redirectPreserveMethodStatusCodes = new Set([307, 308]);
+
+export const IDLE_NAVIGATION: NavigationStates["Idle"] = {
+  state: "idle",
+  location: undefined,
+  formMethod: undefined,
+  formAction: undefined,
+  formEncType: undefined,
+  formData: undefined,
+  json: undefined,
+  text: undefined,
+};
+
+export const IDLE_FETCHER: FetcherStates["Idle"] = {
+  state: "idle",
+  data: undefined,
+  formMethod: undefined,
+  formAction: undefined,
+  formEncType: undefined,
+  formData: undefined,
+  json: undefined,
+  text: undefined,
+};
+
+export const IDLE_BLOCKER: BlockerUnblocked = {
+  state: "unblocked",
+  proceed: undefined,
+  reset: undefined,
+  location: undefined,
+};
+
+const defaultMapRouteProperties: MapRoutePropertiesFunction = (route) => ({
+  hasErrorBoundary: Boolean(route.hasErrorBoundary),
+});
+
+===== packages/react-router/lib/router/utils.ts:1561-1639 =====
+export function prependBasename({
+  basename,
+  pathname,
+}: {
+  basename: string;
+  pathname: string;
+}): string {
+  // If this is a root navigation, then just use the raw basename which allows
+  // the basename to have full control over the presence of a trailing slash on
+  // root actions
+  return pathname === "/" ? basename : joinPaths([basename, pathname]);
+}
+
+const ABSOLUTE_URL_REGEX = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+export const isAbsoluteUrl = (url: string) => ABSOLUTE_URL_REGEX.test(url);
+
+/**
+ * Returns a resolved {@link Path} object relative to the given pathname.
+ *
+ * @public
+ * @category Utils
+ * @param to The path to resolve, either a string or a partial {@link Path}
+ * object.
+ * @param fromPathname The pathname to resolve the path from. Defaults to `/`.
+ * @returns A {@link Path} object with the resolved pathname, search, and hash.
+ */
+export function resolvePath(to: To, fromPathname = "/"): Path {
+  let {
+    pathname: toPathname,
+    search = "",
+    hash = "",
+  } = typeof to === "string" ? parsePath(to) : to;
+
+  let pathname: string;
+  if (toPathname) {
+    if (isAbsoluteUrl(toPathname)) {
+      pathname = toPathname;
+    } else {
+      if (toPathname.includes("//")) {
+        let oldPathname = toPathname;
+        toPathname = toPathname.replace(/\/\/+/g, "/");
+        warning(
+          false,
+          `Pathnames cannot have embedded double slashes - normalizing ` +
+            `${oldPathname} -> ${toPathname}`,
+        );
+      }
+      if (toPathname.startsWith("/")) {
+        pathname = resolvePathname(toPathname.substring(1), "/");
+      } else {
+        pathname = resolvePathname(toPathname, fromPathname);
+      }
+    }
+  } else {
+    pathname = fromPathname;
+  }
+
+  return {
+    pathname,
+    search: normalizeSearch(search),
+    hash: normalizeHash(hash),
+  };
+}
+
+function resolvePathname(relativePath: string, fromPathname: string): string {
+  let segments = fromPathname.replace(/\/+$/, "").split("/");
+  let relativeSegments = relativePath.split("/");
+
+  relativeSegments.forEach((segment) => {
+    if (segment === "..") {
+      // Keep the root "" segment so the pathname starts at /
+      if (segments.length > 1) segments.pop();
+    } else if (segment !== ".") {
+      segments.push(segment);
+    }
+  });
+
+  return segments.length > 1 ? segments.join("/") : "/";
+}
+
+===== packages/react-router/lib/router/utils.ts:1699-1778 =====
+export function resolveTo(
+  toArg: To,
+  routePathnames: string[],
+  locationPathname: string,
+  isPathRelative = false,
+): Path {
+  let to: Partial<Path>;
+  if (typeof toArg === "string") {
+    to = parsePath(toArg);
+  } else {
+    to = { ...toArg };
+
+    invariant(
+      !to.pathname || !to.pathname.includes("?"),
+      getInvalidPathError("?", "pathname", "search", to),
+    );
+    invariant(
+      !to.pathname || !to.pathname.includes("#"),
+      getInvalidPathError("#", "pathname", "hash", to),
+    );
+    invariant(
+      !to.search || !to.search.includes("#"),
+      getInvalidPathError("#", "search", "hash", to),
+    );
+  }
+
+  let isEmptyPath = toArg === "" || to.pathname === "";
+  let toPathname = isEmptyPath ? "/" : to.pathname;
+
+  let from: string;
+
+  // Routing is relative to the current pathname if explicitly requested.
+  //
+  // If a pathname is explicitly provided in `to`, it should be relative to the
+  // route context. This is explained in `Note on `<Link to>` values` in our
+  // migration guide from v5 as a means of disambiguation between `to` values
+  // that begin with `/` and those that do not. However, this is problematic for
+  // `to` values that do not provide a pathname. `to` can simply be a search or
+  // hash string, in which case we should assume that the navigation is relative
+  // to the current location's pathname and *not* the route pathname.
+  if (toPathname == null) {
+    from = locationPathname;
+  } else {
+    let routePathnameIndex = routePathnames.length - 1;
+
+    // With relative="route" (the default), each leading .. segment means
+    // "go up one route" instead of "go up one URL segment".  This is a key
+    // difference from how <a href> works and a major reason we call this a
+    // "to" value instead of a "href".
+    if (!isPathRelative && toPathname.startsWith("..")) {
+      let toSegments = toPathname.split("/");
+
+      while (toSegments[0] === "..") {
+        toSegments.shift();
+        routePathnameIndex -= 1;
+      }
+
+      to.pathname = toSegments.join("/");
+    }
+
+    from = routePathnameIndex >= 0 ? routePathnames[routePathnameIndex] : "/";
+  }
+
+  let path = resolvePath(to, from);
+
+  // Ensure the pathname has a trailing slash if the original "to" had one
+  let hasExplicitTrailingSlash =
+    toPathname && toPathname !== "/" && toPathname.endsWith("/");
+  // Or if this was a link to the current path which has a trailing slash
+  let hasCurrentTrailingSlash =
+    (isEmptyPath || toPathname === ".") && locationPathname.endsWith("/");
+  if (
+    !path.pathname.endsWith("/") &&
+    (hasExplicitTrailingSlash || hasCurrentTrailingSlash)
+  ) {
+    path.pathname += "/";
+  }
+
+  return path;
+}
+
+===== packages/react-router/lib/rsc/server.rsc.ts:1-74 =====
+// eslint-disable-next-line import/no-nodejs-modules
+import { AsyncLocalStorage } from "node:async_hooks";
+import * as React from "react";
+
+import type {
+  ClientActionFunction,
+  ClientLoaderFunction,
+  HeadersFunction,
+  LinksFunction,
+  MetaFunction,
+} from "../dom/ssr/routeModules";
+import { type Location } from "../router/history";
+import {
+  createStaticHandler,
+  isMutationMethod,
+  isResponse,
+  isRedirectResponse,
+  type StaticHandlerContext,
+} from "../router/router";
+import {
+  type ActionFunction,
+  type AgnosticDataRouteMatch,
+  type LoaderFunction,
+  type Params,
+  type ShouldRevalidateFunction,
+  type RouterContextProvider,
+  type TrackedPromise,
+  isAbsoluteUrl,
+  isRouteErrorResponse,
+  matchRoutes,
+  prependBasename,
+  convertRouteMatchToUiMatch,
+  redirect as baseRedirect,
+  redirectDocument as baseRedirectDocument,
+  replace as baseReplace,
+  stripBasename,
+} from "../router/utils";
+import { getDocumentHeadersImpl } from "../server-runtime/headers";
+import { SINGLE_FETCH_REDIRECT_STATUS } from "../dom/ssr/single-fetch";
+import type { RouteMatch, RouteObject } from "../context";
+import invariant from "../server-runtime/invariant";
+
+import {
+  Outlet as UNTYPED_Outlet,
+  UNSAFE_AwaitContextProvider,
+  UNSAFE_WithComponentProps,
+  UNSAFE_WithHydrateFallbackProps,
+  UNSAFE_WithErrorBoundaryProps,
+  // @ts-ignore There are no types before the tsup build when used internally, so
+  // we need to cast. If we add an alias for 'internal/react-server-client' to our
+  // TSConfig, it breaks the Parcel build within this repo.
+} from "react-router/internal/react-server-client";
+import type {
+  Await as AwaitType,
+  Outlet as OutletType,
+  WithComponentProps as WithComponentPropsType,
+  WithErrorBoundaryProps as WithErrorBoundaryPropsType,
+  WithHydrateFallbackProps as WithHydrateFallbackPropsType,
+  RouteComponentProps,
+  ErrorBoundaryProps,
+  HydrateFallbackProps,
+} from "../components";
+const Outlet: typeof OutletType = UNTYPED_Outlet;
+const WithComponentProps: typeof WithComponentPropsType =
+  UNSAFE_WithComponentProps;
+const WithErrorBoundaryProps: typeof WithErrorBoundaryPropsType =
+  UNSAFE_WithErrorBoundaryProps;
+const WithHydrateFallbackProps: typeof WithHydrateFallbackPropsType =
+  UNSAFE_WithHydrateFallbackProps;
+
+type ServerContext = {
+  redirect?: Response;
+  runningAction: boolean;
+};

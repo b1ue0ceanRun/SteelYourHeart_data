@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-x44h-65qv-cw74",
+  "summary": "Main gap: after the first patch, spider_tools._host_is_blocked never looks up hostnames, so names that resolve to private addresses get through. The second patch replaces the inet_aton step with a socket.getaddrinfo lookup that blocks if any address is private and blocks when the name can't be resolved. Second gap: the first patch's write_file workspace check is defeated by symlinks; the second patch closes it by switching is_path_within_directory to realpath.",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai-agents/praisonaiagents/tools/spider_tools.py, _host_is_blocked() (called from SpiderTools._validate_url, which the first patch also wired into mentions.py _process_url_mention). After the literal and IP checks, the first patch only tries socket.inet_aton(host) and then returns False. It never looks up what the hostname resolves to.",
+      "bypass": "A normal DNS name that resolves to a loopback, private or link-local address, e.g. http://127.0.0.1.nip.io:PORT/secret, http://10.0.0.1.nip.io/ or http://169-254-169-254.sslip.io/latest/meta-data/iam/security-credentials/. ipaddress.ip_address() and inet_aton() both raise, so the function returns False ('not blocked') and _validate_url returns True. scrape_page/extract_links/crawl/extract_text (and @url: mentions via urllib) then fetch the name, which resolves to the internal address. The result is full-read SSRF against localhost, internal networks or cloud metadata.",
+      "fixed_by": "Second patch, spider_tools.py _host_is_blocked(): replaces the inet_aton step with socket.getaddrinfo(host, None). It checks every resolved address with _ip_blocked() and returns True if any is private, loopback, reserved or link-local. On socket.gaierror it returns True, so unresolvable hosts are blocked (fail-closed)."
+    },
+    {
+      "check": "src/praisonai/praisonai/code/tools/write_file.py, write_file(), via src/praisonai/praisonai/code/utils/file_utils.py is_path_within_directory(). The first patch made the workspace check always run (defaulting to cwd), but the check compares os.path.abspath values, and abspath does not resolve symlinks.",
+      "bypass": "A path through a symlink inside the workspace that points outside it, e.g. a link 'escape' -> '/home/user/.ssh' and path 'escape/authorized_keys'. The abspath result stays under the workspace prefix, so the check passes. open(abs_path,'w') then follows the symlink and writes a file outside the workspace.",
+      "fixed_by": "Second patch, file_utils.py is_path_within_directory(): uses os.path.realpath for both the file and the directory. Symlinks are resolved before the prefix comparison, so writes through an escaping link are rejected."
+    }
+  ]
+}

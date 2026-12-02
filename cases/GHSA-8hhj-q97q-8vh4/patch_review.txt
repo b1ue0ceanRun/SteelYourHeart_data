@@ -1,0 +1,823 @@
+The following is a fix for a cross-site scripting (XSS) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable cross-site scripting (XSS) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/assets/dev/js/editor/utils/helpers.js b/assets/dev/js/editor/utils/helpers.js
+--- a/assets/dev/js/editor/utils/helpers.js
++++ b/assets/dev/js/editor/utils/helpers.js
+@@ -1,7 +1,7 @@
+ import ColorPicker from './color-picker';
+ import DocumentHelper from 'elementor-editor/document/helper-bc';
+ import ContainerHelper from 'elementor-editor-utils/container-helper';
+-import DOMPurify from 'dompurify';
++import DOMPurify, { isValidAttribute } from 'dompurify';
+ 
+ const allowedHTMLWrapperTags = [
+ 	'article',
+@@ -704,4 +704,10 @@ 	convertSizeToFrString( size ) {
+ 	sanitize( value, options ) {
+ 		return DOMPurify.sanitize( value, options );
+ 	},
++
++	sanitizeUrl( url ) {
++		const isValidUrl = !! url ? isValidAttribute( 'a', 'href', url ) : false;
++
++		return isValidUrl ? url : '';
++	},
+ };
+diff --git a/includes/widgets/heading.php b/includes/widgets/heading.php
+--- a/includes/widgets/heading.php
++++ b/includes/widgets/heading.php
+@@ -390,7 +390,7 @@ protected function content_template() {
+ 		let title = elementor.helpers.sanitize( settings.title, { ALLOW_DATA_ATTR: false } );
+ 
+ 		if ( '' !== settings.link.url ) {
+-			title = '<a href="' + _.escape( settings.link.url ) + '">' + title + '</a>';
++			title = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + title + '</a>';
+ 		}
+ 
+ 		view.addRenderAttribute( 'title', 'class', [ 'elementor-heading-title' ] );
+diff --git a/includes/widgets/icon-box.php b/includes/widgets/icon-box.php
+--- a/includes/widgets/icon-box.php
++++ b/includes/widgets/icon-box.php
+@@ -789,7 +789,7 @@ protected function content_template() {
+ 		view.addRenderAttribute( 'icon', 'class', 'elementor-icon elementor-animation-' + settings.hover_animation );
+ 
+ 		if ( hasLink ) {
+-			view.addRenderAttribute( 'link', 'href', settings.link.url );
++			view.addRenderAttribute( 'link', 'href', elementor.helpers.sanitizeUrl( settings.link.url ) );
+ 			view.addRenderAttribute( 'icon', 'tabindex', '-1' );
+ 		}
+ 
+diff --git a/includes/widgets/icon-list.php b/includes/widgets/icon-list.php
+--- a/includes/widgets/icon-list.php
++++ b/includes/widgets/icon-list.php
+@@ -806,7 +806,7 @@ protected function content_template() {
+ 
+ 					<li {{{ view.getRenderAttributeString( 'list_item' ) }}}>
+ 						<# if ( item.link && item.link.url ) { #>
+-							<a href="{{ item.link.url }}">
++							<a href="{{ elementor.helpers.sanitizeUrl( item.link.url ) }}">
+ 						<# } #>
+ 						<# if ( item.icon || item.selected_icon.value ) { #>
+ 						<span class="elementor-icon-list-icon">
+diff --git a/includes/widgets/icon.php b/includes/widgets/icon.php
+--- a/includes/widgets/icon.php
++++ b/includes/widgets/icon.php
+@@ -486,7 +486,7 @@ protected function content_template() {
+ 			return;
+ 		}
+ 
+-		const link = settings.link.url ? 'href="' + _.escape( settings.link.url ) + '"' : '',
++		const link = settings.link.url ? 'href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '"' : '',
+ 				iconHTML = elementor.helpers.renderIcon( view, settings.selected_icon, { 'aria-hidden': true }, 'i' , 'object' ),
+ 				migrated = elementor.helpers.isIconMigrated( settings, 'selected_icon' ),
+ 				iconTag = link ? 'a' : 'div';
+diff --git a/includes/widgets/image-box.php b/includes/widgets/image-box.php
+--- a/includes/widgets/image-box.php
++++ b/includes/widgets/image-box.php
+@@ -700,7 +700,7 @@ protected function content_template() {
+ 			var imageHtml = '<img src="' + _.escape( image_url ) + '" class="elementor-animation-' + _.escape( settings.hover_animation ) + '" />';
+ 
+ 			if ( settings.link.url ) {
+-				imageHtml = '<a href="' + _.escape( settings.link.url ) + '" tabindex="-1">' + imageHtml + '</a>';
++				imageHtml = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '" tabindex="-1">' + imageHtml + '</a>';
+ 			}
+ 
+ 			html += '<figure class="elementor-image-box-img">' + imageHtml + '</figure>';
+@@ -714,7 +714,7 @@ protected function content_template() {
+ 					titleSizeTag = elementor.helpers.validateHTMLTag( settings.title_size );
+ 
+ 				if ( settings.link.url ) {
+-					title_html = '<a href="' + _.escape( settings.link.url ) + '">' + title_html + '</a>';
++					title_html = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + title_html + '</a>';
+ 				}
+ 
+ 				view.addRenderAttribute( 'title_text', 'class', 'elementor-image-box-title' );
+diff --git a/includes/widgets/image.php b/includes/widgets/image.php
+--- a/includes/widgets/image.php
++++ b/includes/widgets/image.php
+@@ -822,7 +822,7 @@ protected function content_template() {
+ 			}
+ 
+ 			if ( link_url ) {
+-					#><a class="elementor-clickable" data-elementor-open-lightbox="{{ settings.open_lightbox }}" href="{{ link_url }}"><#
++					#><a class="elementor-clickable" data-elementor-open-lightbox="{{ settings.open_lightbox }}" href="{{ elementor.helpers.sanitizeUrl( link_url ) }}"><#
+ 			}
+ 						#><img src="{{ image_url }}" class="{{ imgClass }}" /><#
+ 
+diff --git a/includes/widgets/social-icons.php b/includes/widgets/social-icons.php
+--- a/includes/widgets/social-icons.php
++++ b/includes/widgets/social-icons.php
+@@ -660,7 +660,7 @@ protected function content_template() {
+ 					social = elementor.helpers.getSocialNetworkNameFromIcon( item.social_icon, item.social, false, migrated );
+ 				#>
+ 				<span class="elementor-grid-item">
+-					<a class="elementor-icon elementor-social-icon elementor-social-icon-{{ social }} elementor-animation-{{ settings.hover_animation }} elementor-repeater-item-{{item._id}}" href="{{ link }}">
++					<a class="elementor-icon elementor-social-icon elementor-social-icon-{{ social }} elementor-animation-{{ settings.hover_animation }} elementor-repeater-item-{{item._id}}" href="{{ elementor.helpers.sanitizeUrl( link ) }}">
+ 						<span class="elementor-screen-only">{{{ social }}}</span>
+ 						<#
+ 							iconsHTML[ index ] = elementor.helpers.renderIcon( view, item.social_icon, {}, 'i', 'object' );
+diff --git a/includes/widgets/testimonial.php b/includes/widgets/testimonial.php
+--- a/includes/widgets/testimonial.php
++++ b/includes/widgets/testimonial.php
+@@ -567,7 +567,7 @@ protected function content_template() {
+ 
+ 			var imageHtml = '<img src="' + _.escape( imageUrl ) + '" alt="testimonial" />';
+ 			if ( settings.link.url ) {
+-				imageHtml = '<a href="' + _.escape( settings.link.url ) + '">' + imageHtml + '</a>';
++				imageHtml = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + imageHtml + '</a>';
+ 			}
+ 		}
+ 
+diff --git a/includes/widgets/traits/button-trait.php b/includes/widgets/traits/button-trait.php
+--- a/includes/widgets/traits/button-trait.php
++++ b/includes/widgets/traits/button-trait.php
+@@ -577,7 +577,7 @@ protected function content_template() {
+ 		view.addRenderAttribute( 'button', 'class', 'elementor-button' );
+ 
+ 		if ( '' !== settings.link.url ) {
+-			view.addRenderAttribute( 'button', 'href', settings.link.url );
++			view.addRenderAttribute( 'button', 'href', elementor.helpers.sanitizeUrl( settings.link.url ) );
+ 			view.addRenderAttribute( 'button', 'class', 'elementor-button-link' );
+ 		} else {
+ 			view.addRenderAttribute( 'button', 'role', 'button' );
+
+===== assets/dev/js/editor/utils/helpers.js:1-59 =====
+import ColorPicker from './color-picker';
+import DocumentHelper from 'elementor-editor/document/helper-bc';
+import ContainerHelper from 'elementor-editor-utils/container-helper';
+import DOMPurify, { isValidAttribute } from 'dompurify';
+
+const allowedHTMLWrapperTags = [
+	'article',
+	'aside',
+	'div',
+	'footer',
+	'h1',
+	'h2',
+	'h3',
+	'h4',
+	'h5',
+	'h6',
+	'header',
+	'main',
+	'nav',
+	'p',
+	'section',
+	'span',
+];
+
+module.exports = {
+	container: ContainerHelper,
+	document: DocumentHelper,
+
+	_enqueuedFonts: {
+		editor: [],
+		preview: [],
+	},
+	_enqueuedIconFonts: [],
+	_inlineSvg: [],
+
+	elementsHierarchy: {
+		document: {
+			section: {
+				column: {
+					widget: null,
+					section: null,
+					container: {
+						widget: null,
+						container: null,
+					},
+				},
+			},
+			container: {
+				widget: null,
+				container: null,
+			},
+		},
+	},
+
+	/**
+	 * @param {string}                   url
+	 * @param {jQuery}                   $document
+	 * @param {{ crossOrigin: boolean }} options
+	 */
+
+===== assets/dev/js/editor/utils/helpers.js:704-713 =====
+	sanitize( value, options ) {
+		return DOMPurify.sanitize( value, options );
+	},
+
+	sanitizeUrl( url ) {
+		const isValidUrl = !! url ? isValidAttribute( 'a', 'href', url ) : false;
+
+		return isValidUrl ? url : '';
+	},
+};
+
+===== includes/widgets/heading.php:379-413 =====
+	/**
+	 * Render heading widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		let title = elementor.helpers.sanitize( settings.title, { ALLOW_DATA_ATTR: false } );
+
+		if ( '' !== settings.link.url ) {
+			title = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + title + '</a>';
+		}
+
+		view.addRenderAttribute( 'title', 'class', [ 'elementor-heading-title' ] );
+
+		if ( '' !== settings.size ) {
+			view.addRenderAttribute( 'title', 'class', [ 'elementor-size-' + settings.size ] );
+		} else {
+			view.addRenderAttribute( 'title', 'class', [ 'elementor-size-default' ] );
+		}
+
+		view.addInlineEditingAttributes( 'title' );
+
+		var headerSizeTag = elementor.helpers.validateHTMLTag( settings.header_size ),
+			title_html = '<' + headerSizeTag  + ' ' + view.getRenderAttributeString( 'title' ) + '>' + title + '</' + headerSizeTag + '>';
+
+		print( title_html );
+		#>
+		<?php
+	}
+}
+
+===== includes/widgets/icon-box.php:764-835 =====
+	/**
+	 * Render icon box widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		// For older version `settings.icon` is needed.
+		var hasIcon = settings.icon || settings.selected_icon.value;
+		var hasContent = settings.title_text || settings.description_text;
+
+		if ( ! hasIcon && ! hasContent ) {
+			return;
+		}
+
+		var hasLink = settings.link.url,
+			htmlTag = hasLink ? 'a' : 'span',
+			iconHTML = elementor.helpers.renderIcon( view, settings.selected_icon, { 'aria-hidden': true }, 'i' , 'object' ),
+			migrated = elementor.helpers.isIconMigrated( settings, 'selected_icon' ),
+			titleSizeTag = elementor.helpers.validateHTMLTag( settings.title_size );
+
+		view.addRenderAttribute( 'icon', 'class', 'elementor-icon elementor-animation-' + settings.hover_animation );
+
+		if ( hasLink ) {
+			view.addRenderAttribute( 'link', 'href', elementor.helpers.sanitizeUrl( settings.link.url ) );
+			view.addRenderAttribute( 'icon', 'tabindex', '-1' );
+		}
+
+		view.addRenderAttribute( 'description_text', 'class', 'elementor-icon-box-description' );
+
+		view.addInlineEditingAttributes( 'title_text', 'none' );
+		view.addInlineEditingAttributes( 'description_text' );
+		#>
+		<div class="elementor-icon-box-wrapper">
+
+			<# if ( hasIcon ) { #>
+			<div class="elementor-icon-box-icon">
+				<{{{ htmlTag }}} {{{ view.getRenderAttributeString( 'link' ) }}} {{{ view.getRenderAttributeString( 'icon' ) }}}>
+					<# if ( iconHTML && iconHTML.rendered && ( ! settings.icon || migrated ) ) { #>
+						{{{ elementor.helpers.sanitize( iconHTML.value ) }}}
+					<# } else { #>
+						<i class="{{ _.escape( settings.icon ) }}" aria-hidden="true"></i>
+					<# } #>
+				</{{{ htmlTag }}}>
+			</div>
+			<# } #>
+
+			<# if ( hasContent ) { #>
+			<div class="elementor-icon-box-content">
+
+				<# if ( settings.title_text ) { #>
+				<{{{ titleSizeTag }}} class="elementor-icon-box-title">
+					<{{{ htmlTag }}} {{{ view.getRenderAttributeString( 'link' ) }}} {{{ view.getRenderAttributeString( 'title_text' ) }}}>
+						{{{ elementor.helpers.sanitize( settings.title_text ) }}}
+					</{{{ htmlTag }}}>
+				</{{{ titleSizeTag }}}>
+				<# } #>
+
+				<# if ( settings.description_text ) { #>
+				<p {{{ view.getRenderAttributeString( 'description_text' ) }}}>{{{ elementor.helpers.sanitize( settings.description_text ) }}}</p>
+				<# } #>
+
+			</div>
+			<# } #>
+
+		</div>
+		<?php
+	}
+
+===== includes/widgets/icon-list.php:776-835 =====
+	/**
+	 * Render icon list widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+			view.addRenderAttribute( 'icon_list', 'class', 'elementor-icon-list-items' );
+			view.addRenderAttribute( 'list_item', 'class', 'elementor-icon-list-item' );
+
+			if ( 'inline' == settings.view ) {
+				view.addRenderAttribute( 'icon_list', 'class', 'elementor-inline-items' );
+				view.addRenderAttribute( 'list_item', 'class', 'elementor-inline-item' );
+			}
+			var iconsHTML = {},
+				migrated = {};
+		#>
+		<# if ( settings.icon_list ) { #>
+			<ul {{{ view.getRenderAttributeString( 'icon_list' ) }}}>
+			<# _.each( settings.icon_list, function( item, index ) {
+
+					var iconTextKey = view.getRepeaterSettingKey( 'text', 'icon_list', index );
+
+					view.addRenderAttribute( iconTextKey, 'class', 'elementor-icon-list-text' );
+
+					view.addInlineEditingAttributes( iconTextKey ); #>
+
+					<li {{{ view.getRenderAttributeString( 'list_item' ) }}}>
+						<# if ( item.link && item.link.url ) { #>
+							<a href="{{ elementor.helpers.sanitizeUrl( item.link.url ) }}">
+						<# } #>
+						<# if ( item.icon || item.selected_icon.value ) { #>
+						<span class="elementor-icon-list-icon">
+							<#
+								iconsHTML[ index ] = elementor.helpers.renderIcon( view, item.selected_icon, { 'aria-hidden': true }, 'i', 'object' );
+								migrated[ index ] = elementor.helpers.isIconMigrated( item, 'selected_icon' );
+								if ( iconsHTML[ index ] && iconsHTML[ index ].rendered && ( ! item.icon || migrated[ index ] ) ) { #>
+									{{{ iconsHTML[ index ].value }}}
+								<# } else { #>
+									<i class="{{ item.icon }}" aria-hidden="true"></i>
+								<# }
+							#>
+						</span>
+						<# } #>
+						<span {{{ view.getRenderAttributeString( iconTextKey ) }}}>{{{ item.text }}}</span>
+						<# if ( item.link && item.link.url ) { #>
+							</a>
+						<# } #>
+					</li>
+				<#
+				} ); #>
+			</ul>
+		<#	} #>
+
+		<?php
+	}
+
+===== includes/widgets/icon.php:474-505 =====
+	/**
+	 * Render icon widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		if ( '' === settings.selected_icon.value ) {
+			return;
+		}
+
+		const link = settings.link.url ? 'href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '"' : '',
+				iconHTML = elementor.helpers.renderIcon( view, settings.selected_icon, { 'aria-hidden': true }, 'i' , 'object' ),
+				migrated = elementor.helpers.isIconMigrated( settings, 'selected_icon' ),
+				iconTag = link ? 'a' : 'div';
+		#>
+		<div class="elementor-icon-wrapper">
+			<{{{ iconTag }}} class="elementor-icon elementor-animation-{{ settings.hover_animation }}" {{{ link }}}>
+				<# if ( iconHTML && iconHTML.rendered && ( ! settings.icon || migrated ) ) { #>
+					{{{ iconHTML.value }}}
+				<# } else { #>
+					<i class="{{ settings.icon }}" aria-hidden="true"></i>
+				<# } #>
+			</{{{ iconTag }}}>
+		</div>
+		<?php
+	}
+}
+
+===== includes/widgets/image-box.php:669-744 =====
+	/**
+	 * Render image box widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		var hasImage = !! settings.image.url;
+		var hasContent = !! ( settings.title_text || settings.description_text );
+
+		if ( ! hasImage && ! hasContent ) {
+			return;
+		}
+
+		var html = '<div class="elementor-image-box-wrapper">';
+
+		if ( hasImage ) {
+			var image = {
+				id: settings.image.id,
+				url: settings.image.url,
+				size: settings.thumbnail_size,
+				dimension: settings.thumbnail_custom_dimension,
+				model: view.getEditModel()
+			};
+
+			var image_url = elementor.imagesManager.getImageUrl( image );
+
+			var imageHtml = '<img src="' + _.escape( image_url ) + '" class="elementor-animation-' + _.escape( settings.hover_animation ) + '" />';
+
+			if ( settings.link.url ) {
+				imageHtml = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '" tabindex="-1">' + imageHtml + '</a>';
+			}
+
+			html += '<figure class="elementor-image-box-img">' + imageHtml + '</figure>';
+		}
+
+		if ( hasContent ) {
+			html += '<div class="elementor-image-box-content">';
+
+			if ( settings.title_text ) {
+				var title_html = elementor.helpers.sanitize( settings.title_text ),
+					titleSizeTag = elementor.helpers.validateHTMLTag( settings.title_size );
+
+				if ( settings.link.url ) {
+					title_html = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + title_html + '</a>';
+				}
+
+				view.addRenderAttribute( 'title_text', 'class', 'elementor-image-box-title' );
+
+				view.addInlineEditingAttributes( 'title_text', 'none' );
+
+				html += '<' + titleSizeTag  + ' ' + view.getRenderAttributeString( 'title_text' ) + '>' + title_html + '</' + titleSizeTag  + '>';
+			}
+
+			if ( settings.description_text ) {
+				view.addRenderAttribute( 'description_text', 'class', 'elementor-image-box-description' );
+
+				view.addInlineEditingAttributes( 'description_text' );
+
+				html += '<p ' + view.getRenderAttributeString( 'description_text' ) + '>' + settings.description_text + '</p>';
+			}
+
+			html += '</div>';
+		}
+
+		html += '</div>';
+
+		print( html );
+		#>
+		<?php
+	}
+}
+
+===== includes/widgets/image.php:749-853 =====
+	/**
+	 * Render image widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<# if ( settings.image.url ) {
+			var image = {
+				id: settings.image.id,
+				url: settings.image.url,
+				size: settings.image_size,
+				dimension: settings.image_custom_dimension,
+				model: view.getEditModel()
+			};
+
+			var image_url = elementor.imagesManager.getImageUrl( image );
+
+			if ( ! image_url ) {
+				return;
+			}
+
+			var hasCaption = function() {
+				if( ! settings.caption_source || 'none' === settings.caption_source ) {
+					return false;
+				}
+				return true;
+			}
+
+			var ensureAttachmentData = function( id ) {
+				if ( 'undefined' === typeof wp.media.attachment( id ).get( 'caption' ) ) {
+					wp.media.attachment( id ).fetch().then( function( data ) {
+						view.render();
+					} );
+				}
+			}
+
+			var getAttachmentCaption = function( id ) {
+				if ( ! id ) {
+					return '';
+				}
+				ensureAttachmentData( id );
+				return wp.media.attachment( id ).get( 'caption' );
+			}
+
+			var getCaption = function() {
+				if ( ! hasCaption() ) {
+					return '';
+				}
+				return 'custom' === settings.caption_source ? settings.caption : getAttachmentCaption( settings.image.id );
+			}
+
+			var link_url;
+
+			if ( 'custom' === settings.link_to ) {
+				link_url = settings.link.url;
+			}
+
+			if ( 'file' === settings.link_to ) {
+				link_url = settings.image.url;
+			}
+
+			var imgClass = '';
+
+			if ( '' !== settings.hover_animation ) {
+				imgClass = 'elementor-animation-' + settings.hover_animation;
+			}
+
+			if ( hasCaption() ) {
+				#><figure class="wp-caption"><#
+			}
+
+			if ( link_url ) {
+					#><a class="elementor-clickable" data-elementor-open-lightbox="{{ settings.open_lightbox }}" href="{{ elementor.helpers.sanitizeUrl( link_url ) }}"><#
+			}
+						#><img src="{{ image_url }}" class="{{ imgClass }}" /><#
+
+			if ( link_url ) {
+					#></a><#
+			}
+
+			if ( hasCaption() ) {
+					#><figcaption class="widget-image-caption wp-caption-text">{{{ getCaption() }}}</figcaption><#
+			}
+
+			if ( hasCaption() ) {
+				#></figure><#
+			}
+		} #>
+		<?php
+	}
+
+	/**
+	 * Retrieve image widget link URL.
+	 *
+	 * @since 3.11.0
+	 * @access protected
+	 *
+	 * @param array $settings
+	 *
+	 * @return array|string|false An array/string containing the link URL, or false if no link.
+	 */
+
+===== includes/widgets/social-icons.php:645-679 =====
+	/**
+	 * Render social icons widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<# var iconsHTML = {}; #>
+		<div class="elementor-social-icons-wrapper elementor-grid">
+			<# _.each( settings.social_icon_list, function( item, index ) {
+				var link = item.link ? item.link.url : '',
+					migrated = elementor.helpers.isIconMigrated( item, 'social_icon' );
+					social = elementor.helpers.getSocialNetworkNameFromIcon( item.social_icon, item.social, false, migrated );
+				#>
+				<span class="elementor-grid-item">
+					<a class="elementor-icon elementor-social-icon elementor-social-icon-{{ social }} elementor-animation-{{ settings.hover_animation }} elementor-repeater-item-{{item._id}}" href="{{ elementor.helpers.sanitizeUrl( link ) }}">
+						<span class="elementor-screen-only">{{{ social }}}</span>
+						<#
+							iconsHTML[ index ] = elementor.helpers.renderIcon( view, item.social_icon, {}, 'i', 'object' );
+							if ( ( ! item.social || migrated ) && iconsHTML[ index ] && iconsHTML[ index ].rendered ) { #>
+								{{{ iconsHTML[ index ].value }}}
+							<# } else { #>
+								<i class="{{ item.social }}"></i>
+							<# }
+						#>
+					</a>
+				</span>
+			<# } ); #>
+		</div>
+		<?php
+	}
+}
+
+===== includes/widgets/testimonial.php:540-639 =====
+	/**
+	 * Render testimonial widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since 2.9.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		if ( '' === settings.testimonial_content && '' === settings.testimonial_image.url && '' === settings.testimonial_name && '' === settings.testimonial_job ) {
+			return;
+		}
+
+		var image = {
+				id: settings.testimonial_image.id,
+				url: settings.testimonial_image.url,
+				size: settings.testimonial_image_size,
+				dimension: settings.testimonial_image_custom_dimension,
+				model: view.getEditModel()
+			};
+		var imageUrl = false, hasImage = '';
+
+		if ( '' !== settings.testimonial_image.url ) {
+			imageUrl = elementor.imagesManager.getImageUrl( image );
+			hasImage = ' elementor-has-image';
+
+			var imageHtml = '<img src="' + _.escape( imageUrl ) + '" alt="testimonial" />';
+			if ( settings.link.url ) {
+				imageHtml = '<a href="' + elementor.helpers.sanitizeUrl( settings.link.url ) + '">' + imageHtml + '</a>';
+			}
+		}
+
+		var testimonial_image_position = settings.testimonial_image_position ? ' elementor-testimonial-image-position-' + settings.testimonial_image_position : '';
+		#>
+		<div class="elementor-testimonial-wrapper">
+			<# if ( '' !== settings.testimonial_content ) {
+				view.addRenderAttribute( 'testimonial_content', {
+					'data-binding-type': 'content',
+					'data-binding-setting': 'testimonial_content',
+				} );
+				view.addRenderAttribute( 'testimonial_content', 'class', 'elementor-testimonial-content' );
+
+				view.addInlineEditingAttributes( 'testimonial_content' );
+				#>
+				<div {{{ view.getRenderAttributeString( 'testimonial_content' ) }}}>{{{ settings.testimonial_content }}}</div>
+			<# } #>
+			<div class="elementor-testimonial-meta{{ hasImage }}{{ testimonial_image_position }}">
+				<div class="elementor-testimonial-meta-inner">
+					<# if ( imageUrl ) { #>
+						<div class="elementor-testimonial-image">{{{ imageHtml }}}</div>
+					<# } #>
+					<div class="elementor-testimonial-details">
+						<?php $this->render_testimonial_description(); ?>
+					</div>
+				</div>
+			</div>
+		</div>
+		<?php
+	}
+
+	protected function render_testimonial_description() {
+		?>
+		<#
+		if ( '' !== settings.testimonial_name ) {
+			view.addRenderAttribute( 'testimonial_name', 'class', 'elementor-testimonial-name' );
+
+			view.addInlineEditingAttributes( 'testimonial_name', 'none' );
+
+			if ( settings.link.url ) {
+				#>
+				<a href="{{ settings.link.url }}" {{{ view.getRenderAttributeString( 'testimonial_name' ) }}}>{{{ settings.testimonial_name }}}</a>
+				<#
+			} else {
+				#>
+				<div {{{ view.getRenderAttributeString( 'testimonial_name' ) }}}>{{{ settings.testimonial_name }}}</div>
+				<#
+			}
+		}
+
+		if ( '' !== settings.testimonial_job ) {
+			view.addRenderAttribute( 'testimonial_job', 'class', 'elementor-testimonial-job' );
+
+			view.addInlineEditingAttributes( 'testimonial_job', 'none' );
+
+			if ( settings.link.url ) {
+				#>
+				<a href="{{ settings.link.url }}" {{{ view.getRenderAttributeString( 'testimonial_job' ) }}}>{{{ settings.testimonial_job }}}</a>
+				<#
+			} else {
+				#>
+				<div {{{ view.getRenderAttributeString( 'testimonial_job' ) }}}>{{{ settings.testimonial_job }}}</div>
+				<#
+			}
+		}
+		#>
+		<?php
+	}
+}
+
+===== includes/widgets/traits/button-trait.php:560-634 =====
+	/**
+	 * Render button widget output in the editor.
+	 *
+	 * Written as a Backbone JavaScript template and used to generate the live preview.
+	 *
+	 * @since  3.4.0
+	 * @access protected
+	 */
+	protected function content_template() {
+		?>
+		<#
+		if ( '' === settings.text && '' === settings.selected_icon.value ) {
+			return;
+		}
+
+		view.addRenderAttribute( 'wrapper', 'class', 'elementor-button-wrapper' );
+
+		view.addRenderAttribute( 'button', 'class', 'elementor-button' );
+
+		if ( '' !== settings.link.url ) {
+			view.addRenderAttribute( 'button', 'href', elementor.helpers.sanitizeUrl( settings.link.url ) );
+			view.addRenderAttribute( 'button', 'class', 'elementor-button-link' );
+		} else {
+			view.addRenderAttribute( 'button', 'role', 'button' );
+		}
+
+		if ( '' !== settings.button_css_id ) {
+			view.addRenderAttribute( 'button', 'id', settings.button_css_id );
+		}
+
+		if ( '' !== settings.size ) {
+			view.addRenderAttribute( 'button', 'class', 'elementor-size-' + settings.size );
+		}
+
+		if ( '' !== settings.hover_animation ) {
+			view.addRenderAttribute( 'button', 'class', 'elementor-animation-' + settings.hover_animation );
+		}
+
+		view.addRenderAttribute( 'icon', 'class', 'elementor-button-icon' );
+		view.addRenderAttribute( 'text', 'class', 'elementor-button-text' );
+		view.addInlineEditingAttributes( 'text', 'none' );
+		var iconHTML = elementor.helpers.renderIcon( view, settings.selected_icon, { 'aria-hidden': true }, 'i' , 'object' ),
+		migrated = elementor.helpers.isIconMigrated( settings, 'selected_icon' );
+		#>
+		<div {{{ view.getRenderAttributeString( 'wrapper' ) }}}>
+			<a {{{ view.getRenderAttributeString( 'button' ) }}}>
+				<span class="elementor-button-content-wrapper">
+					<# if ( settings.icon || settings.selected_icon ) { #>
+					<span {{{ view.getRenderAttributeString( 'icon' ) }}}>
+						<# if ( ( migrated || ! settings.icon ) && iconHTML.rendered ) { #>
+							{{{ iconHTML.value }}}
+						<# } else { #>
+							<i class="{{ settings.icon }}" aria-hidden="true"></i>
+						<# } #>
+					</span>
+					<# } #>
+					<# if ( settings.text ) { #>
+					<span {{{ view.getRenderAttributeString( 'text' ) }}}>{{{ settings.text }}}</span>
+					<# } #>
+				</span>
+			</a>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Render button text.
+	 *
+	 * Render button widget text.
+	 *
+	 * @param \Elementor\Widget_Base|null $instance
+	 *
+	 * @since  3.4.0
+	 * @access protected
+	 */

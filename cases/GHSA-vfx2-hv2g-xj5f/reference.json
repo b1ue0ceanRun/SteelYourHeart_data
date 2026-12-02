@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vfx2-hv2g-xj5f",
+  "summary": "The second patch also adds a `Vary: X-Forwarded-Prefix` header to redirect responses (`createRedirectResponse` in `redirect.ts`, with headers passed in from `app.ts`). This limits cache poisoning but is extra protection rather than a way past the prefix check, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "packages/angular/ssr/src/utils/validation.ts, validateHeaders / INVALID_PREFIX_REGEX: the leading part `^[/\\\\]{2}` only rejects prefixes that start with two slash characters (`//`, `\\\\`, `/\\`, `\\/`). A prefix starting with a single backslash is not flagged. Also, joinUrlParts in url.ts only strips '/', not '\\'.",
+      "bypass": "Send `X-Forwarded-Prefix: \\evil.com`. It passes validation. For a route redirect (`redirectTo` in AngularServerApp) or an i18n redirect, joinUrlParts keeps the backslash and addLeadingSlash adds '/', so the `Location` header becomes `/\\evil.com/...`. Browsers treat `/\\` as `//`, a protocol-relative URL, which sends the user to the attacker's domain. Because the response has no `Vary: X-Forwarded-Prefix`, caches can store and serve this redirect to other users.",
+      "fixed_by": "packages/angular/ssr/src/utils/validation.ts: INVALID_PREFIX_REGEX is changed to `/^(?:\\\\|\\/[/\\\\])|(?:^|[/\\\\])\\.\\.?(?:[/\\\\]|$)/`, which rejects any prefix starting with a single backslash (as well as `//` and `/\\`), so validateHeaders throws before a redirect is built. As extra protection, createRedirectResponse in redirect.ts now adds `Vary: X-Forwarded-Prefix` (and app.ts passes route headers through) so caches keep redirects separate per prefix."
+    }
+  ]
+}

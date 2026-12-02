@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-r47g-fvhr-h676",
+  "summary": "The first patch added a tag-name pre-check on the IN_PLACE root but never accounted for a root that is clobbered yet allowed. The second patch adds an _isClobbered pre-flight on the root. It also changes the childNodes check in _isClobbered to compare against the cached getter. That change hardens the separate shadow-root clobbering fix and is not counted as a bypass of the first patch.",
+  "bypass_reasons": [
+    {
+      "check": "src/purify.ts (and dist/purify.js), DOMPurify.sanitize IN_PLACE pre-sanitization: the root is checked only by tag name (ALLOWED_TAGS/FORBID_TAGS) and not for DOM clobbering. Neither _forceRemove (which no-ops on a parent-less node) nor _sanitizeAttributes (which returns early or is skipped on clobbered nodes) protects the root.",
+      "bypass": "Pass a detached <form> root carrying dangerous attributes (onmouseover/onclick, action/formaction=javascript:, id=cookie, {{...}} with SAFE_FOR_TEMPLATES) with one descendant such as <input name=\"nodeName\"> (or setAttribute, namespaceURI, insertBefore, hasChildNodes, childNodes, attributes, textContent, removeChild, removeAttribute). 'form' is an allowed tag, so the first patch's check passes. _isClobbered(root) is true, so _sanitizeElements calls _forceRemove, which silently does nothing because the root has no parent. The root's attributes are then never sanitized, and the same root is returned with its event handlers and javascript: URIs live. Re-inserting it into the document gives XSS.",
+      "fixed_by": "src/purify.ts and dist/purify.js, DOMPurify.sanitize IN_PLACE branch: a new pre-flight `if (_isClobbered(dirty)) throw typeErrorCreate('root node is clobbered and cannot be sanitized in-place')` refuses a clobbered root before the iterator runs, the same way a forbidden root tag is refused."
+    }
+  ]
+}

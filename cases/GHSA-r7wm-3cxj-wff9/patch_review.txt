@@ -1,0 +1,848 @@
+The following is a fix for a denial of service vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable denial of service vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java b/src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java
+--- a/src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java
++++ b/src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java
+@@ -2,6 +2,7 @@
+ 
+ import com.fasterxml.jackson.core.JsonParseException;
+ import com.fasterxml.jackson.core.JsonToken;
++import com.fasterxml.jackson.core.exc.StreamConstraintsException;
+ import com.fasterxml.jackson.core.io.CharTypes;
+ import com.fasterxml.jackson.core.io.IOContext;
+ import com.fasterxml.jackson.core.json.JsonReadFeature;
+@@ -363,7 +364,7 @@ protected final JsonToken _finishTokenWithEOF() throws IOException
+                 if (_numberNegative) {
+                     --len;
+                 }
+-                _intLength = len;
++                _setIntLength(len);
+             }
+             return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+ 
+@@ -1300,7 +1301,7 @@ protected JsonToken _startPositiveNumber(int ch) throws IOException
+         while (true) {
+             if (ch < INT_0) {
+                 if (ch == INT_PERIOD) {
+-                    _intLength = outPtr;
++                    _setIntLength(outPtr);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1308,7 +1309,7 @@ protected JsonToken _startPositiveNumber(int ch) throws IOException
+             }
+             if (ch > INT_9) {
+                 if ((ch | 0x20) == INT_e) { // ~ 'eE'
+-                    _intLength = outPtr;
++                    _setIntLength(outPtr);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1327,7 +1328,7 @@ protected JsonToken _startPositiveNumber(int ch) throws IOException
+             }
+             ch = getByteFromBuffer(_inputPtr) & 0xFF;
+         }
+-        _intLength = outPtr;
++        _setIntLength(outPtr);
+         _textBuffer.setCurrentLength(outPtr);
+         return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+     }
+@@ -1367,7 +1368,7 @@ protected JsonToken _startNegativeNumber() throws IOException
+         while (true) {
+             if (ch < INT_0) {
+                 if (ch == INT_PERIOD) {
+-                    _intLength = outPtr-1;
++                    _setIntLength(outPtr-1);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1375,7 +1376,7 @@ protected JsonToken _startNegativeNumber() throws IOException
+             }
+             if (ch > INT_9) {
+                 if ((ch | 0x20) == INT_e) { // ~ 'eE'
+-                    _intLength = outPtr-1;
++                    _setIntLength(outPtr-1);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1393,7 +1394,7 @@ protected JsonToken _startNegativeNumber() throws IOException
+             }
+             ch = getByteFromBuffer(_inputPtr) & 0xFF;
+         }
+-        _intLength = outPtr-1;
++        _setIntLength(outPtr-1);
+         _textBuffer.setCurrentLength(outPtr);
+         return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+     }
+@@ -1439,7 +1440,7 @@ protected JsonToken _startPositiveNumber() throws IOException
+         while (true) {
+             if (ch < INT_0) {
+                 if (ch == INT_PERIOD) {
+-                    _intLength = outPtr-1;
++                    _setIntLength(outPtr-1);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1447,7 +1448,7 @@ protected JsonToken _startPositiveNumber() throws IOException
+             }
+             if (ch > INT_9) {
+                 if ((ch | 0x20) == INT_e) { // ~ 'eE'
+-                    _intLength = outPtr-1;
++                    _setIntLength(outPtr-1);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1465,7 +1466,7 @@ protected JsonToken _startPositiveNumber() throws IOException
+             }
+             ch = getByteFromBuffer(_inputPtr) & 0xFF;
+         }
+-        _intLength = outPtr-1;
++        _setIntLength(outPtr-1);
+         _textBuffer.setCurrentLength(outPtr);
+         return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+     }
+@@ -1697,7 +1698,7 @@ protected JsonToken _finishNumberIntegralPart(char[] outBuf, int outPtr) throws
+             int ch = getByteFromBuffer(_inputPtr) & 0xFF;
+             if (ch < INT_0) {
+                 if (ch == INT_PERIOD) {
+-                    _intLength = outPtr+negMod;
++                    _setIntLength(outPtr+negMod);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1705,7 +1706,7 @@ protected JsonToken _finishNumberIntegralPart(char[] outBuf, int outPtr) throws
+             }
+             if (ch > INT_9) {
+                 if ((ch | 0x20) == INT_e) { // ~ 'eE'
+-                    _intLength = outPtr+negMod;
++                    _setIntLength(outPtr+negMod);
+                     ++_inputPtr;
+                     return _startFloat(outBuf, outPtr, ch);
+                 }
+@@ -1719,7 +1720,7 @@ protected JsonToken _finishNumberIntegralPart(char[] outBuf, int outPtr) throws
+             }
+             outBuf[outPtr++] = (char) ch;
+         }
+-        _intLength = outPtr+negMod;
++        _setIntLength(outPtr+negMod);
+         _textBuffer.setCurrentLength(outPtr);
+         return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+     }
+@@ -1736,7 +1737,7 @@ protected JsonToken _startFloat(char[] outBuf, int outPtr, int ch) throws IOExce
+                 if (_inputPtr >= _inputEnd) {
+                     _textBuffer.setCurrentLength(outPtr);
+                     _minorState = MINOR_NUMBER_FRACTION_DIGITS;
+-                    _fractLength = fractLen;
++                    _setFractLength(fractLen);
+                     return _updateTokenToNA();
+                 }
+                 ch = getNextSignedByteFromBuffer(); // ok to have sign extension for now
+@@ -1757,7 +1758,7 @@ protected JsonToken _startFloat(char[] outBuf, int outPtr, int ch) throws IOExce
+                 ++fractLen;
+             }
+         }
+-        _fractLength = fractLen;
++        _setFractLength(fractLen);
+         int expLen = 0;
+         if ((ch | 0x20) == INT_e) { // ~ 'eE' exponent?
+             if (outPtr >= outBuf.length) {
+@@ -1793,7 +1794,7 @@ protected JsonToken _startFloat(char[] outBuf, int outPtr, int ch) throws IOExce
+                 if (_inputPtr >= _inputEnd) {
+                     _textBuffer.setCurrentLength(outPtr);
+                     _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+-                    _expLength = expLen;
++                    _setExpLength(expLen);
+                     return _updateTokenToNA();
+                 }
+                 ch = getNextSignedByteFromBuffer();
+@@ -1808,7 +1809,7 @@ protected JsonToken _startFloat(char[] outBuf, int outPtr, int ch) throws IOExce
+         --_inputPtr;
+         _textBuffer.setCurrentLength(outPtr);
+         // negative, int-length, fract-length already set, so...
+-        _expLength = expLen;
++        _setExpLength(expLen);
+         return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+     }
+ 
+@@ -1830,7 +1831,7 @@ protected JsonToken _finishFloatFraction() throws IOException
+                 outBuf[outPtr++] = (char) ch;
+                 if (_inputPtr >= _inputEnd) {
+                     _textBuffer.setCurrentLength(outPtr);
+-                    _fractLength = fractLen;
++                    _setFractLength(fractLen);
+                     return JsonToken.NOT_AVAILABLE;
+                 }
+                 ch = getNextSignedByteFromBuffer();
+@@ -1850,7 +1851,7 @@ protected JsonToken _finishFloatFraction() throws IOException
+                 _reportUnexpectedNumberChar(ch, "Decimal point not followed by a digit");
+             }
+         }
+-        _fractLength = fractLen;
++        _setFractLength(fractLen);
+         _textBuffer.setCurrentLength(outPtr);
+ 
+         // Ok: end of floating point number or exponent?
+@@ -1900,7 +1901,7 @@ protected JsonToken _finishFloatExponent(boolean checkSign, int ch) throws IOExc
+             outBuf[outPtr++] = (char) ch;
+             if (_inputPtr >= _inputEnd) {
+                 _textBuffer.setCurrentLength(outPtr);
+-                _expLength = expLen;
++                _setExpLength(expLen);
+                 return JsonToken.NOT_AVAILABLE;
+             }
+             ch = getNextSignedByteFromBuffer();
+@@ -1914,7 +1915,7 @@ protected JsonToken _finishFloatExponent(boolean checkSign, int ch) throws IOExc
+         --_inputPtr;
+         _textBuffer.setCurrentLength(outPtr);
+         // negative, int-length, fract-length already set, so...
+-        _expLength = expLen;
++        _setExpLength(expLen);
+         return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+     }
+ 
+@@ -2998,4 +2999,21 @@ private final int _decodeUTF8_4(int c, int d, int e, int f) throws IOException
+     /* Internal methods, other
+     /**********************************************************************
+      */
++
++    private void _setIntLength(final int len) throws StreamConstraintsException {
++        _streamReadConstraints.validateIntegerLength(len);
++        _intLength = len;
++    }
++
++    private void _setFractLength(final int len) throws StreamConstraintsException {
++        // assumes that the _intLength has been updated first
++        _streamReadConstraints.validateFPLength(_intLength + len);
++        _fractLength = len;
++    }
++
++    private void _setExpLength(final int len) throws StreamConstraintsException {
++        // assumes that the _intLength and _fractLength have been updated already
++        _streamReadConstraints.validateFPLength(_intLength + _fractLength + len);
++        _expLength = len;
++    }
+ }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1-62 =====
+package com.fasterxml.jackson.core.json.async;
+
+import com.fasterxml.jackson.core.JsonParseException;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
+import com.fasterxml.jackson.core.io.CharTypes;
+import com.fasterxml.jackson.core.io.IOContext;
+import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer;
+import com.fasterxml.jackson.core.util.InternalJacksonUtil;
+import com.fasterxml.jackson.core.util.VersionUtil;
+
+import java.io.IOException;
+
+/**
+ * Non-blocking parser base implementation for JSON content.
+ *<p>
+ * NOTE: only supports parsing of UTF-8 encoded content (and 7-bit US-ASCII since
+ * it is strict subset of UTF-8): other encodings are not supported.
+ *
+ * @since 2.9
+ */
+public abstract class NonBlockingUtf8JsonParserBase
+    extends NonBlockingJsonParserBase
+{
+    @SuppressWarnings("deprecation")
+    private final static int FEAT_MASK_TRAILING_COMMA = Feature.ALLOW_TRAILING_COMMA.getMask();
+    @SuppressWarnings("deprecation")
+    private final static int FEAT_MASK_LEADING_ZEROS = Feature.ALLOW_NUMERIC_LEADING_ZEROS.getMask();
+    @SuppressWarnings("deprecation")
+    private final static int FEAT_MASK_ALLOW_MISSING = Feature.ALLOW_MISSING_VALUES.getMask();
+    private final static int FEAT_MASK_ALLOW_SINGLE_QUOTES = Feature.ALLOW_SINGLE_QUOTES.getMask();
+    private final static int FEAT_MASK_ALLOW_UNQUOTED_NAMES = Feature.ALLOW_UNQUOTED_FIELD_NAMES.getMask();
+    private final static int FEAT_MASK_ALLOW_JAVA_COMMENTS = Feature.ALLOW_COMMENTS.getMask();
+    private final static int FEAT_MASK_ALLOW_YAML_COMMENTS = Feature.ALLOW_YAML_COMMENTS.getMask();
+
+    // This is the main input-code lookup table, fetched eagerly
+    private final static int[] _icUTF8 = CharTypes.getInputCodeUtf8();
+
+    // Latin1 encoding is not supported, but we do use 8-bit subset for
+    // pre-processing task, to simplify first pass, keep it fast.
+    protected final static int[] _icLatin1 = CharTypes.getInputCodeLatin1();
+
+    /*
+    /**********************************************************************
+    /* Input source config
+    /**********************************************************************
+     */
+
+    /**
+     * In addition to current buffer pointer, and end pointer,
+     * we will also need to know number of bytes originally
+     * contained. This is needed to correctly update location
+     * information when the block has been completed.
+     */
+    protected int _origBufferLen;
+
+    /*
+    /**********************************************************************
+    /* Life-cycle
+    /**********************************************************************
+     */
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:322-403 =====
+    /**
+     * Method similar to {@link #_finishToken}, but called when no more input is
+     * available, and end-of-input has been detected. This is usually problem
+     * case, but not always: root-level values may be properly terminated by
+     * this, and similarly trailing white-space may have been skipped.
+     *
+     * @return Token decoded, if complete; {@link JsonToken#NOT_AVAILABLE} if not
+     *
+     * @throws IOException (generally {@link JsonParseException}) for decoding problems
+     */
+    protected final JsonToken _finishTokenWithEOF() throws IOException
+    {
+        // NOTE: caller ensures there's input available...
+        JsonToken t = _currToken;
+        switch (_minorState) {
+        case MINOR_ROOT_GOT_SEPARATOR: // fine, just skip some trailing space
+            return _eofAsNextToken();
+        case MINOR_VALUE_LEADING_WS: // finished at token boundary; probably fine
+            return _eofAsNextToken();
+//        case MINOR_VALUE_EXPECTING_COMMA: // not fine
+//        case MINOR_VALUE_EXPECTING_COLON: // not fine
+        case MINOR_VALUE_TOKEN_NULL:
+            return _finishKeywordTokenWithEOF("null", _pending32, JsonToken.VALUE_NULL);
+        case MINOR_VALUE_TOKEN_TRUE:
+            return _finishKeywordTokenWithEOF("true", _pending32, JsonToken.VALUE_TRUE);
+        case MINOR_VALUE_TOKEN_FALSE:
+            return _finishKeywordTokenWithEOF("false", _pending32, JsonToken.VALUE_FALSE);
+        case MINOR_VALUE_TOKEN_NON_STD:
+            return _finishNonStdTokenWithEOF(_nonStdTokenType, _pending32);
+        case MINOR_VALUE_TOKEN_ERROR: // case of "almost token", just need tokenize for error
+            return _finishErrorTokenWithEOF();
+
+        // Number-parsing states; valid stopping points, more explicit errors
+        case MINOR_NUMBER_ZERO:
+        case MINOR_NUMBER_MINUSZERO:
+            // NOTE: does NOT retain possible leading minus-sign (can change if
+            // absolutely needs be)
+            return _valueCompleteInt(0, "0");
+        case MINOR_NUMBER_INTEGER_DIGITS:
+            // Fine: just need to ensure we have value fully defined
+            {
+                int len = _textBuffer.getCurrentSegmentSize();
+                if (_numberNegative) {
+                    --len;
+                }
+                _setIntLength(len);
+            }
+            return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+
+        case MINOR_NUMBER_FRACTION_DIGITS:
+            _expLength = 0;
+            // fall through
+        case MINOR_NUMBER_EXPONENT_DIGITS:
+            return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+
+        case MINOR_NUMBER_EXPONENT_MARKER:
+            _reportInvalidEOF(": was expecting fraction after exponent marker", JsonToken.VALUE_NUMBER_FLOAT);
+
+            // How about comments?
+            // Inside C-comments; not legal
+
+//        case MINOR_COMMENT_LEADING_SLASH: // not legal, but use default error
+        case MINOR_COMMENT_CLOSING_ASTERISK:
+        case MINOR_COMMENT_C:
+            _reportInvalidEOF(": was expecting closing '*/' for comment", JsonToken.NOT_AVAILABLE);
+
+        case MINOR_COMMENT_CPP:
+        case MINOR_COMMENT_YAML:
+            // within C++/YAML comments, ok, as long as major state agrees...
+            return _eofAsNextToken();
+
+        default:
+        }
+        _reportInvalidEOF(": was expecting rest of token (internal state: "+_minorState+")", _currToken);
+        return t; // never gets here
+    }
+
+    /*
+    /**********************************************************************
+    /* Second-level decoding, root level
+    /**********************************************************************
+     */
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1286-1334 =====
+    protected JsonToken _startPositiveNumber(int ch) throws IOException
+    {
+        _numberNegative = false;
+        char[] outBuf = _textBuffer.emptyAndGetCurrentSegment();
+        outBuf[0] = (char) ch;
+        // in unlikely event of not having more input, denote location
+        if (_inputPtr >= _inputEnd) {
+            _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+            _textBuffer.setCurrentLength(1);
+            return _updateTokenToNA();
+        }
+
+        int outPtr = 1;
+
+        ch = getByteFromBuffer(_inputPtr) & 0xFF;
+        while (true) {
+            if (ch < INT_0) {
+                if (ch == INT_PERIOD) {
+                    _setIntLength(outPtr);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (ch > INT_9) {
+                if ((ch | 0x20) == INT_e) { // ~ 'eE'
+                    _setIntLength(outPtr);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (outPtr >= outBuf.length) {
+                // NOTE: must expand to ensure contents all in a single buffer (to keep
+                // other parts of parsing simpler)
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+            if (++_inputPtr >= _inputEnd) {
+                _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+                _textBuffer.setCurrentLength(outPtr);
+                return _updateTokenToNA();
+            }
+            ch = getByteFromBuffer(_inputPtr) & 0xFF;
+        }
+        _setIntLength(outPtr);
+        _textBuffer.setCurrentLength(outPtr);
+        return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+    }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1336-1400 =====
+    protected JsonToken _startNegativeNumber() throws IOException
+    {
+        _numberNegative = true;
+        if (_inputPtr >= _inputEnd) {
+            _minorState = MINOR_NUMBER_MINUS;
+            return _updateTokenToNA();
+        }
+        int ch = getNextUnsignedByteFromBuffer();
+        if (ch <= INT_0) {
+            if (ch == INT_0) {
+                return _finishNumberLeadingNegZeroes();
+            }
+            // One special case: if first char is 0, must not be followed by a digit
+            _reportUnexpectedNumberChar(ch, "expected digit (0-9) to follow minus sign, for valid numeric value");
+        } else if (ch > INT_9) {
+            if (ch == 'I') {
+                return _finishNonStdToken(NON_STD_TOKEN_MINUS_INFINITY, 2);
+            }
+            _reportUnexpectedNumberChar(ch, "expected digit (0-9) to follow minus sign, for valid numeric value");
+        }
+        char[] outBuf = _textBuffer.emptyAndGetCurrentSegment();
+        outBuf[0] = '-';
+        outBuf[1] = (char) ch;
+        if (_inputPtr >= _inputEnd) {
+            _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+            _textBuffer.setCurrentLength(2);
+            _intLength = 1;
+            return _updateTokenToNA();
+        }
+        ch = getByteFromBuffer(_inputPtr);
+        int outPtr = 2;
+
+        while (true) {
+            if (ch < INT_0) {
+                if (ch == INT_PERIOD) {
+                    _setIntLength(outPtr-1);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (ch > INT_9) {
+                if ((ch | 0x20) == INT_e) { // ~ 'eE'
+                    _setIntLength(outPtr-1);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (outPtr >= outBuf.length) {
+                // NOTE: must expand, to ensure contiguous buffer, outPtr is the length
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+            if (++_inputPtr >= _inputEnd) {
+                _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+                _textBuffer.setCurrentLength(outPtr);
+                return _updateTokenToNA();
+            }
+            ch = getByteFromBuffer(_inputPtr) & 0xFF;
+        }
+        _setIntLength(outPtr-1);
+        _textBuffer.setCurrentLength(outPtr);
+        return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+    }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1402-1472 =====
+    protected JsonToken _startPositiveNumber() throws IOException
+    {
+        _numberNegative = false;
+        if (_inputPtr >= _inputEnd) {
+            _minorState = MINOR_NUMBER_PLUS;
+            return _updateTokenToNA();
+        }
+        int ch = getNextUnsignedByteFromBuffer();
+        if (ch <= INT_0) {
+            if (ch == INT_0) {
+                if (!isEnabled(JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS.mappedFeature())) {
+                    _reportUnexpectedNumberChar('+', "JSON spec does not allow numbers to have plus signs: enable `JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS` to allow");
+                }
+                return _finishNumberLeadingPosZeroes();
+            }
+            // One special case: if first char is 0, must not be followed by a digit
+            _reportUnexpectedNumberChar(ch, "expected digit (0-9) to follow plus sign, for valid numeric value");
+        } else if (ch > INT_9) {
+            if (ch == 'I') {
+                return _finishNonStdToken(NON_STD_TOKEN_PLUS_INFINITY, 2);
+            }
+            _reportUnexpectedNumberChar(ch, "expected digit (0-9) to follow plus sign, for valid numeric value");
+        }
+        if (!isEnabled(JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS.mappedFeature())) {
+            _reportUnexpectedNumberChar('+', "JSON spec does not allow numbers to have plus signs: enable `JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS` to allow");
+        }
+        char[] outBuf = _textBuffer.emptyAndGetCurrentSegment();
+        outBuf[0] = '+';
+        outBuf[1] = (char) ch;
+        if (_inputPtr >= _inputEnd) {
+            _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+            _textBuffer.setCurrentLength(2);
+            _intLength = 1;
+            return _updateTokenToNA();
+        }
+        ch = getByteFromBuffer(_inputPtr);
+        int outPtr = 2;
+
+        while (true) {
+            if (ch < INT_0) {
+                if (ch == INT_PERIOD) {
+                    _setIntLength(outPtr-1);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (ch > INT_9) {
+                if ((ch | 0x20) == INT_e) { // ~ 'eE'
+                    _setIntLength(outPtr-1);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (outPtr >= outBuf.length) {
+                // NOTE: must expand, to ensure contiguous buffer, outPtr is the length
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+            if (++_inputPtr >= _inputEnd) {
+                _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+                _textBuffer.setCurrentLength(outPtr);
+                return _updateTokenToNA();
+            }
+            ch = getByteFromBuffer(_inputPtr) & 0xFF;
+        }
+        _setIntLength(outPtr-1);
+        _textBuffer.setCurrentLength(outPtr);
+        return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+    }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1689-1726 =====
+    protected JsonToken _finishNumberIntegralPart(char[] outBuf, int outPtr) throws IOException {
+        int negMod = _numberNegative ? -1 : 0;
+
+        while (true) {
+            if (_inputPtr >= _inputEnd) {
+                _minorState = MINOR_NUMBER_INTEGER_DIGITS;
+                _textBuffer.setCurrentLength(outPtr);
+                return _updateTokenToNA();
+            }
+            int ch = getByteFromBuffer(_inputPtr) & 0xFF;
+            if (ch < INT_0) {
+                if (ch == INT_PERIOD) {
+                    _setIntLength(outPtr+negMod);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            if (ch > INT_9) {
+                if ((ch | 0x20) == INT_e) { // ~ 'eE'
+                    _setIntLength(outPtr+negMod);
+                    ++_inputPtr;
+                    return _startFloat(outBuf, outPtr, ch);
+                }
+                break;
+            }
+            ++_inputPtr;
+            if (outPtr >= outBuf.length) {
+                // NOTE: must expand to ensure contents all in a single buffer (to keep
+                // other parts of parsing simpler)
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+        }
+        _setIntLength(outPtr+negMod);
+        _textBuffer.setCurrentLength(outPtr);
+        return _valueComplete(JsonToken.VALUE_NUMBER_INT);
+    }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1728-1875 =====
+    protected JsonToken _startFloat(char[] outBuf, int outPtr, int ch) throws IOException
+    {
+        int fractLen = 0;
+        if (ch == INT_PERIOD) {
+            if (outPtr >= outBuf.length) {
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = '.';
+            while (true) {
+                if (_inputPtr >= _inputEnd) {
+                    _textBuffer.setCurrentLength(outPtr);
+                    _minorState = MINOR_NUMBER_FRACTION_DIGITS;
+                    _setFractLength(fractLen);
+                    return _updateTokenToNA();
+                }
+                ch = getNextSignedByteFromBuffer(); // ok to have sign extension for now
+                if (ch < INT_0 || ch > INT_9) {
+                    ch &= 0xFF; // but here we'll want to mask it to unsigned 8-bit
+                    // must be followed by sequence of ints, one minimum
+                    if (fractLen == 0) {
+                        if (!isEnabled(JsonReadFeature.ALLOW_TRAILING_DECIMAL_POINT_FOR_NUMBERS.mappedFeature())) {
+                            _reportUnexpectedNumberChar(ch, "Decimal point not followed by a digit");
+                        }
+                    }
+                    break;
+                }
+                if (outPtr >= outBuf.length) {
+                    outBuf = _textBuffer.expandCurrentSegment();
+                }
+                outBuf[outPtr++] = (char) ch;
+                ++fractLen;
+            }
+        }
+        _setFractLength(fractLen);
+        int expLen = 0;
+        if ((ch | 0x20) == INT_e) { // ~ 'eE' exponent?
+            if (outPtr >= outBuf.length) {
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+            if (_inputPtr >= _inputEnd) {
+                _textBuffer.setCurrentLength(outPtr);
+                _minorState = MINOR_NUMBER_EXPONENT_MARKER;
+                _expLength = 0;
+                return _updateTokenToNA();
+            }
+            ch = getNextSignedByteFromBuffer(); // ok to have sign extension for now
+            if (ch == INT_MINUS || ch == INT_PLUS) {
+                if (outPtr >= outBuf.length) {
+                    outBuf = _textBuffer.expandCurrentSegment();
+                }
+                outBuf[outPtr++] = (char) ch;
+                if (_inputPtr >= _inputEnd) {
+                    _textBuffer.setCurrentLength(outPtr);
+                    _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+                    _expLength = 0;
+                    return _updateTokenToNA();
+                }
+                ch = getNextSignedByteFromBuffer();
+            }
+            while (ch >= INT_0 && ch <= INT_9) {
+                ++expLen;
+                if (outPtr >= outBuf.length) {
+                    outBuf = _textBuffer.expandCurrentSegment();
+                }
+                outBuf[outPtr++] = (char) ch;
+                if (_inputPtr >= _inputEnd) {
+                    _textBuffer.setCurrentLength(outPtr);
+                    _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+                    _setExpLength(expLen);
+                    return _updateTokenToNA();
+                }
+                ch = getNextSignedByteFromBuffer();
+            }
+            // must be followed by sequence of ints, one minimum
+            ch &= 0xFF;
+            if (expLen == 0) {
+                _reportUnexpectedNumberChar(ch, "Exponent indicator not followed by a digit");
+            }
+        }
+        // push back the last char
+        --_inputPtr;
+        _textBuffer.setCurrentLength(outPtr);
+        // negative, int-length, fract-length already set, so...
+        _setExpLength(expLen);
+        return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+    }
+
+    protected JsonToken _finishFloatFraction() throws IOException
+    {
+        int fractLen = _fractLength;
+        char[] outBuf = _textBuffer.getBufferWithoutReset();
+        int outPtr = _textBuffer.getCurrentSegmentSize();
+
+        // caller guarantees at least one char; also, sign-extension not needed here
+        int ch = getNextSignedByteFromBuffer();
+        boolean loop = true;
+        while (loop) {
+            if (ch >= INT_0 && ch <= INT_9) {
+                ++fractLen;
+                if (outPtr >= outBuf.length) {
+                    outBuf = _textBuffer.expandCurrentSegment();
+                }
+                outBuf[outPtr++] = (char) ch;
+                if (_inputPtr >= _inputEnd) {
+                    _textBuffer.setCurrentLength(outPtr);
+                    _setFractLength(fractLen);
+                    return JsonToken.NOT_AVAILABLE;
+                }
+                ch = getNextSignedByteFromBuffer();
+            } else if ((ch | 0x22) == 'f') { // ~ fFdD
+                _reportUnexpectedNumberChar(ch, "JSON does not support parsing numbers that have 'f' or 'd' suffixes");
+            } else if (ch == INT_PERIOD) {
+                _reportUnexpectedNumberChar(ch, "Cannot parse number with more than one decimal point");
+            } else {
+                loop = false;
+            }
+        }
+
+        // Ok, fraction done; what have we got next?
+        // must be followed by sequence of ints, one minimum
+        if (fractLen == 0) {
+            if (!isEnabled(JsonReadFeature.ALLOW_TRAILING_DECIMAL_POINT_FOR_NUMBERS.mappedFeature())) {
+                _reportUnexpectedNumberChar(ch, "Decimal point not followed by a digit");
+            }
+        }
+        _setFractLength(fractLen);
+        _textBuffer.setCurrentLength(outPtr);
+
+        // Ok: end of floating point number or exponent?
+        if ((ch | 0x20) == INT_e) { // ~ 'eE' exponent?
+            _textBuffer.append((char) ch);
+            _expLength = 0;
+            if (_inputPtr >= _inputEnd) {
+                _minorState = MINOR_NUMBER_EXPONENT_MARKER;
+                return JsonToken.NOT_AVAILABLE;
+            }
+            _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+            return _finishFloatExponent(true, getNextUnsignedByteFromBuffer());
+        }
+
+        // push back the last char
+        --_inputPtr;
+        _textBuffer.setCurrentLength(outPtr);
+        // negative, int-length, fract-length already set, so...
+        _expLength = 0;
+        return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+    }
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:1877-1926 =====
+    protected JsonToken _finishFloatExponent(boolean checkSign, int ch) throws IOException
+    {
+        if (checkSign) {
+            _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+            if (ch == INT_MINUS || ch == INT_PLUS) {
+                _textBuffer.append((char) ch);
+                if (_inputPtr >= _inputEnd) {
+                    _minorState = MINOR_NUMBER_EXPONENT_DIGITS;
+                    _expLength = 0;
+                    return JsonToken.NOT_AVAILABLE;
+                }
+                ch = getNextSignedByteFromBuffer();
+            }
+        }
+
+        char[] outBuf = _textBuffer.getBufferWithoutReset();
+        int outPtr = _textBuffer.getCurrentSegmentSize();
+        int expLen = _expLength;
+
+        while (ch >= INT_0 && ch <= INT_9) {
+            ++expLen;
+            if (outPtr >= outBuf.length) {
+                outBuf = _textBuffer.expandCurrentSegment();
+            }
+            outBuf[outPtr++] = (char) ch;
+            if (_inputPtr >= _inputEnd) {
+                _textBuffer.setCurrentLength(outPtr);
+                _setExpLength(expLen);
+                return JsonToken.NOT_AVAILABLE;
+            }
+            ch = getNextSignedByteFromBuffer();
+        }
+        // must be followed by sequence of ints, one minimum
+        ch &= 0xFF;
+        if (expLen == 0) {
+            _reportUnexpectedNumberChar(ch, "Exponent indicator not followed by a digit");
+        }
+        // push back the last char
+        --_inputPtr;
+        _textBuffer.setCurrentLength(outPtr);
+        // negative, int-length, fract-length already set, so...
+        _setExpLength(expLen);
+        return _valueComplete(JsonToken.VALUE_NUMBER_FLOAT);
+    }
+
+    /*
+    /**********************************************************************
+    /* Name-decoding, tertiary decoding
+    /**********************************************************************
+     */
+
+===== src/main/java/com/fasterxml/jackson/core/json/async/NonBlockingUtf8JsonParserBase.java:2979-3019 =====
+    // @return Character value <b>minus 0x10000</c>; this so that caller
+    //    can readily expand it to actual surrogates
+    private final int _decodeUTF8_4(int c, int d, int e, int f) throws IOException
+    {
+        if ((d & 0xC0) != 0x080) {
+            _reportInvalidOther(d & 0xFF, _inputPtr);
+        }
+        c = ((c & 0x07) << 6) | (d & 0x3F);
+        if ((e & 0xC0) != 0x080) {
+            _reportInvalidOther(e & 0xFF, _inputPtr);
+        }
+        c = (c << 6) | (e & 0x3F);
+        if ((f & 0xC0) != 0x080) {
+            _reportInvalidOther(f & 0xFF, _inputPtr);
+        }
+        return ((c << 6) | (f & 0x3F)) - 0x10000;
+    }
+
+    /*
+    /**********************************************************************
+    /* Internal methods, other
+    /**********************************************************************
+     */
+
+    private void _setIntLength(final int len) throws StreamConstraintsException {
+        _streamReadConstraints.validateIntegerLength(len);
+        _intLength = len;
+    }
+
+    private void _setFractLength(final int len) throws StreamConstraintsException {
+        // assumes that the _intLength has been updated first
+        _streamReadConstraints.validateFPLength(_intLength + len);
+        _fractLength = len;
+    }
+
+    private void _setExpLength(final int len) throws StreamConstraintsException {
+        // assumes that the _intLength and _fractLength have been updated already
+        _streamReadConstraints.validateFPLength(_intLength + _fractLength + len);
+        _expLength = len;
+    }
+}

@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-h246-wpgf-vmq5",
+  "summary": "The first patch wrapped the nginx, cert, dns, backup, site, stream, user and settings mutation routes in RequireSecureSession but left api/cluster/router.go alone. The second patch puts the cluster node, reload/restart and namespace mutations behind RequireSecureSession.",
+  "bypass_reasons": [
+    {
+      "check": "api/cluster/router.go InitRouter: node add/edit/delete and load-from-settings routes are registered on the AuthRequired+Proxy-only group with no RequireSecureSession",
+      "bypass": "An OTP/passkey-enabled user's stolen or persisted JWT, sent without a fresh X-Secure-Session-ID, can call POST /api/nodes (AddNode), POST /api/nodes/:id (EditNode), DELETE /api/nodes/:id (DeleteNode) and POST /api/nodes/load_from_settings. This lets the attacker create, change or delete cluster nodes and read back or rewrite the node token used to control remote nodes, with no step-up.",
+      "fixed_by": "The second patch moves these routes (plus the new pairing and credential endpoints) into an `admin` group: r.Group(\"\", middleware.RequireInteractiveUser(), middleware.RequireSecureSession())."
+    },
+    {
+      "check": "api/cluster/router.go InitRouter: nodes/reload_nginx and nodes/restart_nginx are registered directly on r without RequireSecureSession, unlike nginx/reload and nginx/restart, which the first patch protected",
+      "bypass": "With only a JWT and no secure session, POST /api/nodes/reload_nginx or /api/nodes/restart_nginx reaches ReloadNginx/RestartNginx and reloads or restarts nginx across the selected cluster nodes. This is the same action class the first patch protected on the single-node path.",
+      "fixed_by": "The second patch moves both routes into a `mutations` group: r.Group(\"\", middleware.RequireSecureSession())."
+    },
+    {
+      "check": "api/cluster/router.go InitRouter: namespace create/modify/delete/recover/reorder routes have no RequireSecureSession",
+      "bypass": "With only a JWT and no secure session, POST /api/namespaces, POST /api/namespaces/:id, DELETE /api/namespaces/:id, POST /api/namespaces/:id/recover and POST /api/namespaces/order reach AddNamespace, ModifyNamespace, DeleteNamespace, RecoverNamespace and UpdateNamespacesOrder.",
+      "fixed_by": "The second patch registers these namespace routes in the same RequireSecureSession `mutations` group."
+    }
+  ]
+}

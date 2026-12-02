@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-xrqc-7xgx-c9vh",
+  "summary": "The first patch only checked paths as text. It never resolved symlinks, so an archive could add a symlink that points outside the destination and then write a file through it. The second patch closes this in two ways: it handles absolute link targets correctly, and it resolves the real parent directory before writing a regular file.",
+  "bypass_reasons": [
+    {
+      "check": "workflow/executor/executor.go, untar() decompressor, case tar.TypeSymlink: the first patch always computes linkTarget = filepath.Join(filepath.Dir(target), header.Linkname). Even when header.Linkname is absolute, Join treats it as a relative component.",
+      "bypass": "A tar entry 'work/foo' is a symlink with Linkname '/etc'. The check computes dest/work/etc, which is inside dest, so it passes. os.Symlink then creates the link with the raw Linkname, so dest/work/foo points to /etc. A second entry, the regular file 'work/foo/hostname', passes the text-only prefix check on target. os.OpenFile follows the symlink and overwrites /etc/hostname, or any file such as /var/run/argo/argoexec, which gives RCE.",
+      "fixed_by": "workflow/executor/executor.go, untar() case tar.TypeSymlink: the second patch uses header.Linkname as-is when filepath.IsAbs(linkTarget) is true, and only joins relative targets with Dir(target). Absolute targets outside dest such as '/etc' are now rejected with 'illegal symlink target'."
+    },
+    {
+      "check": "workflow/executor/executor.go, untar() decompressor, case tar.TypeReg: after the first patch, the only check before os.OpenFile(target) is a text-prefix check on filepath.Join(dest, Clean(header.Name)). It never resolves symlinks already present in the parent path.",
+      "bypass": "Any symlink that passes the text-only symlink check but actually resolves outside dest lets a later regular-file entry write through it. Example: 'x/p' -> '../x' is a self-loop that is inside dest on paper. Then 'x/p/p/p/l' -> '../../../../<up>/etc' looks like it stays inside dest after Clean. On disk, though, x/p/p/p is just dest/x, so the extra '..' segments climb above dest. A regular file 'x/p/p/p/l/hostname' then passes the text check, and OpenFile writes to a file outside the extraction directory.",
+      "fixed_by": "workflow/executor/executor.go, untar() case tar.TypeReg: the second patch runs filepath.EvalSymlinks on dest and on the file's existing parent directory. If the resolved parent is not resolvedDest or under it, the entry is rejected with 'illegal file path after symlink resolution'. Writing through any symlinked parent that escapes dest is therefore blocked."
+    }
+  ]
+}

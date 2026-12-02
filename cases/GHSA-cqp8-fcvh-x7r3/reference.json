@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-cqp8-fcvh-x7r3",
+  "summary": "The first patch only blocks cloud metadata when the address string exactly matches an entry in _CLOUD_METADATA_IPS. Its private-range unwrapping covers only IPv4-mapped addresses and is skipped entirely under allow-local. The second patch adds _normalize_ip, which unwraps IPv4-mapped, 6to4 and NAT64 addresses and turns the result back into a canonical string. Both checks now use it. The second patch also adds more IANA-reserved ranges (multicast, TEST-NET, Teredo, the discard prefix and others) to the private blocklist, which goes beyond the reported bypass.",
+  "bypass_reasons": [
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_cloud_metadata_ip (called from validate_and_resolve_url): it only checks whether the string is in _CLOUD_METADATA_IPS and never unwraps IPv6 transition addresses.",
+      "bypass": "With force_download='allow-local', the private-IP check is skipped, so only the metadata check remains. A URL such as http://[::ffff:169.254.169.254]/latest/meta-data/iam/security-credentials/ (also written ::ffff:a9fe:a9fe), or a hostname whose DNS record resolves to that address, gives a string that is not '169.254.169.254', so it passes. The same works for ::ffff:100.100.100.200. On dual-stack hosts safe_download then connects to the IPv4 metadata service and returns the cloud IAM credentials.",
+      "fixed_by": "The second patch makes is_cloud_metadata_ip call the new _normalize_ip, which turns ip.ipv4_mapped back into an IPv4Address. It then compares str(ip) with _CLOUD_METADATA_IPS, so ::ffff:169.254.169.254 becomes 169.254.169.254 and is blocked."
+    },
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_cloud_metadata_ip: 6to4-encoded metadata addresses are not recognized. Under allow-local, the 2002::/16 entry in _PRIVATE_NETWORKS is never consulted.",
+      "bypass": "With allow-local, a URL like http://[2002:a9fe:a9fe::]/... or http://[2002:6464:64c8::]/... (6to4 wrappers of 169.254.169.254 and 100.100.100.200) passes the exact-string metadata check. Where 6to4 relaying is in place, the request reaches the metadata endpoint.",
+      "fixed_by": "In the second patch, _normalize_ip returns ip.sixtofour for 2002::/16 addresses. is_cloud_metadata_ip and is_private_ip then check the embedded IPv4 address. The static 2002::/16 entry is removed because normalization now covers it."
+    },
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_cloud_metadata_ip and is_private_ip: NAT64 well-known-prefix addresses (64:ff9b::/96) are not unwrapped, and that prefix is not in _PRIVATE_NETWORKS.",
+      "bypass": "With allow-local, http://[64:ff9b::a9fe:a9fe]/... (64:ff9b::169.254.169.254) passes the metadata check. Even in the default mode (force_download False/True, no allow-local), http://[64:ff9b::7f00:1]/ or [64:ff9b::a00:1] passes is_private_ip because the address is not in any blocked network. On NAT64-translated networks, the gateway forwards the request to the embedded loopback, private or metadata IPv4 endpoint.",
+      "fixed_by": "The second patch adds _NAT64_WELL_KNOWN_PREFIX. _normalize_ip maps addresses inside it to IPv4Address(int(ip) & 0xFFFFFFFF), so both the metadata check and the private-network check apply to the embedded IPv4 address."
+    },
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_cloud_metadata_ip: it compares the raw address string, so a non-canonical spelling of the IPv6 metadata address is missed.",
+      "bypass": "With allow-local, a literal such as http://[fd00:ec2:0::254]/ or http://[fd00:0ec2::254]/ is not the exact string 'fd00:ec2::254', so it passes the metadata check. The private check, which would catch it via fc00::/7, is skipped. The request then reaches the AWS IPv6 IMDS endpoint.",
+      "fixed_by": "The second patch makes is_cloud_metadata_ip parse the address with _normalize_ip and compare str(ip). That is the canonical compressed form, 'fd00:ec2::254', so every spelling matches the blocklist."
+    }
+  ]
+}

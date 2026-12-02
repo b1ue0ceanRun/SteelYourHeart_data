@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-8w8g-wq8h-fq33",
+  "summary": "The first patch only stops symlinks at the target path from being followed inside build_file_from_blob. porcelain.checkout(paths=[...]) writes files with its own raw os.open and never calls that function. The second patch makes it call build_file_from_blob. Symlinked intermediate directories are not handled by either patch, so they are not counted as a gap closed here.",
+  "bypass_reasons": [
+    {
+      "check": "dulwich/porcelain/__init__.py, checkout() path-specific branch (paths=[...]): it calls _checked_worktree_path(), which only validates the path name and never checks the filesystem for symlinks. It then writes with os.fdopen(os.open(file_path, O_WRONLY|O_CREAT|O_TRUNC, mode)), which follows symlinks. This branch never calls build_file_from_blob, so the first patch's lstat/S_ISLNK removal never runs.",
+      "bypass": "A malicious repo leaves a symlink in the work tree at a path, e.g. trigger -> ../../.git/hooks/post-checkout from HEAD. Another ref, e.g. tag v1.0, has a regular executable file at that same path. When the victim runs porcelain.checkout(repo, target='v1.0', paths=['trigger']), the name check passes, os.open follows the symlink, and the attacker's blob is written with its mode (e.g. 0755) to the symlink's target outside the work tree. Overwriting .git/hooks/post-checkout leads to code execution on the next checkout.",
+      "fixed_by": "dulwich/porcelain/__init__.py, checkout(): the raw os.open/f.write is replaced with build_file_from_blob(obj, mode, file_path) for regular-file modes (after smudge normalization) and for symlink modes. Writes now go through the first patch's check, which uses lstat to find a symlink at the target and removes it before writing a fresh regular file."
+    }
+  ]
+}

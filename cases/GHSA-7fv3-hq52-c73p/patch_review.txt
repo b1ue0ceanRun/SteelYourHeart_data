@@ -1,0 +1,1080 @@
+The following is a fix for a template injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable template injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/assets/js/stripe/stripe.js b/trunk/assets/js/stripe/stripe.js
+--- a/trunk/assets/js/stripe/stripe.js
++++ b/trunk/assets/js/stripe/stripe.js
+@@ -53,7 +53,7 @@             $(document).on('click', '#ppress-checkout-button', function () {
+                 };
+ 
+             // only include address to billing details if the billing address fields are in the checkout form
+-            if (country && state) {
++            if (country) {
+                 val.address = {
+                     line1: _this.fieldValueOrEmpty($('#stripe_ppress_billing_address').val()),
+                     line2: '',
+@@ -84,18 +84,25 @@             var callback = function () {
+         };
+ 
+         this.getPaymentOptions = function () {
+-            return {
++            var obj = {
+                 layout: {type: 'tabs'},
+                 fields: {
+                     billingDetails: ppress_stripe_vars.hideBillingFields === 'true' ? 'never' : 'auto'
+                 },
+-                defaultValues: {
+-                    billingDetails: _this.getBillingDetails()
+-                },
+                 terms: {
+                     card: 'never'
+                 }
+             };
++
++            // [Fix] Passing "never" for fields.billingDetails in combination with defaultValues.billingDetails is not recommended.
++            // Instead pass billing_details when creating the payment method or confirming the payment.
++            if (obj.fields.billingDetails === 'auto') {
++                obj.defaultValues = {
++                    billingDetails: _this.getBillingDetails()
++                };
++            }
++
++            return obj;
+         };
+ 
+         this.mountPaymentElement = function (response) {
+diff --git a/trunk/src/Admin/UserRolesEdit.php b/trunk/src/Admin/UserRolesEdit.php
+new file mode 100644
+--- /dev/null
++++ b/trunk/src/Admin/UserRolesEdit.php
+@@ -0,0 +1,140 @@
++<?php
++
++namespace ProfilePress\Core\Admin;
++
++use WP_User;
++
++class UserRolesEdit
++{
++    public function __construct()
++    {
++        add_action('show_user_profile', [$this, 'display_secondary_user_roles_field'], -1);
++        add_action('edit_user_profile', [$this, 'display_secondary_user_roles_field'], -1);
++
++
++        add_action('admin_footer', [$this, 'scripts'], 99);
++        add_action('admin_head', [$this, 'styles']);
++
++        // Must use `profile_update` to change role. Otherwise, WP will wipe it out.
++        add_action('profile_update', [$this, 'update_roles'], 99, 2);
++    }
++
++    public function display_secondary_user_roles_field($user)
++    {
++        if (current_user_can('promote_users') && current_user_can('edit_user', $user->ID)) :
++
++            $editable_roles = get_editable_roles();
++            // Compare user role against currently editable roles.
++            $user_roles = array_intersect(array_values($user->roles), array_keys($editable_roles));
++
++            wp_nonce_field('ppress_new_user_roles', 'ppress_new_user_roles_nonce');
++            ?>
++            <h2><?php esc_html_e('Roles', 'wp-user-avatar'); ?></h2>
++            <table class="form-table">
++                <tbody>
++                <tr>
++                    <th><?php esc_html_e('Select User Roles', 'wp-user-avatar'); ?></th>
++                    <td>
++                        <div class="wp-tab-panel">
++                            <ul>
++                                <?php foreach ($editable_roles as $role => $details): ?>
++                                    <li>
++                                        <label>
++                                            <input type="checkbox" name="ppress_user_roles[]" value="<?php echo esc_attr($role); ?>" <?php echo in_array($role, $user_roles) ? 'checked="checked"' : ''; ?>>
++                                            <?php echo translate_user_role($details['name']); ?>
++                                        </label>
++                                    </li>
++                                <?php endforeach; ?>
++                            </ul>
++                        </div>
++                    </td>
++                </tr>
++                </tbody>
++            </table>
++        <?php endif;
++    }
++
++    /**
++     * @param int $user_id
++     * @param WP_User $old_user_data
++     *
++     * @return void
++     */
++    public function update_roles($user_id, $old_user_data)
++    {
++        // Early return if user lacks permissions
++        if ( ! current_user_can('promote_users') || ! current_user_can('edit_user', $user_id)) return;
++
++        if (empty($_POST['ppress_new_user_roles_nonce']) || ! wp_verify_nonce($_POST['ppress_new_user_roles_nonce'], 'ppress_new_user_roles')) return;
++
++        // Cache editable roles and extract just the role names for efficiency
++        $editable_roles = array_keys(get_editable_roles());
++
++        // Get current user roles
++        $current_roles = (array)$old_user_data->roles;
++
++        // Get and sanitize new roles, defaulting to empty array
++        $new_roles = isset($_POST['ppress_user_roles']) ? array_map('sanitize_text_field', (array)$_POST['ppress_user_roles']) : [];
++
++        // Filter new roles to only include editable ones
++        $new_roles = array_intersect($new_roles, $editable_roles);
++
++        // Calculate roles to add and remove
++        $roles_to_add    = array_diff($new_roles, $current_roles);
++        $roles_to_remove = array_intersect(array_diff($current_roles, $new_roles), $editable_roles);
++
++        // Add new roles
++        foreach ($roles_to_add as $role) {
++            $old_user_data->add_role($role);
++        }
++
++        // Remove old roles
++        foreach ($roles_to_remove as $role) {
++            $old_user_data->remove_role($role);
++        }
++
++        do_action('ppress_user_roles_updated', $user_id, $roles_to_add, $roles_to_remove);
++    }
++
++    public function scripts()
++    {
++        if ( ! $this->is_profile_page()) return;
++        ?>
++        <script type="text/javascript">
++            document.addEventListener('DOMContentLoaded', () => {
++                document.querySelectorAll('.user-role-wrap').forEach(function (el) {
++                    return el.remove();
++                });
++            });
++        </script>
++        <?php
++    }
++
++    public function styles()
++    {
++        if ( ! $this->is_profile_page()) return;
++        ?>
++        <style>.user-role-wrap {
++                display: none !important;
++            }</style>
++        <?php
++    }
++
++    private function is_profile_page()
++    {
++        global $pagenow;
++
++        return in_array($pagenow, ['profile.php', 'user-edit.php']);
++    }
++
++    public static function get_instance()
++    {
++        static $instance = null;
++
++        if (is_null($instance)) {
++            $instance = new self();
++        }
++
++        return $instance;
++    }
++}
+\ No newline at end of file
+diff --git a/trunk/src/Base.php b/trunk/src/Base.php
+--- a/trunk/src/Base.php
++++ b/trunk/src/Base.php
+@@ -21,6 +21,7 @@
+ use ProfilePress\Core\Admin\SettingsPages\Membership\PlansPage\SettingsPage as PlansSettingsPage;
+ use ProfilePress\Core\Admin\SettingsPages\Membership\SubscriptionsPage\SettingsPage as SubscriptionsPageSettingsPage;
+ use ProfilePress\Core\Admin\SettingsPages\ToolsSettingsPage;
++use ProfilePress\Core\Admin\UserRolesEdit;
+ use ProfilePress\Core\Classes\BlockRegistrations;
+ use ProfilePress\Core\Classes\DisableConcurrentLogins;
+ use ProfilePress\Core\Classes\GlobalSiteAccess;
+@@ -108,16 +109,16 @@
+ class Base extends DBTables
+ {
+     // core contact info fields
+-    const cif_facebook     = 'facebook';
+-    const cif_twitter      = 'twitter';
+-    const cif_linkedin     = 'linkedin';
+-    const cif_youtube      = 'youtube';
+-    const cif_vk           = 'vk';
+-    const cif_instagram    = 'instagram';
+-    const cif_github       = 'github';
+-    const cif_pinterest    = 'pinterest';
+-    const cif_bluesky      = 'bluesky';
+-    const cif_threads      = 'threads';
++    const cif_facebook = 'facebook';
++    const cif_twitter = 'twitter';
++    const cif_linkedin = 'linkedin';
++    const cif_youtube = 'youtube';
++    const cif_vk = 'vk';
++    const cif_instagram = 'instagram';
++    const cif_github = 'github';
++    const cif_pinterest = 'pinterest';
++    const cif_bluesky = 'bluesky';
++    const cif_threads = 'threads';
+ 
+     public function __construct()
+     {
+@@ -234,6 +235,7 @@ public function admin_hooks()
+         Admin\SettingsPages\Membership\TaxSettings\SettingsPage::get_instance();
+ 
+         ProfileCustomFields::get_instance();
++        UserRolesEdit::get_instance();
+         EmailSettingsPage::get_instance();
+         ToolsSettingsPage::get_instance();
+ 
+diff --git a/trunk/src/Classes/BlockRegistrations.php b/trunk/src/Classes/BlockRegistrations.php
+--- a/trunk/src/Classes/BlockRegistrations.php
++++ b/trunk/src/Classes/BlockRegistrations.php
+@@ -6,7 +6,10 @@ class BlockRegistrations
+ {
+     public static function init()
+     {
+-        add_filter('ppress_registration_validation', array(__CLASS__, 'do_action'), 999999, 3);
++        add_filter('ppress_registration_validation', [__CLASS__, 'do_action'], 999999, 3);
++        add_filter('ppress_checkout_registration_validation', function ($error_bucket, $user_data) {
++            return self::do_action($error_bucket, 0, $user_data);
++        }, 999999, 2);
+     }
+ 
+     /**
+@@ -55,7 +58,7 @@ public static function do_action($reg_errors, $form_id, $user_data)
+                 );
+ 
+ 
+-                if (is_array($allowed_email_addresses) && ! empty($allowed_email_addresses)) {
++                if ( ! empty($allowed_email_addresses)) {
+ 
+                     if ( ! self::is_email_matches($user_email, $allowed_email_addresses)) {
+                         $reg_errors->add('blocked_email_address', $blocked_error_message);
+@@ -67,7 +70,7 @@ public static function do_action($reg_errors, $form_id, $user_data)
+ 
+                 $allowed_email_addresses = array_map('trim', explode("\n", $allowed_email_addresses_list));
+ 
+-                if (is_array($allowed_email_addresses) && ! empty($allowed_email_addresses)) {
++                if ( ! empty($allowed_email_addresses)) {
+ 
+                     if (self::is_email_matches($user_email, $allowed_email_addresses)) {
+                         return $reg_errors;
+@@ -79,7 +82,7 @@ public static function do_action($reg_errors, $form_id, $user_data)
+ 
+                 $blocked_email_addresses = array_map('trim', explode("\n", $blocked_email_addresses_list));
+ 
+-                if (is_array($blocked_email_addresses) && ! empty($blocked_email_addresses)) {
++                if ( ! empty($blocked_email_addresses)) {
+ 
+                     if (self::is_email_matches($user_email, $blocked_email_addresses)) {
+                         $reg_errors->add('blocked_email_address', $blocked_error_message);
+diff --git a/trunk/src/Classes/RegistrationAuth.php b/trunk/src/Classes/RegistrationAuth.php
+--- a/trunk/src/Classes/RegistrationAuth.php
++++ b/trunk/src/Classes/RegistrationAuth.php
+@@ -128,7 +128,7 @@ public static function register_new_user($post, $form_id = 0, $redirect = '', $i
+                 }
+ 
+                 // sanitize_textarea_field is used to preserve any line breaks
+-                $segregated_userdata[$key] = sanitize_textarea_field($value);
++                $segregated_userdata[$key] = strip_shortcodes(sanitize_textarea_field($value));
+             }
+         }
+ 
+diff --git a/trunk/src/ShortcodeParser/Builder/FieldsShortcodeCallback.php b/trunk/src/ShortcodeParser/Builder/FieldsShortcodeCallback.php
+--- a/trunk/src/ShortcodeParser/Builder/FieldsShortcodeCallback.php
++++ b/trunk/src/ShortcodeParser/Builder/FieldsShortcodeCallback.php
+@@ -87,7 +87,7 @@ public function human_readable_field_key($key)
+             return sanitize_text_field($field['label_name']);
+         }
+ 
+-        return ucfirst(str_replace('_', ' ', $key));
++        return ucfirst(str_replace(['ppress_', '_'], ['', ' '], $key));
+     }
+ 
+     public static function sanitize_field_attributes($atts)
+diff --git a/trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php b/trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php
+--- a/trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php
++++ b/trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php
+@@ -315,7 +315,7 @@ public function profile_display_name($atts = false)
+      */
+     public function profile_first_name()
+     {
+-        return apply_filters('ppress_profile_first_name', ucwords(self::$user_data->first_name), self::$user_data);
++        return apply_filters('ppress_profile_first_name', ucwords(strip_shortcodes(self::$user_data->first_name)), self::$user_data);
+     }
+ 
+ 
+@@ -326,7 +326,7 @@ public function profile_first_name()
+      */
+     public function profile_last_name()
+     {
+-        return apply_filters('ppress_profile_last_name', ucwords(self::$user_data->last_name), self::$user_data);
++        return apply_filters('ppress_profile_last_name', ucwords(strip_shortcodes(self::$user_data->last_name)), self::$user_data);
+     }
+ 
+     /**
+@@ -336,7 +336,7 @@ public function profile_last_name()
+      */
+     public function profile_bio()
+     {
+-        return apply_filters('ppress_profile_bio', make_clickable(wpautop(wp_kses_post(html_entity_decode(self::$user_data->description)))), self::$user_data);
++        return apply_filters('ppress_profile_bio', make_clickable(wpautop(wp_kses_post(html_entity_decode(strip_shortcodes(self::$user_data->description))))), self::$user_data);
+     }
+ 
+     /**
+@@ -382,7 +382,7 @@ public function profile_custom_profile_field($atts)
+             $data = esc_attr($atts['default']);
+         }
+ 
+-        return apply_filters('ppress_profile_cpf', $data, self::$user_data);
++        return apply_filters('ppress_profile_cpf', strip_shortcodes($data), self::$user_data);
+     }
+ 
+     public static function get_user_uploaded_file($user_id, $field_key, $is_raw = false)
+diff --git a/trunk/third-party/vendor/composer/installed.php b/trunk/third-party/vendor/composer/installed.php
+--- a/trunk/third-party/vendor/composer/installed.php
++++ b/trunk/third-party/vendor/composer/installed.php
+@@ -2,4 +2,4 @@
+ 
+ namespace ProfilePressVendor;
+ 
+-return array('root' => array('name' => '__root__', 'pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a59c4d91820b73b4ab7bbbc01ee3ad5d3b8d3848', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev' => \true), 'versions' => array('__root__' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a59c4d91820b73b4ab7bbbc01ee3ad5d3b8d3848', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev_requirement' => \false), 'barryvdh/composer-cleanup-plugin' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => '80cceff45bfb85a0f49236537b1f1c928a1ee820', 'type' => 'composer-plugin', 'install_path' => __DIR__ . '/../barryvdh/composer-cleanup-plugin', 'aliases' => array(0 => '0.1.x-dev'), 'dev_requirement' => \false), 'brick/math' => array('pretty_version' => '0.9.3', 'version' => '0.9.3.0', 'reference' => 'ca57d18f028f84f777b2168cd1911b0dee2343ae', 'type' => 'library', 'install_path' => __DIR__ . '/../brick/math', 'aliases' => array(), 'dev_requirement' => \false), 'carbonphp/carbon-doctrine-types' => array('pretty_version' => '2.1.0', 'version' => '2.1.0.0', 'reference' => '99f76ffa36cce3b70a4a6abce41dba15ca2e84cb', 'type' => 'library', 'install_path' => __DIR__ . '/../carbonphp/carbon-doctrine-types', 'aliases' => array(), 'dev_requirement' => \false), 'collizo4sky/persist-admin-notices-dismissal' => array('pretty_version' => '1.4.5', 'version' => '1.4.5.0', 'reference' => '163b868c98cf97ea15b4d7e1305e2d52c9242e7e', 'type' => 'library', 'install_path' => __DIR__ . '/../collizo4sky/persist-admin-notices-dismissal', 'aliases' => array(), 'dev_requirement' => \false), 'league/csv' => array('pretty_version' => '9.8.0', 'version' => '9.8.0.0', 'reference' => '9d2e0265c5d90f5dd601bc65ff717e05cec19b47', 'type' => 'library', 'install_path' => __DIR__ . '/../league/csv', 'aliases' => array(), 'dev_requirement' => \false), 'nesbot/carbon' => array('pretty_version' => '2.73.0', 'version' => '2.73.0.0', 'reference' => '9228ce90e1035ff2f0db84b40ec2e023ed802075', 'type' => 'library', 'install_path' => __DIR__ . '/../nesbot/carbon', 'aliases' => array(), 'dev_requirement' => \false), 'pelago/emogrifier' => array('pretty_version' => 'v6.0.0', 'version' => '6.0.0.0', 'reference' => 'aa72d5407efac118f3896bcb995a2cba793df0ae', 'type' => 'library', 'install_path' => __DIR__ . '/../pelago/emogrifier', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock' => array('pretty_version' => '1.0.0', 'version' => '1.0.0.0', 'reference' => 'e41a24703d4560fd0acb709162f73b8adfc3aa0d', 'type' => 'library', 'install_path' => __DIR__ . '/../psr/clock', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '1.0')), 'sabberworm/php-css-parser' => array('pretty_version' => 'v8.9.0', 'version' => '8.9.0.0', 'reference' => 'd8e916507b88e389e26d4ab03c904a082aa66bb9', 'type' => 'library', 'install_path' => __DIR__ . '/../sabberworm/php-css-parser', 'aliases' => array(), 'dev_requirement' => \false), 'sniccowp/php-scoper-wordpress-excludes' => array('pretty_version' => '6.8.1', 'version' => '6.8.1.0', 'reference' => 'c2c18f89a9aa2d7ef1998d233b9ed00d0deff5dd', 'type' => 'library', 'install_path' => __DIR__ . '/../sniccowp/php-scoper-wordpress-excludes', 'aliases' => array(), 'dev_requirement' => \true), 'stripe/stripe-php' => array('pretty_version' => 'v16.6.0', 'version' => '16.6.0.0', 'reference' => 'd6de0a536f00b5c5c74f36b8f4d0d93b035499ff', 'type' => 'library', 'install_path' => __DIR__ . '/../stripe/stripe-php', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/css-selector' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '4f7f3c35fba88146b56d0025d20ace3f3901f097', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/css-selector', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/deprecation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '605389f2a7e5625f273b53960dc46aeaf9c62918', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/deprecation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-mbstring' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '6d857f4d76bd4b343eac26d6b539585d2bc56493', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-mbstring', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-php80' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '0cc9dd0f17f61d8131e7df6b84bd344899fe2608', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-php80', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '98f26acc99341ca4bab345fb14d7b1d7cb825bed', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '450d4172653f38818657022252f9d81be89ee9a8', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '2.3'))));
++return array('root' => array('name' => '__root__', 'pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a4e0ae0f4e087c37569ec3f27a551353ed8c0bcd', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev' => \true), 'versions' => array('__root__' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a4e0ae0f4e087c37569ec3f27a551353ed8c0bcd', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev_requirement' => \false), 'barryvdh/composer-cleanup-plugin' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => '80cceff45bfb85a0f49236537b1f1c928a1ee820', 'type' => 'composer-plugin', 'install_path' => __DIR__ . '/../barryvdh/composer-cleanup-plugin', 'aliases' => array(0 => '0.1.x-dev'), 'dev_requirement' => \false), 'brick/math' => array('pretty_version' => '0.9.3', 'version' => '0.9.3.0', 'reference' => 'ca57d18f028f84f777b2168cd1911b0dee2343ae', 'type' => 'library', 'install_path' => __DIR__ . '/../brick/math', 'aliases' => array(), 'dev_requirement' => \false), 'carbonphp/carbon-doctrine-types' => array('pretty_version' => '2.1.0', 'version' => '2.1.0.0', 'reference' => '99f76ffa36cce3b70a4a6abce41dba15ca2e84cb', 'type' => 'library', 'install_path' => __DIR__ . '/../carbonphp/carbon-doctrine-types', 'aliases' => array(), 'dev_requirement' => \false), 'collizo4sky/persist-admin-notices-dismissal' => array('pretty_version' => '1.4.5', 'version' => '1.4.5.0', 'reference' => '163b868c98cf97ea15b4d7e1305e2d52c9242e7e', 'type' => 'library', 'install_path' => __DIR__ . '/../collizo4sky/persist-admin-notices-dismissal', 'aliases' => array(), 'dev_requirement' => \false), 'league/csv' => array('pretty_version' => '9.8.0', 'version' => '9.8.0.0', 'reference' => '9d2e0265c5d90f5dd601bc65ff717e05cec19b47', 'type' => 'library', 'install_path' => __DIR__ . '/../league/csv', 'aliases' => array(), 'dev_requirement' => \false), 'nesbot/carbon' => array('pretty_version' => '2.73.0', 'version' => '2.73.0.0', 'reference' => '9228ce90e1035ff2f0db84b40ec2e023ed802075', 'type' => 'library', 'install_path' => __DIR__ . '/../nesbot/carbon', 'aliases' => array(), 'dev_requirement' => \false), 'pelago/emogrifier' => array('pretty_version' => 'v6.0.0', 'version' => '6.0.0.0', 'reference' => 'aa72d5407efac118f3896bcb995a2cba793df0ae', 'type' => 'library', 'install_path' => __DIR__ . '/../pelago/emogrifier', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock' => array('pretty_version' => '1.0.0', 'version' => '1.0.0.0', 'reference' => 'e41a24703d4560fd0acb709162f73b8adfc3aa0d', 'type' => 'library', 'install_path' => __DIR__ . '/../psr/clock', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '1.0')), 'sabberworm/php-css-parser' => array('pretty_version' => 'v8.9.0', 'version' => '8.9.0.0', 'reference' => 'd8e916507b88e389e26d4ab03c904a082aa66bb9', 'type' => 'library', 'install_path' => __DIR__ . '/../sabberworm/php-css-parser', 'aliases' => array(), 'dev_requirement' => \false), 'sniccowp/php-scoper-wordpress-excludes' => array('pretty_version' => '6.8.1', 'version' => '6.8.1.0', 'reference' => 'c2c18f89a9aa2d7ef1998d233b9ed00d0deff5dd', 'type' => 'library', 'install_path' => __DIR__ . '/../sniccowp/php-scoper-wordpress-excludes', 'aliases' => array(), 'dev_requirement' => \true), 'stripe/stripe-php' => array('pretty_version' => 'v16.6.0', 'version' => '16.6.0.0', 'reference' => 'd6de0a536f00b5c5c74f36b8f4d0d93b035499ff', 'type' => 'library', 'install_path' => __DIR__ . '/../stripe/stripe-php', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/css-selector' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '4f7f3c35fba88146b56d0025d20ace3f3901f097', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/css-selector', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/deprecation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '605389f2a7e5625f273b53960dc46aeaf9c62918', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/deprecation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-mbstring' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '6d857f4d76bd4b343eac26d6b539585d2bc56493', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-mbstring', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-php80' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '0cc9dd0f17f61d8131e7df6b84bd344899fe2608', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-php80', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '98f26acc99341ca4bab345fb14d7b1d7cb825bed', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '450d4172653f38818657022252f9d81be89ee9a8', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '2.3'))));
+diff --git a/trunk/wp-user-avatar.php b/trunk/wp-user-avatar.php
+--- a/trunk/wp-user-avatar.php
++++ b/trunk/wp-user-avatar.php
+@@ -3,7 +3,7 @@
+  * Plugin Name: ProfilePress
+  * Plugin URI: https://profilepress.com
+  * Description: The modern WordPress membership and user profile plugin.
+- * Version: 4.16.4
++ * Version: 4.16.5
+  * Author: ProfilePress Membership Team
+  * Author URI: https://profilepress.com
+  * Text Domain: wp-user-avatar
+@@ -13,7 +13,7 @@
+ defined('ABSPATH') or die("No script kiddies please!");
+ 
+ define('PROFILEPRESS_SYSTEM_FILE_PATH', __FILE__);
+-define('PPRESS_VERSION_NUMBER', '4.16.4');
++define('PPRESS_VERSION_NUMBER', '4.16.5');
+ 
+ if ( ! defined('PPRESS_STRIPE_API_VERSION')) {
+     define('PPRESS_STRIPE_API_VERSION', '2024-06-20');
+
+===== trunk/assets/js/stripe/stripe.js:53-59 =====
+                };
+
+            // only include address to billing details if the billing address fields are in the checkout form
+            if (country) {
+                val.address = {
+                    line1: _this.fieldValueOrEmpty($('#stripe_ppress_billing_address').val()),
+                    line2: '',
+
+===== trunk/assets/js/stripe/stripe.js:84-108 =====
+        };
+
+        this.getPaymentOptions = function () {
+            var obj = {
+                layout: {type: 'tabs'},
+                fields: {
+                    billingDetails: ppress_stripe_vars.hideBillingFields === 'true' ? 'never' : 'auto'
+                },
+                terms: {
+                    card: 'never'
+                }
+            };
+
+            // [Fix] Passing "never" for fields.billingDetails in combination with defaultValues.billingDetails is not recommended.
+            // Instead pass billing_details when creating the payment method or confirming the payment.
+            if (obj.fields.billingDetails === 'auto') {
+                obj.defaultValues = {
+                    billingDetails: _this.getBillingDetails()
+                };
+            }
+
+            return obj;
+        };
+
+        this.mountPaymentElement = function (response) {
+
+===== trunk/src/Admin/UserRolesEdit.php:1-140 =====
+<?php
+
+namespace ProfilePress\Core\Admin;
+
+use WP_User;
+
+class UserRolesEdit
+{
+    public function __construct()
+    {
+        add_action('show_user_profile', [$this, 'display_secondary_user_roles_field'], -1);
+        add_action('edit_user_profile', [$this, 'display_secondary_user_roles_field'], -1);
+
+
+        add_action('admin_footer', [$this, 'scripts'], 99);
+        add_action('admin_head', [$this, 'styles']);
+
+        // Must use `profile_update` to change role. Otherwise, WP will wipe it out.
+        add_action('profile_update', [$this, 'update_roles'], 99, 2);
+    }
+
+    public function display_secondary_user_roles_field($user)
+    {
+        if (current_user_can('promote_users') && current_user_can('edit_user', $user->ID)) :
+
+            $editable_roles = get_editable_roles();
+            // Compare user role against currently editable roles.
+            $user_roles = array_intersect(array_values($user->roles), array_keys($editable_roles));
+
+            wp_nonce_field('ppress_new_user_roles', 'ppress_new_user_roles_nonce');
+            ?>
+            <h2><?php esc_html_e('Roles', 'wp-user-avatar'); ?></h2>
+            <table class="form-table">
+                <tbody>
+                <tr>
+                    <th><?php esc_html_e('Select User Roles', 'wp-user-avatar'); ?></th>
+                    <td>
+                        <div class="wp-tab-panel">
+                            <ul>
+                                <?php foreach ($editable_roles as $role => $details): ?>
+                                    <li>
+                                        <label>
+                                            <input type="checkbox" name="ppress_user_roles[]" value="<?php echo esc_attr($role); ?>" <?php echo in_array($role, $user_roles) ? 'checked="checked"' : ''; ?>>
+                                            <?php echo translate_user_role($details['name']); ?>
+                                        </label>
+                                    </li>
+                                <?php endforeach; ?>
+                            </ul>
+                        </div>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+        <?php endif;
+    }
+
+    /**
+     * @param int $user_id
+     * @param WP_User $old_user_data
+     *
+     * @return void
+     */
+    public function update_roles($user_id, $old_user_data)
+    {
+        // Early return if user lacks permissions
+        if ( ! current_user_can('promote_users') || ! current_user_can('edit_user', $user_id)) return;
+
+        if (empty($_POST['ppress_new_user_roles_nonce']) || ! wp_verify_nonce($_POST['ppress_new_user_roles_nonce'], 'ppress_new_user_roles')) return;
+
+        // Cache editable roles and extract just the role names for efficiency
+        $editable_roles = array_keys(get_editable_roles());
+
+        // Get current user roles
+        $current_roles = (array)$old_user_data->roles;
+
+        // Get and sanitize new roles, defaulting to empty array
+        $new_roles = isset($_POST['ppress_user_roles']) ? array_map('sanitize_text_field', (array)$_POST['ppress_user_roles']) : [];
+
+        // Filter new roles to only include editable ones
+        $new_roles = array_intersect($new_roles, $editable_roles);
+
+        // Calculate roles to add and remove
+        $roles_to_add    = array_diff($new_roles, $current_roles);
+        $roles_to_remove = array_intersect(array_diff($current_roles, $new_roles), $editable_roles);
+
+        // Add new roles
+        foreach ($roles_to_add as $role) {
+            $old_user_data->add_role($role);
+        }
+
+        // Remove old roles
+        foreach ($roles_to_remove as $role) {
+            $old_user_data->remove_role($role);
+        }
+
+        do_action('ppress_user_roles_updated', $user_id, $roles_to_add, $roles_to_remove);
+    }
+
+    public function scripts()
+    {
+        if ( ! $this->is_profile_page()) return;
+        ?>
+        <script type="text/javascript">
+            document.addEventListener('DOMContentLoaded', () => {
+                document.querySelectorAll('.user-role-wrap').forEach(function (el) {
+                    return el.remove();
+                });
+            });
+        </script>
+        <?php
+    }
+
+    public function styles()
+    {
+        if ( ! $this->is_profile_page()) return;
+        ?>
+        <style>.user-role-wrap {
+                display: none !important;
+            }</style>
+        <?php
+    }
+
+    private function is_profile_page()
+    {
+        global $pagenow;
+
+        return in_array($pagenow, ['profile.php', 'user-edit.php']);
+    }
+
+    public static function get_instance()
+    {
+        static $instance = null;
+
+        if (is_null($instance)) {
+            $instance = new self();
+        }
+
+        return $instance;
+    }
+}
+
+===== trunk/src/Base.php:21-27 =====
+use ProfilePress\Core\Admin\SettingsPages\Membership\PlansPage\SettingsPage as PlansSettingsPage;
+use ProfilePress\Core\Admin\SettingsPages\Membership\SubscriptionsPage\SettingsPage as SubscriptionsPageSettingsPage;
+use ProfilePress\Core\Admin\SettingsPages\ToolsSettingsPage;
+use ProfilePress\Core\Admin\UserRolesEdit;
+use ProfilePress\Core\Classes\BlockRegistrations;
+use ProfilePress\Core\Classes\DisableConcurrentLogins;
+use ProfilePress\Core\Classes\GlobalSiteAccess;
+
+===== trunk/src/Base.php:109-124 =====
+class Base extends DBTables
+{
+    // core contact info fields
+    const cif_facebook = 'facebook';
+    const cif_twitter = 'twitter';
+    const cif_linkedin = 'linkedin';
+    const cif_youtube = 'youtube';
+    const cif_vk = 'vk';
+    const cif_instagram = 'instagram';
+    const cif_github = 'github';
+    const cif_pinterest = 'pinterest';
+    const cif_bluesky = 'bluesky';
+    const cif_threads = 'threads';
+
+    public function __construct()
+    {
+
+===== trunk/src/Base.php:235-241 =====
+        Admin\SettingsPages\Membership\TaxSettings\SettingsPage::get_instance();
+
+        ProfileCustomFields::get_instance();
+        UserRolesEdit::get_instance();
+        EmailSettingsPage::get_instance();
+        ToolsSettingsPage::get_instance();
+
+
+===== trunk/src/Classes/BlockRegistrations.php:6-15 =====
+{
+    public static function init()
+    {
+        add_filter('ppress_registration_validation', [__CLASS__, 'do_action'], 999999, 3);
+        add_filter('ppress_checkout_registration_validation', function ($error_bucket, $user_data) {
+            return self::do_action($error_bucket, 0, $user_data);
+        }, 999999, 2);
+    }
+
+    /**
+
+===== trunk/src/Classes/BlockRegistrations.php:58-64 =====
+                );
+
+
+                if ( ! empty($allowed_email_addresses)) {
+
+                    if ( ! self::is_email_matches($user_email, $allowed_email_addresses)) {
+                        $reg_errors->add('blocked_email_address', $blocked_error_message);
+
+===== trunk/src/Classes/BlockRegistrations.php:70-76 =====
+
+                $allowed_email_addresses = array_map('trim', explode("\n", $allowed_email_addresses_list));
+
+                if ( ! empty($allowed_email_addresses)) {
+
+                    if (self::is_email_matches($user_email, $allowed_email_addresses)) {
+                        return $reg_errors;
+
+===== trunk/src/Classes/BlockRegistrations.php:82-88 =====
+
+                $blocked_email_addresses = array_map('trim', explode("\n", $blocked_email_addresses_list));
+
+                if ( ! empty($blocked_email_addresses)) {
+
+                    if (self::is_email_matches($user_email, $blocked_email_addresses)) {
+                        $reg_errors->add('blocked_email_address', $blocked_error_message);
+
+===== trunk/src/Classes/RegistrationAuth.php:128-134 =====
+                }
+
+                // sanitize_textarea_field is used to preserve any line breaks
+                $segregated_userdata[$key] = strip_shortcodes(sanitize_textarea_field($value));
+            }
+        }
+
+
+===== trunk/src/ShortcodeParser/Builder/FieldsShortcodeCallback.php:87-93 =====
+            return sanitize_text_field($field['label_name']);
+        }
+
+        return ucfirst(str_replace(['ppress_', '_'], ['', ' '], $key));
+    }
+
+    public static function sanitize_field_attributes($atts)
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:18-40 =====
+    public function __construct($user)
+    {
+        self::$user_data = $user;
+
+        add_shortcode('profile-username', array($this, 'profile_username'));
+
+        add_shortcode('profile-email', array($this, 'profile_email'));
+
+        add_shortcode('profile-website', array($this, 'profile_website'));
+
+        add_shortcode('profile-nickname', array($this, 'profile_nickname'));
+
+        add_shortcode('profile-display-name', array($this, 'profile_display_name'));
+
+        add_shortcode('profile-first-name', array($this, 'profile_first_name'));
+
+        add_shortcode('profile-last-name', array($this, 'profile_last_name'));
+
+        add_shortcode('profile-bio', array($this, 'profile_bio'));
+
+        add_shortcode('profile-cpf', array($this, 'profile_custom_profile_field'));
+        add_shortcode('profile-file', array($this, 'profile_user_uploaded_file'));
+
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:286-310 =====
+    public function profile_display_name($atts = false)
+    {
+        $display_name = self::$user_data->display_name;
+
+        if ( ! empty($atts['format']) && ! empty(self::$user_data->first_name) && ! empty(self::$user_data->last_name)) {
+
+            switch ($atts['format']) {
+                case 'first_last_names':
+                    $display_name = self::$user_data->first_name . ' ' . self::$user_data->last_name;
+                    break;
+                case 'last_first_names':
+                    $display_name = self::$user_data->last_name . ' ' . self::$user_data->first_name;
+                    break;
+                case 'first_name_initial_l':
+                    $display_name = self::$user_data->first_name . ' ' . self::$user_data->last_name[0];
+                    break;
+                case 'f_initial_last_name':
+                    $display_name = self::$user_data->first_name[0] . ' ' . self::$user_data->last_name;
+                    break;
+            }
+        }
+
+        return apply_filters('ppress_profile_display_name', $display_name, self::$user_data);
+    }
+
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:315-321 =====
+     */
+    public function profile_first_name()
+    {
+        return apply_filters('ppress_profile_first_name', ucwords(strip_shortcodes(self::$user_data->first_name)), self::$user_data);
+    }
+
+
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:326-332 =====
+     */
+    public function profile_last_name()
+    {
+        return apply_filters('ppress_profile_last_name', ucwords(strip_shortcodes(self::$user_data->last_name)), self::$user_data);
+    }
+
+    /**
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:336-342 =====
+     */
+    public function profile_bio()
+    {
+        return apply_filters('ppress_profile_bio', make_clickable(wpautop(wp_kses_post(html_entity_decode(strip_shortcodes(self::$user_data->description))))), self::$user_data);
+    }
+
+    /**
+
+===== trunk/src/ShortcodeParser/Builder/FrontendProfileBuilder.php:382-388 =====
+            $data = esc_attr($atts['default']);
+        }
+
+        return apply_filters('ppress_profile_cpf', strip_shortcodes($data), self::$user_data);
+    }
+
+    public static function get_user_uploaded_file($user_id, $field_key, $is_raw = false)
+
+===== trunk/src/ShortcodeParser/MemberDirectoryTag.php:85-99 =====
+    public static function directory_structure(int $id): string
+    {
+        if (FR::is_drag_drop($id, FR::MEMBERS_DIRECTORY_TYPE)) {
+            $form_instance = FR::dnd_class_instance($id, FR::MEMBERS_DIRECTORY_TYPE);
+            if ( ! $form_instance) return esc_html__('Member directory class not found. Please check it actually exist in ProfilePress.', 'wp-user-avatar');
+            $structure = $form_instance->form_structure();
+        } else {
+            $structure = FR::get_form_meta($id, FR::MEMBERS_DIRECTORY_TYPE, FR::FORM_STRUCTURE);
+
+            // replace [ and ] in shortcodes to { and } so they don't get parsed yet inside [user-loop] ... [/user-loop]
+            $structure = self::convert_shortcode_brackets($structure);
+        }
+
+        return do_shortcode($structure);
+    }
+
+===== trunk/src/Themes/DragDrop/AbstractMemberDirectoryTheme.php:34-92 =====
+    public function form_structure()
+    {
+        $wp_user_query = $this->wp_user_query();
+
+        $total_users_found = $wp_user_query['total_users_found'];
+
+        $query_params = $this->search_filter_query_params();
+
+        ob_start();
+
+        printf('[pp-form-wrapper class="%s"]', $this->form_wrapper_class());
+
+        $this->search_filter_sort_structure();
+
+        if ( ! $this->is_result_after_search_enabled() || (isset($query_params['ppmd-search']) && $query_params['ppmd-search'] == $this->form_id)) {
+
+            if (0 === $total_users_found) { ?>
+
+                <div class="ppressmd-members-total-wrap">
+                    <div class="ppressmd-members-total">
+                        <?= $this->get_no_result_text() ?>
+                    </div>
+                </div>
+
+                <?php
+
+            } else {
+
+                if ( ! empty($query_params[$this->search_query_key()])) { ?>
+
+                    <div class="ppressmd-members-total-wrap">
+                        <div class="ppressmd-members-total">
+
+                            <?= str_replace(
+                                '{total_users}', $total_users_found,
+                                $total_users_found > 1 ? $this->get_results_text() : $this->get_single_result_text()
+                            ) ?>
+                        </div>
+                    </div>
+
+                    <?php
+                }
+            }
+
+            if ($total_users_found > 0) {
+
+                $this->directory_structure();
+
+                $this->display_pagination(
+                    $total_users_found,
+                    $this->get_default_result_number_per_page()
+                );
+            }
+        }
+
+        echo '[/pp-form-wrapper]';
+
+        return ob_get_clean();
+    }
+
+===== trunk/src/Themes/DragDrop/AbstractMemberDirectoryTheme.php:651-656 =====
+     * @return MemberDirectoryListing
+     */
+    protected function directory_listing($user_id = false)
+    {
+        return (new MemberDirectoryListing($this->form_id, $user_id))->defaults($this->default_fields_settings());
+    }
+
+===== trunk/src/Themes/DragDrop/AbstractTheme.php:38-41 =====
+        }
+
+        add_shortcode('pp-form-wrapper', [$this, 'form_wrapper_shortcode']);
+
+
+===== trunk/src/Themes/DragDrop/AbstractTheme.php:266-285 =====
+    public function form_wrapper_shortcode($atts, $content)
+    {
+        $form_id   = $this->form_id;
+        $form_type = $this->form_type;
+
+        $atts = shortcode_atts(['class' => '', 'style' => ''], $atts);
+
+        $classes = ['pp-form-wrapper', "pp-$form_type", "pp-$form_type-$form_id"];
+        if (isset($atts['class']) && ! empty($atts['class'])) {
+            $classes[] = esc_attr($atts['class']);
+        }
+
+        return sprintf(
+            '<div id="%s" class="%s"%s>%s</div>',
+            "pp-$form_type-$form_id",
+            implode(' ', $classes),
+            ! empty($atts['style']) ? ' style="' . esc_attr($atts['style']) . '"' : '',
+            do_shortcode($content)
+        );
+    }
+
+===== trunk/src/Themes/DragDrop/MemberDirectory/DefaultTemplate.php:13-23 =====
+    public static function default_field_listing()
+    {
+        Fields\Init::init();
+        $standard_fields = DragDropBuilder::get_instance()->standard_fields();
+
+        return [
+            $standard_fields['profile-display-name'],
+            $standard_fields['profile-bio'],
+        ];
+    }
+
+
+===== trunk/src/Themes/DragDrop/MemberDirectory/DefaultTemplate.php:135-207 =====
+    public function directory_structure()
+    {
+        global $ppress_frontend_profile_user_obj;
+
+        $wp_user_query = $this->wp_user_query();
+
+        $profile_picture_enabled = $this->get_meta('ppress_md_default_profile_picture') == 'true';
+
+        $cover_image_enabled = $this->get_meta('ppress_md_default_cover_image') == 'true';
+
+        $social_icons_enabled = $this->get_meta('ppress_md_default_social_icons') == 'true';
+
+        ?>
+        <div class="ppmd-members-wrap<?= ! $profile_picture_enabled ? ' ppmd-no-photo' : ''; ?><?= ! $cover_image_enabled ? ' ppmd-no-cover' : ''; ?>">
+
+            <div class="ppmd-member-gutter"></div>
+
+            <?php
+            /** @var \WP_User $user */
+            foreach ($wp_user_query['users'] as $user) :
+
+                $ppress_frontend_profile_user_obj = $user;
+
+                new FrontendProfileBuilder($user);
+
+                $profile_url = ppress_get_frontend_profile_url($user->ID);
+
+                $cover_image = ppress_get_cover_image_url($user->ID);
+                // important we parse immediately because FrontendProfileBuilder resets for every user.
+                $display_name = do_shortcode('[profile-display-name]', true);
+
+                $social_profile_icons = $this->social_profile_icons();
+                ?>
+
+                <div class="ppmd-member-wrap">
+                    <?php if ($cover_image_enabled) : ?>
+                        <div class="ppmd-member-cover">
+                            <div class="ppress-md-member-cover-e">
+                                <a href="<?= esc_url($profile_url) ?>">
+                                    <?php if ( ! empty($cover_image)) : ?>
+                                        <?= sprintf('<img src="%s" alt="%s">', $cover_image, esc_attr($display_name)); ?>
+                                    <?php endif; ?>
+                                </a>
+                            </div>
+                        </div>
+                    <?php endif; ?>
+
+                    <?php if ($profile_picture_enabled) : ?>
+                        <div class="ppmd-member-photo">
+                            <a href="<?= esc_url($profile_url) ?>">
+                                [pp-user-avatar user="<?= $user->ID ?>" size=40 original=true]
+                            </a>
+                        </div>
+                    <?php endif; ?>
+
+                    <div class="ppmd-member-card">
+                        <?php echo $this->directory_listing($user->ID)->forge()->output(); ?>
+
+                        <?php if ($social_icons_enabled === true && $social_profile_icons !== false) : ?>
+                            <div class="ppress-md-member-meta-main">
+                                <div class="ppress-md-member-meta">
+                                    <div class="ppress-md-member-connect">
+                                        <?php echo $social_profile_icons ?>
+                                    </div>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+        </div>
+        <?php
+    }
+
+===== trunk/src/Themes/DragDrop/MemberDirectoryListing.php:33-154 =====
+    public function forge(): MemberDirectoryListing
+    {
+        $output = '';
+
+        foreach ($this->field_settings as $field_setting) {
+
+            $field_type = $raw_field_type = $field_setting['fieldType'];
+
+            if (isset($this->defaults, $this->defaults[$field_type])) {
+                $field_setting = wp_parse_args($field_setting, $this->defaults[$field_type]);
+            }
+
+            $field_title = $field_setting['label'] ?? '';
+
+            if ($field_type == 'profile-cpf') {
+
+                $field_key = '';
+
+                if ( ! empty($field_setting['field_key']) && ! empty($field_setting['label'])) {
+
+                    $field_key = $field_setting['field_key'];
+
+                } elseif ( ! empty($field_setting['custom_field'])) {
+
+                    $field_key = $field_setting['custom_field'];
+
+                    $custom_field_title = PROFILEPRESS_sql::get_field_label($field_key);
+
+                    if ( ! $custom_field_title) {
+                        $custom_field_title = PROFILEPRESS_sql::get_contact_info_field_label($field_key);
+                    }
+
+                    if ( ! empty($custom_field_title)) $field_title = $custom_field_title;
+                }
+
+                $field_type = $field_type . ' key="' . $field_key . '"';
+            }
+
+            if ($field_type == 'profile-display-name') {
+
+                if ( ! empty($field_setting['format'])) {
+
+                    $format = $field_setting['format'];
+
+                    $field_type = $field_type . ' format="' . $format . '"';
+                }
+            }
+
+            if ($field_type == 'pp-custom-html') {
+
+                if ( ! empty($field_setting['custom_html'])) {
+
+                    $field_type = $field_type . ' custom_html="' . base64_encode($field_setting['custom_html']) . '"';
+                }
+            }
+
+            // it's important the shortcode is parsed because FrontendProfileBuilder class is instantiated for each user iteration
+            $parsed_shortcode = do_shortcode('[' . $field_type . ']', true);
+
+            if ( ! empty($parsed_shortcode)) {
+
+                if ( ! empty($field_key) && $raw_field_type == 'profile-cpf') {
+                    if (in_array($field_key, array_keys(ppress_social_network_fields()))) {
+                        $parsed_shortcode = sprintf('<a href="%s">%s</a>', $parsed_shortcode, ppress_var(ppress_social_network_fields(), $field_key));
+                    }
+
+                    $custom_field_type = PROFILEPRESS_sql::get_field_type($field_key);
+
+                    if ($field_key == CheckoutFields::BILLING_COUNTRY || $custom_field_type == 'country') {
+                        $parsed_shortcode = ppress_get_country_title($parsed_shortcode);
+                    }
+
+                    if ($field_key == CheckoutFields::BILLING_STATE) {
+                        $db_country       = get_user_meta($this->user_id, CheckoutFields::BILLING_COUNTRY, true);
+                        $parsed_shortcode = ppress_get_country_state_title($parsed_shortcode, $db_country);
+                    }
+
+                    $parsed_shortcode = apply_filters(' ppress_md_profile_cpf', $parsed_shortcode, $field_key, $custom_field_type, $this->user_id);
+                }
+
+                if ($raw_field_type == 'profile-display-name') {
+
+                    $parsed_shortcode = sprintf(
+                        '<a href="%s">%s</a>',
+                        ppress_get_frontend_profile_url($this->user_id),
+                        $parsed_shortcode
+                    );
+                }
+
+                if ($raw_field_type == 'profile-bio') {
+                    $bio = get_user_meta($this->user_id, 'description', true);
+
+                    $parsed_shortcode = apply_filters('ppress_md_profile_bio', $bio, $this->user_id);
+                }
+
+                if ($raw_field_type == 'profile-website') {
+
+                    $parsed_shortcode = sprintf(
+                        '<a href="%s">%s</a>',
+                        $parsed_shortcode,
+                        ! empty($field_title) ? wp_kses_post($field_title) : esc_html__('Website', 'wp-user-avatar')
+                    );
+                    $parsed_shortcode = make_clickable($parsed_shortcode);
+                    $parsed_shortcode = apply_filters('ppress_md_profile_website', $parsed_shortcode, $this->user_id);
+                }
+
+                $output .= sprintf('<div class="ppress-md-profile-item-wrap %s">', $raw_field_type);
+
+                if ( ! empty($field_title) && $raw_field_type != 'profile-website') {
+                    $output .= sprintf('<span class="ppress-md-profile-item-title">%s:</span> ', wp_kses_post($field_title));
+                }
+
+                $output .= sprintf('%s', $parsed_shortcode);
+
+                $output .= '</div>';
+            }
+        }
+
+        $this->output = $output;
+
+        return $this;
+    }
+
+===== trunk/third-party/vendor/composer/installed.php:2-5 =====
+
+namespace ProfilePressVendor;
+
+return array('root' => array('name' => '__root__', 'pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a4e0ae0f4e087c37569ec3f27a551353ed8c0bcd', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev' => \true), 'versions' => array('__root__' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => 'a4e0ae0f4e087c37569ec3f27a551353ed8c0bcd', 'type' => 'library', 'install_path' => __DIR__ . '/../../', 'aliases' => array(), 'dev_requirement' => \false), 'barryvdh/composer-cleanup-plugin' => array('pretty_version' => 'dev-master', 'version' => 'dev-master', 'reference' => '80cceff45bfb85a0f49236537b1f1c928a1ee820', 'type' => 'composer-plugin', 'install_path' => __DIR__ . '/../barryvdh/composer-cleanup-plugin', 'aliases' => array(0 => '0.1.x-dev'), 'dev_requirement' => \false), 'brick/math' => array('pretty_version' => '0.9.3', 'version' => '0.9.3.0', 'reference' => 'ca57d18f028f84f777b2168cd1911b0dee2343ae', 'type' => 'library', 'install_path' => __DIR__ . '/../brick/math', 'aliases' => array(), 'dev_requirement' => \false), 'carbonphp/carbon-doctrine-types' => array('pretty_version' => '2.1.0', 'version' => '2.1.0.0', 'reference' => '99f76ffa36cce3b70a4a6abce41dba15ca2e84cb', 'type' => 'library', 'install_path' => __DIR__ . '/../carbonphp/carbon-doctrine-types', 'aliases' => array(), 'dev_requirement' => \false), 'collizo4sky/persist-admin-notices-dismissal' => array('pretty_version' => '1.4.5', 'version' => '1.4.5.0', 'reference' => '163b868c98cf97ea15b4d7e1305e2d52c9242e7e', 'type' => 'library', 'install_path' => __DIR__ . '/../collizo4sky/persist-admin-notices-dismissal', 'aliases' => array(), 'dev_requirement' => \false), 'league/csv' => array('pretty_version' => '9.8.0', 'version' => '9.8.0.0', 'reference' => '9d2e0265c5d90f5dd601bc65ff717e05cec19b47', 'type' => 'library', 'install_path' => __DIR__ . '/../league/csv', 'aliases' => array(), 'dev_requirement' => \false), 'nesbot/carbon' => array('pretty_version' => '2.73.0', 'version' => '2.73.0.0', 'reference' => '9228ce90e1035ff2f0db84b40ec2e023ed802075', 'type' => 'library', 'install_path' => __DIR__ . '/../nesbot/carbon', 'aliases' => array(), 'dev_requirement' => \false), 'pelago/emogrifier' => array('pretty_version' => 'v6.0.0', 'version' => '6.0.0.0', 'reference' => 'aa72d5407efac118f3896bcb995a2cba793df0ae', 'type' => 'library', 'install_path' => __DIR__ . '/../pelago/emogrifier', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock' => array('pretty_version' => '1.0.0', 'version' => '1.0.0.0', 'reference' => 'e41a24703d4560fd0acb709162f73b8adfc3aa0d', 'type' => 'library', 'install_path' => __DIR__ . '/../psr/clock', 'aliases' => array(), 'dev_requirement' => \false), 'psr/clock-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '1.0')), 'sabberworm/php-css-parser' => array('pretty_version' => 'v8.9.0', 'version' => '8.9.0.0', 'reference' => 'd8e916507b88e389e26d4ab03c904a082aa66bb9', 'type' => 'library', 'install_path' => __DIR__ . '/../sabberworm/php-css-parser', 'aliases' => array(), 'dev_requirement' => \false), 'sniccowp/php-scoper-wordpress-excludes' => array('pretty_version' => '6.8.1', 'version' => '6.8.1.0', 'reference' => 'c2c18f89a9aa2d7ef1998d233b9ed00d0deff5dd', 'type' => 'library', 'install_path' => __DIR__ . '/../sniccowp/php-scoper-wordpress-excludes', 'aliases' => array(), 'dev_requirement' => \true), 'stripe/stripe-php' => array('pretty_version' => 'v16.6.0', 'version' => '16.6.0.0', 'reference' => 'd6de0a536f00b5c5c74f36b8f4d0d93b035499ff', 'type' => 'library', 'install_path' => __DIR__ . '/../stripe/stripe-php', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/css-selector' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '4f7f3c35fba88146b56d0025d20ace3f3901f097', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/css-selector', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/deprecation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '605389f2a7e5625f273b53960dc46aeaf9c62918', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/deprecation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-mbstring' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '6d857f4d76bd4b343eac26d6b539585d2bc56493', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-mbstring', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/polyfill-php80' => array('pretty_version' => 'v1.32.0', 'version' => '1.32.0.0', 'reference' => '0cc9dd0f17f61d8131e7df6b84bd344899fe2608', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/polyfill-php80', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation' => array('pretty_version' => 'v5.4.45', 'version' => '5.4.45.0', 'reference' => '98f26acc99341ca4bab345fb14d7b1d7cb825bed', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-contracts' => array('pretty_version' => 'v2.5.4', 'version' => '2.5.4.0', 'reference' => '450d4172653f38818657022252f9d81be89ee9a8', 'type' => 'library', 'install_path' => __DIR__ . '/../symfony/translation-contracts', 'aliases' => array(), 'dev_requirement' => \false), 'symfony/translation-implementation' => array('dev_requirement' => \false, 'provided' => array(0 => '2.3'))));
+
+===== trunk/wp-user-avatar.php:3-9 =====
+ * Plugin Name: ProfilePress
+ * Plugin URI: https://profilepress.com
+ * Description: The modern WordPress membership and user profile plugin.
+ * Version: 4.16.5
+ * Author: ProfilePress Membership Team
+ * Author URI: https://profilepress.com
+ * Text Domain: wp-user-avatar
+
+===== trunk/wp-user-avatar.php:13-19 =====
+defined('ABSPATH') or die("No script kiddies please!");
+
+define('PROFILEPRESS_SYSTEM_FILE_PATH', __FILE__);
+define('PPRESS_VERSION_NUMBER', '4.16.5');
+
+if ( ! defined('PPRESS_STRIPE_API_VERSION')) {
+    define('PPRESS_STRIPE_API_VERSION', '2024-06-20');

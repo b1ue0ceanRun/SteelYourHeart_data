@@ -1,0 +1,56 @@
+{
+  "id": "GHSA-rg3h-x3jw-7jm5",
+  "summary": "The first patch only added the table_prefix allow-list to SQLiteConversationStore. The other conversation backends, the PostgreSQL schema parameter and SQLiteBackend.table_name still put raw input into SQL through f-strings. The second patch adds validate_identifier to base.py and calls it in each of those constructors. It adds an equivalent regex check to SQLiteBackend. Two changes are unrelated to this fix: the MCP inline-exec argument blocking in the second patch and the gateway 'import secrets' line in the first patch.",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/mysql.py, MySQLConversationStore.__init__: no check on table_prefix",
+      "bypass": "A table_prefix such as \"x'; DROP TABLE users; --\" from YAML or dict config (from_yaml/from_dict -> create_stores_from_config) goes straight into sessions_table/messages_table. It then reaches the f-string DDL and DML (CREATE TABLE IF NOT EXISTS {sessions_table}, SELECT, INSERT, DELETE), so the attacker can run arbitrary SQL against MySQL.",
+      "fixed_by": "The second patch's mysql.py calls validate_identifier(table_prefix, \"table_prefix\") in __init__ before the table names are built. That function lives in base.py and accepts only ^[a-zA-Z0-9_]*$."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/postgres.py, PostgresConversationStore.__init__: no check on table_prefix or schema",
+      "bypass": "A malicious table_prefix, or a schema such as 'public; DROP SCHEMA data CASCADE; --', is inserted into f\"{schema}.{table_prefix}sessions\" and into CREATE SCHEMA IF NOT EXISTS {schema}. This allows SQL injection in PostgreSQL DDL and DML.",
+      "fixed_by": "The second patch's postgres.py calls validate_identifier(schema, \"schema\") and validate_identifier(table_prefix, \"table_prefix\") before the identifiers are built."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/async_sqlite.py, AsyncSQLiteConversationStore.__init__: no check on table_prefix",
+      "bypass": "The same UNION or stacked-statement prefix that the first patch blocks in SQLiteConversationStore still works on the async SQLite store. It reaches the f-string queries (list_sessions, create tables, and others), allowing sqlite_master disclosure and data tampering.",
+      "fixed_by": "The second patch's async_sqlite.py calls validate_identifier(table_prefix, \"table_prefix\") in __init__."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/async_mysql.py, AsyncMySQLConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix is stored and later inserted into the async MySQL f-string SQL, allowing SQL injection.",
+      "fixed_by": "The second patch's async_mysql.py calls validate_identifier(table_prefix, \"table_prefix\") in __init__."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/async_postgres.py, AsyncPostgresConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix is inserted into the async PostgreSQL f-string SQL, allowing SQL injection.",
+      "fixed_by": "The second patch's async_postgres.py calls validate_identifier(table_prefix, \"table_prefix\") in __init__."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/turso.py, TursoConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix becomes sessions_table/messages_table and is used in the Turso/LibSQL f-string queries, allowing SQL injection.",
+      "fixed_by": "The second patch's turso.py calls validate_identifier(table_prefix, \"table_prefix\") before the table names are built."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/singlestore.py, SingleStoreConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix is inserted into the SingleStore f-string DDL and DML, allowing SQL injection.",
+      "fixed_by": "The second patch's singlestore.py calls validate_identifier(table_prefix, \"table_prefix\") before the table names are built."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/supabase.py, SupabaseConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix is used in the table names and in the auto-create SQL run through Supabase, allowing SQL injection.",
+      "fixed_by": "The second patch's supabase.py calls validate_identifier(table_prefix, \"table_prefix\") at the start of __init__."
+    },
+    {
+      "check": "src/praisonai/praisonai/persistence/conversation/surrealdb.py, SurrealDBConversationStore.__init__: no check on table_prefix",
+      "bypass": "A malicious table_prefix is inserted into the SurrealQL f-string queries, allowing query injection.",
+      "fixed_by": "The second patch's surrealdb.py calls validate_identifier(table_prefix, \"table_prefix\") before the table names are built."
+    },
+    {
+      "check": "src/praisonai-agents/praisonaiagents/storage/backends.py, SQLiteBackend.__init__: no check on table_name",
+      "bypass": "An attacker-controlled table_name is inserted into the SQLite f-string SQL used for the storage table, allowing SQL identifier injection.",
+      "fixed_by": "The second patch's backends.py requires table_name to be a str matching ^[a-zA-Z0-9_]+$ and raises ValueError otherwise."
+    }
+  ]
+}

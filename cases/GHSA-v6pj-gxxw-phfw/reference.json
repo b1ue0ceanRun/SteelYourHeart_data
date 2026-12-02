@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-v6pj-gxxw-phfw",
+  "summary": "The first patch hardened only utils.escapeId. It removed the shortcut that returned any value already wrapped in backticks unchanged, so every backtick is now doubled. But the permitSetMultiParamEntries SET-expansion code never calls escapeId. It wraps object keys in backticks by hand and writes them unescaped. The second patch adds TextEncoder.escapeId, which doubles backticks, and uses it at all three expansion sites. It also replaces the old `this.escape(...)` value call in utils.escapeParameters with a recursive escapeParameters call. That looks like a correctness fix rather than the security gap. The gaps below are one per expansion site.",
+  "bypass_reasons": [
+    {
+      "check": "lib/cmd/query.js, Query class: the parameter-writing code that expands an object argument into `col`=val pairs when permitSetMultiParamEntries is on. It writes the key as '`' + key + '`' without escaping it.",
+      "bypass": "With permitSetMultiParamEntries enabled, an attacker-controlled object key that contains a backtick is passed to conn.query, e.g. conn.query('UPDATE users SET ? WHERE id = ?', [body, id]) with a key like \"name`=1,`role`='admin',`x\". The backtick closes the hand-built identifier, so the rest of the key is parsed as SQL. That lets the caller assign columns the application never exposed (role, balance, password) or append arbitrary SQL to the UPDATE/INSERT. The escapeId fix from the first patch is never reached on this path.",
+      "fixed_by": "lib/cmd/query.js: out.writeString('`' + key + '`') becomes out.writeString(TextEncoder.escapeId(key)), which doubles every backtick in the key so it stays inside the quoted identifier."
+    },
+    {
+      "check": "lib/cmd/encoder/text-encoder.js, TextEncoder.writeParam: the object-expansion branch used when permitSetMultiParamEntries is on. It writes '`' + key + '`' without escaping it.",
+      "bypass": "Any parameter encoded through TextEncoder.writeParam can carry an object whose key contains a backtick. The encoder emits the key unescaped into the SQL text, so the key breaks out of the identifier and injects SQL, such as extra column assignments or appended clauses. utils.escapeId is not used here.",
+      "fixed_by": "lib/cmd/encoder/text-encoder.js: a new static TextEncoder.escapeId(value) returns '`' + value.replace(/`/g,'``') + '`'. writeParam now calls out.writeString(TextEncoder.escapeId(key))."
+    },
+    {
+      "check": "lib/misc/utils.js, escapeParameters: the object branch used with permitSetMultiParamEntries. It builds out += '`' + key + '`=' without escaping the key.",
+      "bypass": "When values are escaped or interpolated client-side through utils.escapeParameters, an object key containing a backtick ends the identifier early. The rest of the key goes into the produced SQL string as raw SQL, even though utils.escapeId in the same file was fixed.",
+      "fixed_by": "lib/misc/utils.js, escapeParameters: the key is now written as TextEncoder.escapeId(key) + '=', and the value goes through a recursive escapeParameters(opts, info, val) call instead of the broken this.escape call."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-wvpp-8hx9-p66j",
+  "summary": "The first patch only adds value-derived candidates when split_single_char_options is True. With it set to False, the joined short-option token never reaches the guard. The second patch closes this by passing the joined -<key><value> token to the guard as a candidate.",
+  "bypass_reasons": [
+    {
+      "check": "git/cmd.py, Git._option_candidates: the value-derived candidate list is only extended under `if len(key) == 1 and split_single_char_options:`. When split_single_char_options=False, only the key-derived `-<key>` (e.g. `-n`) is passed to Git.check_unsafe_options. The guard never sees the joined token that transform_kwarg actually produces.",
+      "bypass": "The attacker passes a user-controlled kwargs dict with split_single_char_options=False and a single-character key whose value carries an unsafe short option. Example: Repo.clone_from(src, dst, n=\"utouch /tmp/ACE;git-upload-pack\", split_single_char_options=False). _option_candidates returns only ['-n'], which is not on the denylist, so check_unsafe_options passes. transform_kwarg then emits the joined argv token '-nutouch /tmp/ACE;git-upload-pack'. git treats it as the clustered flag -n followed by -u<cmd>, which is --upload-pack=<cmd>, so the attacker's command runs with the default allow_unsafe_options=False. The same applies to every guarded method that builds candidates through _option_candidates: clone/clone_from, fetch/pull/push, ls_remote, iter_commits, blame and archive.",
+      "fixed_by": "git/cmd.py, Git._option_candidates: for single-character keys with split_single_char_options=False, the second patch adds the same joined token that transform_kwarg emits (`-<key><value>` for non-boolean values, `-<key>` for True). check_unsafe_options then parses '-nutouch...' as a short-option cluster. 'n' is in the clusterable set, so it moves on to 'u', which matches the unsafe short option -u, and UnsafeOptionError is raised. The split=True branch keeps the earlier behaviour of adding '-<key>' plus any value tokens that start with '-'."
+    }
+  ]
+}

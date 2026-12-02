@@ -1,0 +1,471 @@
+Determine whether the following code contains an exploitable information disclosure vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== airflow-core/src/airflow/__init__.py:80-81 =====
+if not os.environ.get("_AIRFLOW__AS_LIBRARY", None):
+    settings.initialize()
+
+===== airflow-core/src/airflow/config_templates/config.yml:413-424 =====
+    hide_sensitive_var_conn_fields:
+      description: |
+        Hide sensitive **Variables** or **Connection extra json keys** from UI
+        and task logs when set to ``True``
+
+        .. note::
+
+            Connection passwords are always hidden in logs
+      version_added: 2.1.0
+      type: boolean
+      example: ~
+      default: "True"
+
+===== airflow-core/src/airflow/settings.py:627-652 =====
+def _configure_secrets_masker():
+    """Configure the secrets masker with values from config."""
+    from airflow._shared.secrets_masker import (
+        DEFAULT_SENSITIVE_FIELDS,
+        _secrets_masker as secrets_masker_core,
+    )
+    from airflow.configuration import conf
+
+    min_length_to_mask = conf.getint("logging", "min_length_masked_secret", fallback=5)
+    secret_mask_adapter = conf.getimport("logging", "secret_mask_adapter", fallback=None)
+    sensitive_fields = DEFAULT_SENSITIVE_FIELDS.copy()
+    sensitive_variable_fields = conf.get("core", "sensitive_var_conn_names")
+    if sensitive_variable_fields:
+        sensitive_fields |= frozenset({field.strip() for field in sensitive_variable_fields.split(",")})
+
+    core_masker = secrets_masker_core()
+    core_masker.min_length_to_mask = min_length_to_mask
+    core_masker.sensitive_variables_fields = list(sensitive_fields)
+    core_masker.secret_mask_adapter = secret_mask_adapter
+
+    from airflow.sdk._shared.secrets_masker import _secrets_masker as sdk_secrets_masker
+
+    sdk_masker = sdk_secrets_masker()
+    sdk_masker.min_length_to_mask = min_length_to_mask
+    sdk_masker.sensitive_variables_fields = list(sensitive_fields)
+    sdk_masker.secret_mask_adapter = secret_mask_adapter
+
+===== airflow-core/src/airflow/settings.py:723-738 =====
+def initialize():
+    """Initialize Airflow with all the settings from this file."""
+    configure_vars()
+    prepare_syspath_for_config_and_plugins()
+    policy_mgr = get_policy_plugin_manager()
+    # Load policy plugins _before_ importing airflow_local_settings, as Pluggy uses LIFO and we want anything
+    # in airflow_local_settings to take precendec
+    load_policy_plugins(policy_mgr)
+    import_local_settings()
+    configure_logging()
+
+    configure_adapters()
+    # The webservers import this file from models.py with the default settings.
+
+    # Configure secrets masker before masking secrets
+    _configure_secrets_masker()
+
+===== airflow-core/src/airflow/settings.py:797-797 =====
+HIDE_SENSITIVE_VAR_CONN_FIELDS = conf.getboolean("core", "hide_sensitive_var_conn_fields")
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:51-106 =====
+DEFAULT_SENSITIVE_FIELDS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "passphrase",
+        "passwd",
+        "password",
+        "private_key",
+        "secret",
+        "token",
+        "keyfile_dict",
+        "service_account",
+    }
+)
+"""Names of fields (Connection extra, Variable key name etc.) that are deemed sensitive"""
+
+SECRETS_TO_SKIP_MASKING = {"airflow"}
+"""Common terms that should be excluded from masking in both production and tests"""
+
+
+def should_hide_value_for_key(name):
+    """
+    Return if the value for this given name should be hidden.
+
+    Name might be a Variable name, or key in conn.extra_dejson, for example.
+    """
+    return _secrets_masker().should_hide_value_for_key(name)
+
+
+def mask_secret(secret: JsonValue, name: str | None = None) -> None:
+    """
+    Mask a secret from appearing in the logs.
+
+    If ``name`` is provided, then it will only be masked if the name matches one of the configured "sensitive"
+    names.
+
+    If ``secret`` is a dict or a iterable (excluding str) then it will be recursively walked and keys with
+    sensitive names will be hidden.
+
+    If the secret value is too short (by default 5 characters or fewer, configurable via the
+    :ref:`[logging] min_length_masked_secret <config:logging__min_length_masked_secret>` setting) it will not
+    be masked
+    """
+    if not secret:
+        return
+
+    _secrets_masker().add_mask(secret, name)
+
+
+def redact(
+    value: Redactable, name: str | None = None, max_depth: int | None = None, replacement: str = "***"
+) -> Redacted:
+    """Redact any secrets found in ``value`` with the given replacement."""
+    return _secrets_masker().redact(value, name, max_depth, replacement=replacement)
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:130-140 =====
+@cache
+def _secrets_masker() -> SecretsMasker:
+    """
+    Get or create the module-level secrets masker instance.
+
+    This function implements a module level singleton pattern within this specific
+    module. Note that different import paths (e.g., airflow._shared vs
+    airflow.sdk._shared) will have separate global variables and thus separate
+    masker instances.
+    """
+    return SecretsMasker()
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:156-177 =====
+def _is_v1_env_var(v: Any) -> TypeGuard[_V1EnvVarLike]:
+    """Check if object is V1EnvVar, avoiding unnecessary imports."""
+    # Quick check: if k8s not imported, can't be a V1EnvVar instance
+    if "kubernetes.client" not in sys.modules:
+        return False
+
+    # K8s is loaded, safe to get/cache the type
+    v1_type = _get_v1_env_var_type_cached()
+    return isinstance(v, v1_type)
+
+
+@cache
+def _get_v1_env_var_type_cached() -> type:
+    """Get V1EnvVar type (cached, only called when k8s is already loaded)."""
+    try:
+        from kubernetes.client import V1EnvVar
+
+        return V1EnvVar
+    except ImportError:
+        # Shouldn't happen since we check sys.modules first
+        return type("V1EnvVar", (), {})
+
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:179-196 =====
+class SecretsMasker(logging.Filter):
+    """Redact secrets from logs."""
+
+    replacer: Pattern | None = None
+    patterns: set[str]
+
+    ALREADY_FILTERED_FLAG = "__SecretsMasker_filtered"
+    MAX_RECURSION_DEPTH = 5
+    _has_warned_short_secret = False
+    mask_secrets_in_logs = False
+
+    min_length_to_mask = 5
+    secret_mask_adapter = None
+
+    def __init__(self):
+        super().__init__()
+        self.patterns = set()
+        self.sensitive_variables_fields = []
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:289-313 =====
+    def _redact_all(
+        self,
+        item: Redactable,
+        depth: int,
+        max_depth: int = MAX_RECURSION_DEPTH,
+        *,
+        replacement: str = "***",
+    ) -> Redacted:
+        if depth > max_depth or isinstance(item, str):
+            return replacement
+        if isinstance(item, dict):
+            return {
+                dict_key: self._redact_all(subval, depth + 1, max_depth, replacement=replacement)
+                for dict_key, subval in item.items()
+            }
+        if isinstance(item, (tuple, set)):
+            # Turn set in to tuple!
+            return tuple(
+                self._redact_all(subval, depth + 1, max_depth, replacement=replacement) for subval in item
+            )
+        if isinstance(item, list):
+            return list(
+                self._redact_all(subval, depth + 1, max_depth, replacement=replacement) for subval in item
+            )
+        return item
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:315-383 =====
+    def _redact(
+        self, item: Redactable, name: str | None, depth: int, max_depth: int, replacement: str = "***"
+    ) -> Redacted:
+        # Avoid spending too much effort on redacting on deeply nested
+        # structures. This also avoid infinite recursion if a structure has
+        # reference to self.
+        if depth > max_depth:
+            return item
+        try:
+            if name and self.should_hide_value_for_key(name):
+                return self._redact_all(item, depth, max_depth, replacement=replacement)
+            if isinstance(item, dict):
+                to_return = {
+                    dict_key: self._redact(
+                        subval, name=dict_key, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for dict_key, subval in item.items()
+                }
+                return to_return
+            if isinstance(item, Enum):
+                return self._redact(
+                    item=item.value, name=name, depth=depth, max_depth=max_depth, replacement=replacement
+                )
+            if _is_v1_env_var(item):
+                tmp = item.to_dict()
+                if self.should_hide_value_for_key(tmp.get("name", "")) and "value" in tmp:
+                    tmp["value"] = replacement
+                else:
+                    return self._redact(
+                        item=tmp, name=name, depth=depth, max_depth=max_depth, replacement=replacement
+                    )
+                return tmp
+            if isinstance(item, str):
+                if self.replacer:
+                    # We can't replace specific values, but the key-based redacting
+                    # can still happen, so we can't short-circuit, we need to walk
+                    # the structure.
+                    return self.replacer.sub(replacement, str(item))
+                return item
+            if isinstance(item, (tuple, set)):
+                # Turn set in to tuple!
+                return tuple(
+                    self._redact(
+                        subval, name=None, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for subval in item
+                )
+            if isinstance(item, list):
+                return [
+                    self._redact(
+                        subval, name=None, depth=(depth + 1), max_depth=max_depth, replacement=replacement
+                    )
+                    for subval in item
+                ]
+            return item
+        # I think this should never happen, but it does not hurt to leave it just in case
+        # Well. It happened (see https://github.com/apache/airflow/issues/19816#issuecomment-983311373)
+        # but it caused infinite recursion, to avoid this we mark the log as already filtered.
+        except Exception as exc:
+            log.warning(
+                "Unable to redact value of type %s, please report this via "
+                "<https://github.com/apache/airflow/issues>. Error was: %s: %s",
+                type(item),
+                type(exc).__name__,
+                exc,
+                extra={self.ALREADY_FILTERED_FLAG: True},
+            )
+            # Rather than expose sensitive info, lets play it safe
+            return "<redaction-failed>"
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:466-482 =====
+    def redact(
+        self,
+        item: Redactable,
+        name: str | None = None,
+        max_depth: int | None = None,
+        replacement: str = "***",
+    ) -> Redacted:
+        """
+        Redact an any secrets found in ``item``, if it is a string.
+
+        If ``name`` is given, and it's a "sensitive" name (see
+        :func:`should_hide_value_for_key`) then all string values in the item
+        is redacted.
+        """
+        return self._redact(
+            item, name, depth=0, max_depth=max_depth or self.MAX_RECURSION_DEPTH, replacement=replacement
+        )
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:509-533 =====
+    def _adaptations(self, secret: str) -> Generator[str, None, None]:
+        """Yield the secret along with any adaptations to the secret that should be masked."""
+        yield secret
+
+        if self.secret_mask_adapter:
+            # This can return an iterable of secrets to mask OR a single secret as a string
+            secret_or_secrets = self.secret_mask_adapter(secret)
+            if not isinstance(secret_or_secrets, str):
+                # if its not a string, it must be an iterable
+                yield from secret_or_secrets
+            else:
+                yield secret_or_secrets
+
+    def should_hide_value_for_key(self, name):
+        """
+        Return if the value for this given name should be hidden.
+
+        Name might be a Variable name, or key in conn.extra_dejson, for example.
+        """
+        from airflow import settings
+
+        if isinstance(name, str) and settings.HIDE_SENSITIVE_VAR_CONN_FIELDS:
+            name = name.strip().lower()
+            return any(s in name for s in self.sensitive_variables_fields)
+        return False
+
+===== shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py:535-581 =====
+    def add_mask(self, secret: JsonValue, name: str | None = None):
+        """Add a new secret to be masked to this filter instance."""
+        if isinstance(secret, dict):
+            for k, v in secret.items():
+                self.add_mask(v, k)
+        elif isinstance(secret, str):
+            if not secret:
+                return
+
+            if secret.lower() in SECRETS_TO_SKIP_MASKING:
+                return
+
+            min_length = self.min_length_to_mask
+            if len(secret) < min_length:
+                if not SecretsMasker._has_warned_short_secret:
+                    log.warning(
+                        "Skipping masking for a secret as it's too short (<%d chars)",
+                        min_length,
+                        extra={self.ALREADY_FILTERED_FLAG: True},
+                    )
+                    SecretsMasker._has_warned_short_secret = True
+                return
+
+            new_mask = False
+            for s in self._adaptations(secret):
+                if s:
+                    if len(s) < min_length:
+                        continue
+
+                    if s.lower() in SECRETS_TO_SKIP_MASKING:
+                        continue
+
+                    pattern = re.escape(s)
+                    if pattern not in self.patterns and (not name or self.should_hide_value_for_key(name)):
+                        self.patterns.add(pattern)
+                        new_mask = True
+            if new_mask:
+                self.replacer = re.compile("|".join(self.patterns))
+
+        elif isinstance(secret, collections.abc.Iterable):
+            for v in secret:
+                self.add_mask(v, name)
+
+    def reset_masker(self):
+        """Reset the patterns and the replacer in the masker instance."""
+        self.patterns = set()
+        self.replacer = None
+
+===== task-sdk/src/airflow/sdk/_shared/secrets_masker:1-1 =====
+../../../../../shared/secrets_masker/src/airflow_shared/secrets_masker
+
+===== task-sdk/src/airflow/sdk/execution_time/task_runner.py:784-873 =====
+    return ti, ti.get_template_context(), log
+
+
+def _serialize_template_field(template_field: Any, name: str) -> str | dict | list | int | float:
+    """
+    Return a serializable representation of the templated field.
+
+    If ``templated_field`` contains a class or instance that requires recursive
+    templating, store them as strings. Otherwise simply return the field as-is.
+
+    Used sdk secrets masker to redact secrets in the serialized output.
+    """
+    import json
+
+    from airflow.sdk._shared.secrets_masker import redact
+
+    def is_jsonable(x):
+        try:
+            json.dumps(x)
+        except (TypeError, OverflowError):
+            return False
+        else:
+            return True
+
+    def translate_tuples_to_lists(obj: Any):
+        """Recursively convert tuples to lists."""
+        if isinstance(obj, tuple):
+            return [translate_tuples_to_lists(item) for item in obj]
+        if isinstance(obj, list):
+            return [translate_tuples_to_lists(item) for item in obj]
+        if isinstance(obj, dict):
+            return {key: translate_tuples_to_lists(value) for key, value in obj.items()}
+        return obj
+
+    def sort_dict_recursively(obj: Any) -> Any:
+        """Recursively sort dictionaries to ensure consistent ordering."""
+        if isinstance(obj, dict):
+            return {k: sort_dict_recursively(v) for k, v in sorted(obj.items())}
+        if isinstance(obj, list):
+            return [sort_dict_recursively(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(sort_dict_recursively(item) for item in obj)
+        return obj
+
+    max_length = conf.getint("core", "max_templated_field_length")
+
+    if not is_jsonable(template_field):
+        try:
+            serialized = template_field.serialize()
+        except AttributeError:
+            serialized = str(template_field)
+        if len(serialized) > max_length:
+            rendered = redact(serialized, name)
+            return (
+                "Truncated. You can change this behaviour in [core]max_templated_field_length. "
+                f"{rendered[: max_length - 79]!r}... "
+            )
+        return serialized
+    if not template_field and not isinstance(template_field, tuple):
+        # Avoid unnecessary serialization steps for empty fields unless they are tuples
+        # and need to be converted to lists
+        return template_field
+    template_field = translate_tuples_to_lists(template_field)
+    # Sort dictionaries recursively to ensure consistent string representation
+    # This prevents hash inconsistencies when dict ordering varies
+    if isinstance(template_field, dict):
+        template_field = sort_dict_recursively(template_field)
+    serialized = str(template_field)
+    if len(serialized) > max_length:
+        rendered = redact(serialized, name)
+        return (
+            "Truncated. You can change this behaviour in [core]max_templated_field_length. "
+            f"{rendered[: max_length - 79]!r}... "
+        )
+    return template_field
+
+
+def _serialize_rendered_fields(task: AbstractOperator) -> dict[str, JsonValue]:
+    from airflow.sdk._shared.secrets_masker import redact
+
+    rendered_fields = {}
+    for field in task.template_fields:
+        value = getattr(task, field)
+        serialized = _serialize_template_field(value, field)
+        # Redact secrets in the task process itself before sending to API server
+        # This ensures that the secrets those are registered via mask_secret() on workers / dag processor are properly masked
+        # on the UI.
+        rendered_fields[field] = redact(serialized, field)
+
+    return rendered_fields  # type: ignore[return-value] # Convince mypy that this is OK since we pass JsonValue to redact, so it will return the same

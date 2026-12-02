@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-wmvm-9vqv-5qpp",
+  "summary": "The first patch only extended an AST blocklist in PALChain.validate_code, so generated code can still get past it. The second patch closes this by requiring an explicit allow_dangerous_code=True opt-in to build PALChain at all. The second patch also adds the same opt-in to the pandas, spark and xorbits dataframe agents. Those agents expose a Python REPL tool that the first patch never covered, so they are related hardening for the same bypass report rather than ways around the first patch's check.",
+  "bypass_reasons": [
+    {
+      "check": "libs/experimental/langchain_experimental/pal_chain/base.py, PALChain.validate_code: the first patch only rejects ast.Attribute nodes whose .attr is in COMMAND_EXECUTION_ATTRIBUTES, and calls whose func.id/func.attr is in COMMAND_EXECUTION_FUNCTIONS. It does not check bare names, subscripts, string-built attribute access through getattr, or dunders and functions that aren't on the list. PALChain can still be built and run with no opt-in.",
+      "bypass": "Generated code that reaches dangerous objects without a blocked attribute node, for example `solution = __builtins__['__import__']('os').popen('id').read()`. Here `__builtins__` is an ast.Name, not an Attribute, and the call's func is a Subscript with no id or attr. `popen` is not on the function list. Another example is `getattr((), '__cla'+'ss__')` followed by more getattr calls with built-up strings such as '__ba'+'se__' and '__subcl'+'asses__'. getattr is not blocked and the strings never show up as Attribute nodes. The code passes validate_code and is run by PythonREPL in PALChain._call, giving arbitrary code or command execution.",
+      "fixed_by": "libs/experimental/langchain_experimental/pal_chain/base.py, PALChain: adds an `allow_dangerous_code: bool = False` field and a `post_init` root_validator that raises ValueError unless allow_dangerous_code is True. PALChain (including from_math_prompt and from_colorered_object_prompt) can no longer run generated code through PythonREPL unless the developer explicitly opts in. This stops relying on the incomplete AST blocklist as the security boundary."
+    }
+  ]
+}

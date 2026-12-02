@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-fxqj-rqcc-2cmp",
+  "summary": "The first patch only applies its traversal and absolute-path rejection when `from` is set. The second patch refuses untrusted on-disk maps when no `from`/cssFile is known.",
+  "bypass_reasons": [
+    {
+      "check": "lib/previous-map.js, PreviousMap.loadFile(): the `..`-traversal and absolute-path rejection for untrusted annotation paths sits inside `if (cssFile) { ... }`. When `opts.from` is unset, only the `.map` extension check runs.",
+      "bypass": "Call postcss().process(attackerCss) without a `from` option, where PreviousMap is still built by default. A CSS comment such as `/*# sourceMappingURL=/abs/path/secret.map */` or `/*# sourceMappingURL=../../other/project.map */` is not joined to any base directory in loadMap(), and loadFile() is called with cssFile undefined. The traversal and absolute-path guard is skipped and readFileSync reads any `.map` file. If the file parses as JSON, its `sources` (filesystem paths) and `sourcesContent` (source code) are disclosed in result.map.",
+      "fixed_by": "lib/previous-map.js, PreviousMap.loadFile(): the second patch adds `if (!cssFile) return undefined` for untrusted, non-unsafeMap loads, so an external map is never loaded when no base file is known. It also moves the `relative(dirname(cssFile), path)` traversal and absolute-path rejection out of the conditional so it always runs for untrusted maps."
+    }
+  ]
+}

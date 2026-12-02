@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-9mc4-rqmq-h467",
+  "summary": "The first patch filters the fallback link target only at its archived name, but extracts it at the hardlink's path. The second patch also filters it at the hardlink's name.",
+  "bypass_reasons": [
+    {
+      "check": "Lib/tarfile.py, TarFile.makelink_with_filter: in the fallback path, filter_function(unfiltered, extraction_root) checks the link-target member only at its own archived name (unfiltered.name). It does not check the location the copy is actually written to (targetpath, the hardlink's name).",
+      "bypass": "A crafted archive holds a symlink at a deep path (e.g. 'a/b/c/s' -> '../../../x'). data_filter/tar_filter accept it because they resolve the target against dirname('a/b/c'), which stays inside the destination. The archive then holds a hardlink at a shallower name (e.g. 'h') whose linkname is the deep symlink. The fallback runs either because _link_target doesn't exist (e.g. the symlink dangles, so os.path.exists is False) or because link creation raises symlink_exception. The fallback re-filters the symlink at 'a/b/c/s', which passes, then calls _extract_member(filtered, targetpath). That recreates the symlink with the same relative target at '<dest>/h', where '../../../x' resolves outside the destination, allowing out-of-destination file reads/writes.",
+      "fixed_by": "Lib/tarfile.py, TarFile.makelink_with_filter: before the existing check, the second patch also calls filter_function(unfiltered.replace(name=tarinfo.name, deep=False), extraction_root). This validates the target member as if it were placed at the hardlink's path, so a symlink target that escapes from that shallower location raises a filter error. The error is turned into LinkFallbackError and the member is not extracted."
+    }
+  ]
+}

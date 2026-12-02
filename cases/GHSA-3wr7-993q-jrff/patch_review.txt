@@ -1,0 +1,3988 @@
+The following is a fix for a parser differential vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable parser differential vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/coraza.conf-recommended b/coraza.conf-recommended
+--- a/coraza.conf-recommended
++++ b/coraza.conf-recommended
+@@ -108,9 +108,21 @@ SecRule REQBODY_ERROR "!@eq 0" \
+ # too strict consider changing it to detection-only.
+ # Do NOT remove it, as it will catch many evasion attempts.
+ #
++# MULTIPART_DUPLICATE_PART_HEADER and MULTIPART_INVALID_QUOTING are the two
++# contributors to MULTIPART_STRICT_ERROR that Coraza reports separately, so
++# the rule logs both to say why validation failed.
++# MULTIPART_DUPLICATE_PART_HEADER is set when a part repeats a header (two
++# Content-Disposition headers), or repeats a parameter inside its
++# Content-Disposition (two "filename" parameters). Backends disagree about
++# which copy wins, so the duplicate itself is the signal.
++# MULTIPART_INVALID_QUOTING is set when a part's "filename*" parameter was
++# wrapped in a quoted-string, which RFC 5987 does not permit.
++#
+ SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+     "id:'200003',phase:2,t:none,log,deny,status:400, \
+-    msg:'Multipart request body failed strict validation.'"
++    msg:'Multipart request body failed strict validation.', \
++    logdata:'MULTIPART_DUPLICATE_PART_HEADER=%{MULTIPART_DUPLICATE_PART_HEADER}, \
++    MULTIPART_INVALID_QUOTING=%{MULTIPART_INVALID_QUOTING}'"
+ 
+ # Rejects requests when the argument limit has been reached and arguments
+ # were silently dropped. Without this rule, an attacker can flood a request
+diff --git a/experimental/plugins/plugintypes/transaction.go b/experimental/plugins/plugintypes/transaction.go
+--- a/experimental/plugins/plugintypes/transaction.go
++++ b/experimental/plugins/plugintypes/transaction.go
+@@ -102,6 +102,8 @@ type TransactionVariables interface {
+ 	MultipartName() collection.Map
+ 	MatchedVarsNames() collection.Keyed
+ 	MultipartFilename() collection.Map
++	MultipartFilenameCharset() collection.Map
++	MultipartFilenameLanguage() collection.Map
+ 	MatchedVars() collection.Map
+ 	FilesSizes() collection.Map
+ 	FilesNames() collection.Map
+@@ -116,5 +118,13 @@ type TransactionVariables interface {
+ 	ArgsGetNames() collection.Keyed
+ 	ArgsPostNames() collection.Keyed
+ 	MultipartStrictError() collection.Single
++
++	// MultipartDuplicatePartHeader is 1 when a multipart part repeated a part header or a
++	// Content-Disposition parameter
++	MultipartDuplicatePartHeader() collection.Single
++
++	// MultipartInvalidQuoting is 1 when a multipart part's "filename*" Content-Disposition
++	// parameter was quoted, which RFC 5987 does not permit
++	MultipartInvalidQuoting() collection.Single
+ 	ArgumentsLimitReached() collection.Single
+ }
+diff --git a/internal/bodyprocessors/multipart.go b/internal/bodyprocessors/multipart.go
+--- a/internal/bodyprocessors/multipart.go
++++ b/internal/bodyprocessors/multipart.go
+@@ -39,6 +39,10 @@ func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintype
+ 	filesCombinedSizeCol := v.FilesCombinedSize()
+ 	filesNamesCol := v.FilesNames()
+ 	headersNames := v.MultipartPartHeaders()
++	multipartFilenameCol := v.MultipartFilename()
++	multipartFilenameCharsetCol := v.MultipartFilenameCharset()
++	multipartFilenameLanguageCol := v.MultipartFilenameLanguage()
++	multipartNameCol := v.MultipartName()
+ 	for {
+ 		p, err := mr.NextPart()
+ 		if err == io.EOF {
+@@ -49,13 +53,57 @@ func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintype
+ 			return err
+ 		}
+ 		partName := p.FormName()
++		duplicateHeader := false
+ 		for key, values := range p.Header {
++			if len(values) > 1 {
++				duplicateHeader = true
++			}
+ 			for _, value := range values {
+ 				headersNames.Add(partName, fmt.Sprintf("%s: %s", key, value))
+ 			}
+ 		}
++		fields := originFileName(p)
++		if duplicateHeader || fields.duplicateParam {
++			v.MultipartDuplicatePartHeader().(*collections.Single).Set("1")
++		}
++		if fields.invalidQuoting {
++			v.MultipartInvalidQuoting().(*collections.Single).Set("1")
++		}
++		if duplicateHeader || fields.duplicateParam || fields.malformed || fields.invalidQuoting {
++			v.MultipartStrictError().(*collections.Single).Set("1")
++		}
++		// Add, not Set: distinct parts sharing one "name" (e.g. a multi-file
++		// input) must each keep their own filename visible to rules. Set
++		// would let the last part silently overwrite the ones before it,
++		// the same class of bypass this advisory already covers -- see
++		// ModSecurity's [ADVISORY-ID], which names this "a second,
++		// distinct bypass" fixed by keeping MULTIPART_FILENAME/_NAME as
++		// multi-valued collections rather than single overwritable slots.
++		multipartNameCol.Add(partName, partName)
++		if fields.filename != "" {
++			multipartFilenameCol.Add(partName, fields.filename)
++		}
++		// altFilename is the reading a backend using different filename*
++		// precedence than Coraza would resolve instead: added alongside the
++		// primary one rather than picking a side, so a rule matches whichever
++		// name is actually used downstream.
++		if fields.altFilename != "" {
++			multipartFilenameCol.Add(partName, fields.altFilename)
++		}
++		if fields.hasExtended {
++			multipartFilenameCharsetCol.Add(partName, fields.charset)
++			multipartFilenameLanguageCol.Add(partName, fields.language)
++		}
+ 		// if is a file
+-		filename := originFileName(p)
++		filename := fields.filename
++		if filename == "" {
++			// An extended "filename*" that decodes to the empty string (e.g.
++			// filename*=utf-8'') would otherwise misclassify the part as a
++			// field even though a non-empty plain "filename" is present --
++			// PHP, Go mime/multipart, python-multipart and formidable all
++			// still resolve it as a file. See [ADVISORY-ID] review.
++			filename = fields.altFilename
++		}
+ 		if filename != "" {
+ 			var size int64
+ 			seenUnexpectedEOF := false
+@@ -98,6 +146,15 @@ func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintype
+ 			totalSize += size
+ 			filesCol.Add("", filename)
+ 			fileSizesCol.SetIndex(filename, 0, fmt.Sprintf("%d", size))
++			if fields.altFilename != "" && fields.altFilename != filename {
++				// Same part, same bytes, same size -- just a second name a
++				// differently-implemented backend might resolve instead.
++				// (Skipped when equal to filename: that happens when
++				// fields.filename was empty and altFilename was already
++				// promoted to primary above -- not two distinct readings.)
++				filesCol.Add("", fields.altFilename)
++				fileSizesCol.SetIndex(fields.altFilename, 0, fmt.Sprintf("%d", size))
++			}
+ 			filesNamesCol.Add("", p.FormName())
+ 			filesCombinedSizeCol.(*collections.Single).Set(fmt.Sprintf("%d", totalSize))
+ 			if seenUnexpectedEOF {
+@@ -132,19 +189,333 @@ func (mbp *multipartBodyProcessor) ProcessResponse(_ io.Reader, _ plugintypes.Tr
+ 	_ plugintypes.BodyProcessor = (*multipartBodyProcessor)(nil)
+ )
+ 
+-// OriginFileName returns the filename parameter of the Part's Content-Disposition header.
+-// This function is based on (multipart.Part).parseContentDisposition,
+-// See https://go.googlesource.com/go/+/refs/tags/go1.17.9/src/mime/multipart/multipart.go#87
+-// for the current implementation and also notice this function hasn't change since go1.4, as in
+-// https://go.googlesource.com/go/+/refs/tags/go1.4/src/mime/multipart/multipart.go#75
+-func originFileName(p *multipart.Part) string {
+-	v := p.Header.Get("Content-Disposition")
+-	_, dispositionParams, err := mime.ParseMediaType(v)
++// filenameFields holds the effective filename of a multipart Part, plus the
++// RFC 5987 charset/language its Content-Disposition "filename*" parameter
++// declared, if any (both empty when the part has no "filename*").
++type filenameFields struct {
++	filename string
++	// altFilename is the plain "filename" parameter's value when a
++	// well-formed "filename*" was also present and picked a different value.
++	// A rule-visible backend may resolve either reading depending on its own
++	// parser, so both are surfaced (see originFileName) rather than the
++	// engine silently discarding one. Empty when there is only one reading.
++	altFilename string
++	charset     string
++	language    string
++	// hasExtended reports whether a well-formed "filename*" parameter was
++	// found, independent of whether charset/language themselves are empty
++	// (language is optional and legitimately blank even when present).
++	hasExtended bool
++	// malformed reports that a Content-Disposition header was present but
++	// could not be parsed, or carried a "filename*" that did not match the
++	// RFC 5987 "charset'[language]'value" shape at all. The part is still
++	// processed with whatever plain "filename" could be recovered; the flag
++	// exists so the caller can raise MULTIPART_STRICT_ERROR rather than
++	// dropping the discrepancy silently.
++	malformed bool
++	// duplicateParam reports that a parameter name appeared more than once
++	// in the Content-Disposition header (e.g. two "filename" parameters).
++	duplicateParam bool
++	// invalidQuoting reports that "filename*" was wrapped in a quoted-string,
++	// which RFC 5987 does not permit for ext-value. The value is still
++	// unwrapped and used (see originFileName) rather than dropped, but the
++	// flag lets the caller raise MULTIPART_INVALID_QUOTING/STRICT_ERROR for
++	// the discrepancy.
++	invalidQuoting bool
++}
++
++// originFileName returns the effective filename of the Part's
++// Content-Disposition header, together with the charset/language declared by
++// an RFC 5987 extended "filename*" parameter, if present.
++//
++// This intentionally does not rely on mime.ParseMediaType's own handling of
++// "filename*": the stdlib only decodes it when the declared charset is
++// exactly "us-ascii" or "utf-8" (mime/mediatype.go's decode2231Enc), silently
++// leaving any other charset -- including "iso-8859-1", which RFC 5987
++// explicitly permits -- undecoded, with no error and no way for a caller to
++// detect it happened. That let an attacker present a decoy plain "filename"
++// to Coraza while the real filename, carried in "filename*" under an
++// unrecognized charset, reached the backend untouched. See
++// [ADVISORY-ID].
++//
++// mime.ParseMediaType is still used for overall header validation (rejecting
++// malformed headers and conflicting duplicate parameters); findFilenameStar
++// independently locates "filename*" in the same raw header text to extract
++// its charset/language/value without that restriction. Per RFC 7578 section
++// 4.2, when both are present "filename*" is authoritative over "filename" for
++// the primary filename field -- but a backend that itself does not implement
++// that precedence (or implements it differently) may resolve the plain
++// "filename" instead, so the discarded reading is returned as altFilename
++// rather than dropped: the caller adds both to FILES/MULTIPART_FILENAME so a
++// rule catches either interpretation.
++//
++// The charset and language are exposed as-is (not validated against the RFC
++// 5987 grammar, and not used to transcode the filename -- it is always the
++// raw percent-decoded bytes). A malformed "filename*" (not matching the
++// "charset'[language]'value" shape at all) falls back to the plain "filename"
++// parameter with empty charset/language, and reports itself through the
++// malformed field so the discrepancy is still visible to rules.
++func originFileName(p *multipart.Part) filenameFields {
++	cd := p.Header.Get("Content-Disposition")
++	var f filenameFields
++
++	_, dispositionParams, err := mime.ParseMediaType(cd)
+ 	if err != nil {
+-		return ""
++		// A part with no Content-Disposition at all simply carries no
++		// filename; only a header that is present but unparseable is a
++		// discrepancy worth surfacing.
++		if cd != "" {
++			f.malformed = true
++			f.duplicateParam = hasDuplicateParam(cd)
++		}
++		return f
+ 	}
++	plainFilename := dispositionParams["filename"]
++	f.filename = plainFilename
+ 
+-	return dispositionParams["filename"]
++	raw, ok := findFilenameStar(cd)
++	if !ok {
++		if hasFilenameContinuation(cd) {
++			// An RFC 2231 numbered continuation ("filename*0=", "filename*0*=",
++			// ...) is not reassembled and decoded here -- a form real browsers
++			// never emit, resolved by only a minority of backends (e.g.
++			// Werkzeug/Flask). mime.ParseMediaType partially handles a single
++			// continuation piece itself, blanking or silently overwriting
++			// dispositionParams["filename"] with the continuation's own
++			// (possibly still-encoded) value -- reliably for a utf-8/us-ascii
++			// continuation, but unreliably otherwise (see the bare "filename*"
++			// handling above). Neither reading is dropped: "filename" is
++			// reparsed directly from the raw header as the primary value, and
++			// plainFilename (mime.ParseMediaType's own, possibly
++			// continuation-resolved reading) is kept as altFilename when it
++			// differs, so a rule matches whichever one a given backend
++			// actually resolves -- the same "don't pick a side" principle
++			// already applied to the bare "filename*" case. malformed is still
++			// set so MULTIPART_STRICT_ERROR fires: Coraza does not reassemble
++			// or decode the continuation itself, so its own resolved value may
++			// still disagree with a backend that does. See [ADVISORY-ID]
++			// review.
++			f.malformed = true
++			if rawPlain, pok := findParam(cd, "filename"); pok {
++				if unquoted, wasQuoted := unquoteIfQuoted(rawPlain); wasQuoted {
++					rawPlain = unquoted
++				}
++				f.filename = rawPlain
++				if plainFilename != "" && plainFilename != rawPlain {
++					f.altFilename = plainFilename
++				}
++			}
++		}
++		return f
++	}
++	// RFC 5987 does not permit ext-value to be a quoted-string, but a
++	// general Content-Disposition parameter parser -- Go's mime.ParseMediaType
++	// included -- accepts a quoted-string for any parameter, filename*
++	// included. Matching that keeps Coraza's parsed value the same as what
++	// the backend resolves; without it, the literal quote characters end up
++	// inside the filename and charset, breaking anchored rules. See
++	// [ADVISORY-ID]. The quoting is still invalid RFC 5987, though, so
++	// it is surfaced via MULTIPART_INVALID_QUOTING rather than accepted
++	// silently -- ModSecurity's equivalent parser rejects a quoted filename*
++	// outright rather than normalizing it.
++	if unquoted, wasQuoted := unquoteIfQuoted(raw); wasQuoted {
++		raw = unquoted
++		f.invalidQuoting = true
++	}
++	parts := strings.SplitN(raw, "'", 3)
++	if len(parts) != 3 {
++		f.malformed = true
++		return f
++	}
++	filename, invalidEscape := percentDecodeLenient(parts[2])
++	f.filename = filename
++	f.charset, f.language, f.hasExtended = parts[0], parts[1], true
++	// plainFilename (from dispositionParams) cannot be trusted for the
++	// altFilename comparison: mime.ParseMediaType decodes "filename*" itself
++	// for utf-8/us-ascii charsets and overwrites the "filename" map entry
++	// with that same decoded value, so plainFilename may already equal
++	// filename rather than reflect what the plain "filename" parameter
++	// actually said. Parse it independently, the same way filename* already
++	// is, instead of relying on the stdlib's own precedence handling.
++	if rawPlain, ok := findParam(cd, "filename"); ok {
++		if unquoted, wasQuoted := unquoteIfQuoted(rawPlain); wasQuoted {
++			rawPlain = unquoted
++		}
++		if rawPlain != "" && rawPlain != filename {
++			f.altFilename = rawPlain
++		}
++	}
++	// An unresolvable "%" escape leaves the raw bytes in place (see
++	// percentDecodeLenient) rather than falling back to a decoy plain
++	// filename, but it must still raise MULTIPART_STRICT_ERROR: a backend
++	// decoding the same escape differently (or rejecting it outright, as
++	// ModSecurity's [ADVISORY-ID] fix does) is exactly the kind of
++	// discrepancy this advisory exists to surface.
++	if invalidEscape {
++		f.malformed = true
++	}
++	return f
++}
++
++// unquoteIfQuoted strips a surrounding RFC 2045 quoted-string from s,
++// unescaping any backslash-escaped character, and reports whether s was
++// quoted at all. s is returned unchanged with ok=false when it is not a
++// quoted-string (no surrounding double quotes).
++func unquoteIfQuoted(s string) (unquoted string, ok bool) {
++	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
++		return s, false
++	}
++	inner := s[1 : len(s)-1]
++	var buf strings.Builder
++	buf.Grow(len(inner))
++	for i := 0; i < len(inner); i++ {
++		if inner[i] == '\\' && i+1 < len(inner) {
++			i++
++		}
++		buf.WriteByte(inner[i])
++	}
++	return buf.String(), true
++}
++
++// findFilenameStar scans a Content-Disposition-style parameter list for a
++// "filename*" parameter and returns its raw (still percent-encoded) value.
++func findFilenameStar(s string) (rawValue string, ok bool) {
++	return findParam(s, "filename*")
++}
++
++// hasFilenameContinuation reports whether s declares an RFC 2231 numbered
++// continuation of "filename" -- a parameter named "filename*N" or
++// "filename*N*" for some decimal N (e.g. "filename*0=", "filename*1*=") --
++// as distinct from the bare "filename*" extended parameter itself.
++func hasFilenameContinuation(s string) bool {
++	found := false
++	forEachParam(s, func(seg string) bool {
++		key, _, ok := strings.Cut(seg, "=")
++		if !ok {
++			return true
++		}
++		key = strings.TrimSuffix(strings.TrimSpace(key), "*")
++		digits, ok := strings.CutPrefix(strings.ToLower(key), "filename*")
++		if !ok || digits == "" {
++			return true
++		}
++		for _, c := range digits {
++			if c < '0' || c > '9' {
++				return true
++			}
++		}
++		found = true
++		return false
++	})
++	return found
++}
++
++// findParam scans a Content-Disposition-style parameter list for a parameter
++// named key (case-insensitive) and returns its raw value, honoring
++// quoted-string boundaries so that a ';' or the substring "key=" appearing
++// inside another parameter's quoted value (e.g. a crafted plain "filename")
++// is never mistaken for a parameter separator or name.
++func findParam(s, key string) (rawValue string, ok bool) {
++	forEachParam(s, func(seg string) bool {
++		k, value, found := strings.Cut(seg, "=")
++		if !found || !strings.EqualFold(strings.TrimSpace(k), key) {
++			return true
++		}
++		rawValue, ok = strings.TrimSpace(value), true
++		return false
++	})
++	return rawValue, ok
++}
++
++// hasDuplicateParam reports whether a parameter name occurs more than once in
++// a Content-Disposition-style parameter list. It is only consulted once
++// mime.ParseMediaType has already rejected the header -- the stdlib treats a
++// repeated parameter name as a parse error -- so its allocation stays off the
++// path taken by well-formed parts.
++func hasDuplicateParam(s string) bool {
++	var seen []string
++	duplicate := false
++	forEachParam(s, func(seg string) bool {
++		key, _, found := strings.Cut(seg, "=")
++		if !found {
++			return true
++		}
++		key = strings.ToLower(strings.TrimSpace(key))
++		for _, k := range seen {
++			if k == key {
++				duplicate = true
++				return false
++			}
++		}
++		seen = append(seen, key)
++		return true
++	})
++	return duplicate
++}
++
++// forEachParam walks a Content-Disposition-style parameter list, calling fn
++// with each "name=value" segment, and stops early when fn returns false.
++func forEachParam(s string, fn func(seg string) bool) {
++	inQuotes := false
++	segStart := 0
++	for i := 0; i < len(s); i++ {
++		switch {
++		case s[i] == '\\' && inQuotes:
++			i++ // an escaped character inside a quoted-string is never a boundary
++		case s[i] == '"':
++			inQuotes = !inQuotes
++		case s[i] == ';' && !inQuotes:
++			if !fn(s[segStart:i]) {
++				return
++			}
++			segStart = i + 1
++		}
++	}
++	fn(s[segStart:])
++}
++
++// percentDecodeLenient percent-decodes %XX escapes in s. A '%' not followed
++// by two valid hex digits is left untouched rather than rejecting the whole
++// value: this feeds a rule-matching string, not a filesystem path, so making
++// a malformed escape visible as-is is preferable to hiding it behind an
++// error and falling back to a possibly attacker-controlled decoy filename.
++// invalidEscape reports whether such an unresolvable "%" was found, so the
++// caller can still raise MULTIPART_STRICT_ERROR for the discrepancy.
++func percentDecodeLenient(s string) (decoded string, invalidEscape bool) {
++	if !strings.Contains(s, "%") {
++		return s, false
++	}
++	var buf strings.Builder
++	buf.Grow(len(s))
++	for i := 0; i < len(s); i++ {
++		if s[i] == '%' && i+2 < len(s) {
++			if hi, ok := fromHex(s[i+1]); ok {
++				if lo, ok := fromHex(s[i+2]); ok {
++					buf.WriteByte(hi<<4 | lo)
++					i += 2
++					continue
++				}
++			}
++		}
++		buf.WriteByte(s[i])
++		if s[i] == '%' {
++			invalidEscape = true
++		}
++	}
++	return buf.String(), invalidEscape
++}
++
++func fromHex(b byte) (byte, bool) {
++	switch {
++	case b >= '0' && b <= '9':
++		return b - '0', true
++	case b >= 'a' && b <= 'f':
++		return b - 'a' + 10, true
++	case b >= 'A' && b <= 'F':
++		return b - 'A' + 10, true
++	default:
++		return 0, false
++	}
+ }
+ 
+ func init() {
+diff --git a/internal/corazawaf/rule_multiphase.go b/internal/corazawaf/rule_multiphase.go
+--- a/internal/corazawaf/rule_multiphase.go
++++ b/internal/corazawaf/rule_multiphase.go
+@@ -86,6 +86,10 @@ func minPhase(v variables.RuleVariable) types.RulePhase {
+ 	case variables.MultipartDataAfter:
+ 		// Not populated by Coraza
+ 		return types.PhaseRequestBody
++	case variables.MultipartDuplicatePartHeader:
++		return types.PhaseRequestBody
++	case variables.MultipartInvalidQuoting:
++		return types.PhaseRequestBody
+ 	case variables.OutboundDataError:
+ 		return types.PhaseResponseBody
+ 	case variables.QueryString:
+@@ -173,6 +177,10 @@ func minPhase(v variables.RuleVariable) types.RulePhase {
+ 		return types.PhaseRequestBody
+ 	case variables.MultipartFilename:
+ 		return types.PhaseRequestBody
++	case variables.MultipartFilenameCharset:
++		return types.PhaseRequestBody
++	case variables.MultipartFilenameLanguage:
++		return types.PhaseRequestBody
+ 	case variables.MultipartName:
+ 		return types.PhaseRequestBody
+ 	case variables.MatchedVarsNames:
+diff --git a/internal/corazawaf/transaction.go b/internal/corazawaf/transaction.go
+--- a/internal/corazawaf/transaction.go
++++ b/internal/corazawaf/transaction.go
+@@ -245,6 +245,10 @@ func (tx *Transaction) Collection(idx variables.RuleVariable) collection.Collect
+ 		return tx.variables.filesTmpContent
+ 	case variables.MultipartFilename:
+ 		return tx.variables.multipartFilename
++	case variables.MultipartFilenameCharset:
++		return tx.variables.multipartFilenameCharset
++	case variables.MultipartFilenameLanguage:
++		return tx.variables.multipartFilenameLanguage
+ 	case variables.MultipartName:
+ 		return tx.variables.multipartName
+ 	case variables.MatchedVarsNames:
+@@ -298,6 +302,10 @@ func (tx *Transaction) Collection(idx variables.RuleVariable) collection.Collect
+ 		return tx.variables.multipartPartHeaders
+ 	case variables.MultipartStrictError:
+ 		return tx.variables.multipartStrictError
++	case variables.MultipartDuplicatePartHeader:
++		return tx.variables.multipartDuplicatePartHeader
++	case variables.MultipartInvalidQuoting:
++		return tx.variables.multipartInvalidQuoting
+ 	case variables.Time:
+ 		return tx.variables.time
+ 	case variables.TimeDay:
+@@ -1789,93 +1797,97 @@ func (tx *Transaction) setTimeVariables() {
+ 
+ // TransactionVariables has pointers to all the variables of the transaction
+ type TransactionVariables struct {
+-	args                     *collections.ConcatKeyed
+-	argsCombinedSize         *collections.SizeCollection
+-	argsGet                  *collections.NamedCollection
+-	argsGetNames             collection.Keyed
+-	argsNames                *collections.ConcatKeyed
+-	argsPath                 *collections.NamedCollection
+-	argsPost                 *collections.NamedCollection
+-	argsPostNames            collection.Keyed
+-	duration                 *collections.Single
+-	env                      *collections.Map
+-	files                    *collections.Map
+-	filesCombinedSize        *collections.Single
+-	filesNames               *collections.Map
+-	filesSizes               *collections.Map
+-	filesTmpContent          *collections.Map
+-	filesTmpNames            *collections.Map
+-	fullRequestLength        *collections.Single
+-	geo                      *collections.Map
+-	highestSeverity          *collections.Single
+-	inboundDataError         *collections.Single
+-	matchedVar               *collections.Single
+-	matchedVarName           *collections.Single
+-	matchedVars              *collections.NamedCollection
+-	matchedVarsNames         collection.Keyed
+-	multipartDataAfter       *collections.Single
+-	multipartFilename        *collections.Map
+-	multipartName            *collections.Map
+-	multipartPartHeaders     *collections.Map
+-	multipartStrictError     *collections.Single
+-	outboundDataError        *collections.Single
+-	queryString              *collections.Single
+-	remoteAddr               *collections.Single
+-	remoteHost               *collections.Single
+-	remotePort               *collections.Single
+-	reqbodyError             *collections.Single
+-	reqbodyErrorMsg          *collections.Single
+-	reqbodyProcessor         *collections.Single
+-	reqbodyProcessorError    *collections.Single
+-	reqbodyProcessorErrorMsg *collections.Single
+-	requestBasename          *collections.Single
+-	requestBody              *collections.Single
+-	requestBodyLength        *collections.Single
+-	requestCookies           *collections.NamedCollection
+-	requestCookiesNames      collection.Keyed
+-	requestFilename          *collections.Single
+-	requestHeaders           *collections.NamedCollection
+-	requestHeadersNames      collection.Keyed
+-	requestLine              *collections.Single
+-	requestMethod            *collections.Single
+-	requestProtocol          *collections.Single
+-	requestURI               *collections.Single
+-	requestURIRaw            *collections.Single
+-	requestXML               *collections.Map
+-	responseBody             *collections.Single
+-	responseContentLength    *collections.Single
+-	responseContentType      *collections.Single
+-	responseHeaders          *collections.NamedCollection
+-	responseHeadersNames     collection.Keyed
+-	responseProtocol         *collections.Single
+-	responseStatus           *collections.Single
+-	responseXML              *collections.Map
+-	responseArgs             *collections.Map
+-	resBodyProcessor         *collections.Single
+-	rule                     *collections.Map
+-	serverAddr               *collections.Single
+-	serverName               *collections.Single
+-	serverPort               *collections.Single
+-	statusLine               *collections.Single
+-	tx                       *collections.Map
+-	uniqueID                 *collections.Single
+-	urlencodedError          *collections.Single
+-	uriParseError            *collections.Single
+-	argumentsLimitReached    *collections.Single
+-	xml                      *collections.Map
+-	resBodyError             *collections.Single
+-	resBodyErrorMsg          *collections.Single
+-	resBodyProcessorError    *collections.Single
+-	resBodyProcessorErrorMsg *collections.Single
+-	time                     *collections.Single
+-	timeDay                  *collections.Single
+-	timeEpoch                *collections.Single
+-	timeHour                 *collections.Single
+-	timeMin                  *collections.Single
+-	timeMon                  *collections.Single
+-	timeSec                  *collections.Single
+-	timeWday                 *collections.Single
+-	timeYear                 *collections.Single
++	args                         *collections.ConcatKeyed
++	argsCombinedSize             *collections.SizeCollection
++	argsGet                      *collections.NamedCollection
++	argsGetNames                 collection.Keyed
++	argsNames                    *collections.ConcatKeyed
++	argsPath                     *collections.NamedCollection
++	argsPost                     *collections.NamedCollection
++	argsPostNames                collection.Keyed
++	duration                     *collections.Single
++	env                          *collections.Map
++	files                        *collections.Map
++	filesCombinedSize            *collections.Single
++	filesNames                   *collections.Map
++	filesSizes                   *collections.Map
++	filesTmpContent              *collections.Map
++	filesTmpNames                *collections.Map
++	fullRequestLength            *collections.Single
++	geo                          *collections.Map
++	highestSeverity              *collections.Single
++	inboundDataError             *collections.Single
++	matchedVar                   *collections.Single
++	matchedVarName               *collections.Single
++	matchedVars                  *collections.NamedCollection
++	matchedVarsNames             collection.Keyed
++	multipartDataAfter           *collections.Single
++	multipartFilename            *collections.Map
++	multipartFilenameCharset     *collections.Map
++	multipartFilenameLanguage    *collections.Map
++	multipartName                *collections.Map
++	multipartPartHeaders         *collections.Map
++	multipartStrictError         *collections.Single
++	multipartDuplicatePartHeader *collections.Single
++	multipartInvalidQuoting      *collections.Single
++	outboundDataError            *collections.Single
++	queryString                  *collections.Single
++	remoteAddr                   *collections.Single
++	remoteHost                   *collections.Single
++	remotePort                   *collections.Single
++	reqbodyError                 *collections.Single
++	reqbodyErrorMsg              *collections.Single
++	reqbodyProcessor             *collections.Single
++	reqbodyProcessorError        *collections.Single
++	reqbodyProcessorErrorMsg     *collections.Single
++	requestBasename              *collections.Single
++	requestBody                  *collections.Single
++	requestBodyLength            *collections.Single
++	requestCookies               *collections.NamedCollection
++	requestCookiesNames          collection.Keyed
++	requestFilename              *collections.Single
++	requestHeaders               *collections.NamedCollection
++	requestHeadersNames          collection.Keyed
++	requestLine                  *collections.Single
++	requestMethod                *collections.Single
++	requestProtocol              *collections.Single
++	requestURI                   *collections.Single
++	requestURIRaw                *collections.Single
++	requestXML                   *collections.Map
++	responseBody                 *collections.Single
++	responseContentLength        *collections.Single
++	responseContentType          *collections.Single
++	responseHeaders              *collections.NamedCollection
++	responseHeadersNames         collection.Keyed
++	responseProtocol             *collections.Single
++	responseStatus               *collections.Single
++	responseXML                  *collections.Map
++	responseArgs                 *collections.Map
++	resBodyProcessor             *collections.Single
++	rule                         *collections.Map
++	serverAddr                   *collections.Single
++	serverName                   *collections.Single
++	serverPort                   *collections.Single
++	statusLine                   *collections.Single
++	tx                           *collections.Map
++	uniqueID                     *collections.Single
++	urlencodedError              *collections.Single
++	uriParseError                *collections.Single
++	argumentsLimitReached        *collections.Single
++	xml                          *collections.Map
++	resBodyError                 *collections.Single
++	resBodyErrorMsg              *collections.Single
++	resBodyProcessorError        *collections.Single
++	resBodyProcessorErrorMsg     *collections.Single
++	time                         *collections.Single
++	timeDay                      *collections.Single
++	timeEpoch                    *collections.Single
++	timeHour                     *collections.Single
++	timeMin                      *collections.Single
++	timeMon                      *collections.Single
++	timeSec                      *collections.Single
++	timeWday                     *collections.Single
++	timeYear                     *collections.Single
+ }
+ 
+ func NewTransactionVariables() *TransactionVariables {
+@@ -1929,6 +1941,8 @@ func NewTransactionVariables() *TransactionVariables {
+ 	v.filesSizes = collections.NewMap(variables.FilesSizes)
+ 	v.filesTmpContent = collections.NewMap(variables.FilesTmpContent)
+ 	v.multipartFilename = collections.NewMap(variables.MultipartFilename)
++	v.multipartFilenameCharset = collections.NewMap(variables.MultipartFilenameCharset)
++	v.multipartFilenameLanguage = collections.NewMap(variables.MultipartFilenameLanguage)
+ 	v.multipartName = collections.NewMap(variables.MultipartName)
+ 	v.matchedVars = collections.NewNamedCollection(variables.MatchedVars)
+ 	v.matchedVarsNames = v.matchedVars.Names(variables.MatchedVarsNames)
+@@ -1950,6 +1964,8 @@ func NewTransactionVariables() *TransactionVariables {
+ 	v.requestXML = collections.NewMap(variables.RequestXML)
+ 	v.multipartPartHeaders = collections.NewMap(variables.MultipartPartHeaders)
+ 	v.multipartStrictError = collections.NewSingle(variables.MultipartStrictError)
++	v.multipartDuplicatePartHeader = collections.NewSingle(variables.MultipartDuplicatePartHeader)
++	v.multipartInvalidQuoting = collections.NewSingle(variables.MultipartInvalidQuoting)
+ 	v.time = collections.NewSingle(variables.Time)
+ 	v.timeDay = collections.NewSingle(variables.TimeDay)
+ 	v.timeEpoch = collections.NewSingle(variables.TimeEpoch)
+@@ -2220,6 +2236,14 @@ func (v *TransactionVariables) MatchedVarsNames() collection.Keyed {
+ 	return v.matchedVarsNames
+ }
+ 
++func (v *TransactionVariables) MultipartFilenameCharset() collection.Map {
++	return v.multipartFilenameCharset
++}
++
++func (v *TransactionVariables) MultipartFilenameLanguage() collection.Map {
++	return v.multipartFilenameLanguage
++}
++
+ func (v *TransactionVariables) MultipartFilename() collection.Map {
+ 	return v.multipartFilename
+ }
+@@ -2304,6 +2328,14 @@ func (v *TransactionVariables) MultipartStrictError() collection.Single {
+ 	return v.multipartStrictError
+ }
+ 
++func (v *TransactionVariables) MultipartDuplicatePartHeader() collection.Single {
++	return v.multipartDuplicatePartHeader
++}
++
++func (v *TransactionVariables) MultipartInvalidQuoting() collection.Single {
++	return v.multipartInvalidQuoting
++}
++
+ // All iterates over the variables. We return both variable and its collection, i.e. key/value, to follow
+ // general range iteration in Go which always has a key and value (key is int index for slices). Notably,
+ // this is consistent with discussions for custom iterable types in a future language version
+@@ -2387,12 +2419,24 @@ func (v *TransactionVariables) All(f func(v variables.RuleVariable, col collecti
+ 	if !f(variables.MultipartFilename, v.multipartFilename) {
+ 		return
+ 	}
++	if !f(variables.MultipartFilenameCharset, v.multipartFilenameCharset) {
++		return
++	}
++	if !f(variables.MultipartFilenameLanguage, v.multipartFilenameLanguage) {
++		return
++	}
+ 	if !f(variables.MultipartName, v.multipartName) {
+ 		return
+ 	}
+ 	if !f(variables.MultipartPartHeaders, v.multipartPartHeaders) {
+ 		return
+ 	}
++	if !f(variables.MultipartDuplicatePartHeader, v.multipartDuplicatePartHeader) {
++		return
++	}
++	if !f(variables.MultipartInvalidQuoting, v.multipartInvalidQuoting) {
++		return
++	}
+ 	if !f(variables.MultipartStrictError, v.multipartStrictError) {
+ 		return
+ 	}
+diff --git a/internal/corazawaf/waf.go b/internal/corazawaf/waf.go
+--- a/internal/corazawaf/waf.go
++++ b/internal/corazawaf/waf.go
+@@ -274,6 +274,8 @@ func (w *WAF) newTransaction(opts Options) *Transaction {
+ 	tx.variables.argumentsLimitReached.Set("0")
+ 	tx.variables.fullRequestLength.Set("0")
+ 	tx.variables.multipartDataAfter.Set("0")
++	tx.variables.multipartDuplicatePartHeader.Set("0")
++	tx.variables.multipartInvalidQuoting.Set("0")
+ 	tx.variables.outboundDataError.Set("0")
+ 	tx.variables.reqbodyError.Set("0")
+ 	tx.variables.reqbodyProcessorError.Set("0")
+diff --git a/internal/variables/variables.go b/internal/variables/variables.go
+--- a/internal/variables/variables.go
++++ b/internal/variables/variables.go
+@@ -402,14 +402,49 @@
+ 	// **Note**: SecUploadKeepFiles must be set to 'On' in order to have this collection filled.
+ 	// **Note:** This variable is currently NOT implemented by Coraza
+ 	FilesTmpContent // CanBeSelected
+-	// Description: This variable contains the multipart data from field FILENAME.
+-	//
+-	// **Note:** This variable is currently NOT implemented by Coraza
++	// Description: Contains the filename submitted for a multipart file upload part,
++	// keyed by the part's field name. When the part's Content-Disposition header carries
++	// an RFC 5987 extended "filename*" parameter, its (percent-decoded) value takes
++	// precedence over the plain "filename" parameter, per RFC 7578 section 4.2.
++	// ---
++	// ```seclang
++	// SecRule MULTIPART_FILENAME:upfile "@rx \.(?:php|jsp|exe)$" "id:198"
++	// ```
+ 	MultipartFilename // CanBeSelected
+ 	// Description: This variable contains the multipart data from field NAME.
+ 	//
+ 	// **Note:** This variable is currently NOT implemented by Coraza
+ 	MultipartName // CanBeSelected
++	// Description: Contains the RFC 5987 charset declared by a multipart part's
++	// Content-Disposition "filename*" parameter, keyed by the part's field name.
++	// Empty when the part has no "filename*" parameter. The charset is exposed
++	// as-is, without validation against the RFC 5987 grammar or the IANA charset
++	// registry -- use an operator such as @within to enforce an allowlist.
++	// ---
++	// ```seclang
++	// SecRule MULTIPART_FILENAME_CHARSET:upfile "!@within utf-8,iso-8859-1,us-ascii" "id:199"
++	// ```
++	MultipartFilenameCharset // CanBeSelected
++	// Description: Contains the RFC 5987 language tag declared by a multipart part's
++	// Content-Disposition "filename*" parameter, keyed by the part's field name. Empty
++	// when the part has no "filename*" parameter, or when the (optional) language
++	// segment was omitted.
++	// ---
++	// ```seclang
++	// SecRule MULTIPART_FILENAME_LANGUAGE:upfile "@rx ." "id:200"
++	// ```
++	MultipartFilenameLanguage // CanBeSelected
++	// Description: Set to 1 when a multipart part repeats a part header (for example two
++	// Content-Disposition headers), or repeats a parameter inside its Content-Disposition
++	// header (for example two "filename" parameters). Such a part is interpreted differently
++	// by different backends, so the duplicate itself is the signal. This variable also
++	// contributes to MULTIPART_STRICT_ERROR.
++	// ---
++	// ```seclang
++	// SecRule MULTIPART_STRICT_ERROR "@eq 1" "id:201,phase:2,deny,t:none,chain"
++	//   SecRule MULTIPART_DUPLICATE_PART_HEADER "@eq 1"
++	// ```
++	MultipartDuplicatePartHeader
+ 	// Description: Similar to MATCHED_VAR_NAME except that it is a collection of all variable
+ 	// names that matched during the current operator check.
+ 	// ---
+diff --git a/internal/variables/variablesmap.gen.go b/internal/variables/variablesmap.gen.go
+--- a/internal/variables/variablesmap.gen.go
++++ b/internal/variables/variablesmap.gen.go
+@@ -114,6 +114,12 @@ func (v RuleVariable) Name() string {
+ 		return "MULTIPART_FILENAME"
+ 	case MultipartName:
+ 		return "MULTIPART_NAME"
++	case MultipartFilenameCharset:
++		return "MULTIPART_FILENAME_CHARSET"
++	case MultipartFilenameLanguage:
++		return "MULTIPART_FILENAME_LANGUAGE"
++	case MultipartDuplicatePartHeader:
++		return "MULTIPART_DUPLICATE_PART_HEADER"
+ 	case MatchedVarsNames:
+ 		return "MATCHED_VARS_NAMES"
+ 	case MatchedVars:
+@@ -259,6 +265,10 @@ func (v RuleVariable) CanBeSelected() bool {
+ 		return true
+ 	case MultipartName:
+ 		return true
++	case MultipartFilenameCharset:
++		return true
++	case MultipartFilenameLanguage:
++		return true
+ 	case MatchedVarsNames:
+ 		return true
+ 	case MatchedVars:
+@@ -357,6 +367,9 @@ func (v RuleVariable) CanBeSelected() bool {
+ 	"FILES_TMP_CONTENT":                FilesTmpContent,
+ 	"MULTIPART_FILENAME":               MultipartFilename,
+ 	"MULTIPART_NAME":                   MultipartName,
++	"MULTIPART_FILENAME_CHARSET":       MultipartFilenameCharset,
++	"MULTIPART_FILENAME_LANGUAGE":      MultipartFilenameLanguage,
++	"MULTIPART_DUPLICATE_PART_HEADER":  MultipartDuplicatePartHeader,
+ 	"MATCHED_VARS_NAMES":               MatchedVarsNames,
+ 	"MATCHED_VARS":                     MatchedVars,
+ 	"FILES":                            Files,
+diff --git a/magefile_adr.go b/magefile_adr.go
+--- a/magefile_adr.go
++++ b/magefile_adr.go
+@@ -18,11 +18,17 @@
+ const adrDir = "docs/adr"
+ 
+ var (
+-	adrFileRe       = regexp.MustCompile(`^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$`)
+-	adrTitleRe      = regexp.MustCompile(`(?m)^# ADR-(\d{4}): \S`)
+-	adrFieldRe      = regexp.MustCompile(`(?m)^- \*\*([^*]+):\*\* *(.*)$`)
+-	adrQuoteRe      = regexp.MustCompile(`(?m)^> — @[A-Za-z0-9_+.-]+ .*?\(\[[^\]]+\]\(([^)]+)\)\)`)
+-	adrPermalink    = regexp.MustCompile(`^https://github\.com/corazawaf/coraza/(?:pull|issues)/\d+#(?:discussion_r|issuecomment-)\d+$`)
++	adrFileRe  = regexp.MustCompile(`^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$`)
++	adrTitleRe = regexp.MustCompile(`(?m)^# ADR-(\d{4}): \S`)
++	adrFieldRe = regexp.MustCompile(`(?m)^- \*\*([^*]+):\*\* *(.*)$`)
++	adrQuoteRe = regexp.MustCompile(`(?m)^> — @[A-Za-z0-9_+.-]+ .*?\(\[[^\]]+\]\(([^)]+)\)\)`)
++	// A permalink normally lives in the public repo, but an ADR written
++	// alongside embargoed security work quotes discussion on the private
++	// advisory fork instead (named "coraza-[ADVISORY-ID]", see
++	// SECURITY.md / AGENTS.md); that repo is real and reviewer-accessible,
++	// just not this one, so it is accepted under its own name rather than
++	// forcing a quote to wait until the advisory publishes.
++	adrPermalink    = regexp.MustCompile(`^https://github\.com/corazawaf/(?:coraza|coraza-ghsa-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})/(?:pull|issues)/\d+#(?:discussion_r|issuecomment-)\d+$`)
+ 	adrIndexRowRe   = regexp.MustCompile(`(?m)^\| *\[?(?:ADR-)?(\d{4})[\]|(]`)
+ 	adrSupersededRe = regexp.MustCompile(`^superseded by ADR-\d{4}$`)
+ 	// A bare category, or one followed by a single parenthetical qualifier
+@@ -147,7 +153,7 @@ func checkADR(name, num, body string) []string {
+ 
+ 	for _, q := range adrQuoteRe.FindAllStringSubmatch(body, -1) {
+ 		if !adrPermalink.MatchString(q[1]) {
+-			bad("quote attribution links to %q, want a corazawaf/coraza comment permalink", q[1])
++			bad("quote attribution links to %q, want a corazawaf/coraza (or corazawaf/coraza-[ADVISORY-ID] advisory fork) comment permalink", q[1])
+ 		}
+ 	}
+ 	return out
+diff --git a/testing/engine/multipart.go b/testing/engine/multipart.go
+--- a/testing/engine/multipart.go
++++ b/testing/engine/multipart.go
+@@ -186,3 +186,351 @@
+     "id:'200003',phase:2,t:none,log,deny,status:400, msg:'Multipart request body failed strict validation."
+   `,
+ })
++
++var _ = profile.RegisterProfile(profile.Profile{
++	Meta: profile.Meta{
++		Author:      "fzipi",
++		Description: "Content-Disposition filename* precedence, and the strict-error signals around it",
++		Enabled:     true,
++		Name:        "multipart_filename_star.yaml",
++	},
++	Tests: []profile.Test{
++		{
++			// [ADVISORY-ID]: the real filename rides in filename* under a
++			// charset the Go stdlib refuses to decode, with a benign decoy in
++			// the plain filename. Rule 933110 is CRS's own PHP-upload rule,
++			// transformations included, to show FILES carries what the backend
++			// would actually use.
++			Title: "filename* under a non-utf-8 charset reaches FILES",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename*=iso-8859-1''shell.php
++
++<?php system($_GET['c']); ?>
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{933110},
++							NonTriggeredRules: []int{200003, 200004},
++						},
++					},
++				},
++			},
++		},
++		{
++			// Making filename* unconditionally authoritative closes the case
++			// above but relocates the same bypass to the opposite payload
++			// shape: swap which field carries the real name and a backend
++			// that resolves the plain "filename" instead would still be
++			// missed if only one reading reached FILES. Both readings are
++			// kept so 933110 fires either way.
++			Title: "fields swapped: real name in plain filename, decoy in filename* -- still reaches FILES",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="shell.php"; filename*=iso-8859-1''safe.jpg
++
++<?php system($_GET['c']); ?>
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{933110},
++							NonTriggeredRules: []int{200003, 200004},
++						},
++					},
++				},
++			},
++		},
++		{
++			// A percent-encoded separator is decoded by every backend that
++			// implements RFC 5987, so FILES has to carry the decoded name for
++			// an extension rule to see it.
++			Title: "percent-encoded filename* still reaches FILES decoded",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename*=UTF-8''shell%2Ephp
++
++<?php system($_GET['c']); ?>
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{933110},
++							NonTriggeredRules: []int{200003, 200004},
++						},
++					},
++				},
++			},
++		},
++		{
++			Title: "a filename* that is not charset'language'value raises MULTIPART_STRICT_ERROR",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename*=noquoteshere
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{200003},
++							NonTriggeredRules: []int{933110, 200004},
++						},
++					},
++				},
++			},
++		},
++		{
++			// The advisory tells operators to police the declared charset with
++			// an allowlist rule of their own. That rule has to stay quiet on
++			// ordinary parts: the charset collection is only populated when a
++			// part actually carries a filename*, so a plain upload leaves
++			// nothing for "!@within" to match. Setting it to an empty string
++			// for every part instead would make the anchored-regex form of the
++			// rule fire on every form field. Both forms are checked because
++			// they disagree: "" is trivially within any haystack, so the
++			// "!@within" form stays quiet either way, while "!@rx ^(...)$"
++			// does not match "" and so fires. Only the regex form actually
++			// distinguishes the two behaviours.
++			Title: "the recommended charset allowlist rule stays quiet without filename*",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="holiday.jpg"
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							NonTriggeredRules: []int{200010, 200011},
++						},
++					},
++				},
++			},
++		},
++		{
++			// And it has to fire when a filename* declares a charset outside
++			// the allowlist, or it protects nothing.
++			Title: "the recommended charset allowlist rule fires on an unlisted charset",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename*=shift_jis''shell.php
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules: []int{200010, 200011},
++						},
++					},
++				},
++			},
++		},
++		{
++			// A filename* that declares no charset at all. The advisory used
++			// to recommend "!@within", which never fires here: @within treats
++			// its parameter as the haystack, so an empty value is trivially
++			// contained and the negation is always false. The anchored regex
++			// catches it. This is why the advisory recommends the regex form.
++			Title: "an empty charset is caught by the regex allowlist, not by @within",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename*=''shell.php
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{200011},
++							NonTriggeredRules: []int{200010},
++						},
++					},
++				},
++			},
++		},
++		{
++			// RFC 5987 does not permit filename* to be a quoted-string. Coraza
++			// still unwraps it (so FILES/933110 sees what a backend such as
++			// Go's mime.ParseMediaType resolves), but the quoting itself is
++			// invalid and must not be absorbed silently.
++			Title: "a quoted filename* raises MULTIPART_INVALID_QUOTING but still reaches FILES",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename*="UTF-8''shell.php"
++
++<?php system($_GET['c']); ?>
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{200003, 200005, 933110},
++							NonTriggeredRules: []int{200004},
++						},
++					},
++				},
++			},
++		},
++		{
++			Title: "a repeated filename parameter raises MULTIPART_DUPLICATE_PART_HEADER",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename="shell.php"
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules:    []int{200003, 200004},
++							NonTriggeredRules: []int{933110},
++						},
++					},
++				},
++			},
++		},
++		{
++			// M4tteoP's review: MULTIPART_INVALID_QUOTING was never defaulted
++			// to "0" the way MULTIPART_DUPLICATE_PART_HEADER is, so logdata
++			// referencing it (as coraza.conf-recommended's rule 200003 does)
++			// printed an empty value here instead of "0" for a part that
++			// never had a quoted filename* at all.
++			Title: "MULTIPART_INVALID_QUOTING defaults to 0 without a quoted filename*",
++			Stages: []profile.Stage{
++				{
++					Stage: profile.SubStage{
++						Input: profile.StageInput{
++							URI:    "/upload",
++							Method: "POST",
++							Headers: map[string]string{
++								"Host":         "www.example.com",
++								"Content-Type": "multipart/form-data; boundary=--0000",
++							},
++							Data: `
++----0000
++Content-Disposition: form-data; name="upload"; filename="holiday.jpg"
++
++file content
++----0000--
++`,
++						},
++						Output: profile.ExpectedOutput{
++							TriggeredRules: []int{200012},
++							LogContains:    "MULTIPART_INVALID_QUOTING=0",
++						},
++					},
++				},
++			},
++		},
++	},
++	Rules: `
++SecRuleEngine DetectionOnly
++SecRequestBodyAccess On
++SecRule FILES|REQUEST_HEADERS:X-Filename "@rx .*\.ph(?:p\d*|tml|ar|ps|t|pt)\.*$" \
++    "id:933110,phase:2,block,capture,t:none,t:lowercase,t:removeWhitespace,msg:'PHP Injection Attack: PHP Script File Upload Found'"
++SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
++    "id:'200003',phase:2,t:none,log,pass,msg:'Multipart request body failed strict validation'"
++SecRule MULTIPART_DUPLICATE_PART_HEADER "@eq 1" \
++    "id:'200004',phase:2,t:none,log,pass,msg:'Multipart part repeats a header or a Content-Disposition parameter'"
++SecRule MULTIPART_INVALID_QUOTING "@eq 1" \
++    "id:'200005',phase:2,t:none,log,pass,msg:'filename* was wrapped in a quoted-string'"
++SecRule MULTIPART_FILENAME_CHARSET "!@within utf-8,iso-8859-1,us-ascii" \
++    "id:'200010',phase:2,t:none,t:lowercase,log,pass,msg:'filename* declares a charset outside the allowlist'"
++SecRule MULTIPART_FILENAME_CHARSET "!@rx ^(?:utf-8|iso-8859-1|us-ascii)$" \
++    "id:'200011',phase:2,t:none,t:lowercase,log,pass,msg:'same allowlist, anchored-regex form'"
++SecRule REQBODY_PROCESSOR "@streq MULTIPART" \
++    "id:'200012',phase:2,t:none,log,pass,logdata:'MULTIPART_INVALID_QUOTING=%{MULTIPART_INVALID_QUOTING}'"
++`,
++})
+diff --git a/types/variables/variables.go b/types/variables/variables.go
+--- a/types/variables/variables.go
++++ b/types/variables/variables.go
+@@ -138,6 +138,12 @@
+ 	FilesTmpContent = variables.FilesTmpContent
+ 	// MultipartFilename contains the multipart data from field FILENAME
+ 	MultipartFilename = variables.MultipartFilename
++	// MultipartFilenameCharset contains the RFC 5987 charset declared by a
++	// multipart part's filename* parameter, if any.
++	MultipartFilenameCharset = variables.MultipartFilenameCharset
++	// MultipartFilenameLanguage contains the RFC 5987 language tag declared
++	// by a multipart part's filename* parameter, if any.
++	MultipartFilenameLanguage = variables.MultipartFilenameLanguage
+ 	// MultipartName contains the multipart data from field NAME.
+ 	MultipartName = variables.MultipartName
+ 	// MatchedVarsNames is similar to MATCHED_VAR_NAME except that it is
+@@ -201,6 +207,12 @@
+ 	ResBodyProcessorErrorMsg = variables.ResBodyProcessorErrorMsg
+ 	// MultipartStrictError will be set to 1 when there is an error parsing multipart
+ 	MultipartStrictError = variables.MultipartStrictError
++	// MultipartDuplicatePartHeader will be set to 1 when a multipart part repeats a part
++	// header, or repeats a parameter inside its Content-Disposition header
++	MultipartDuplicatePartHeader = variables.MultipartDuplicatePartHeader
++	// MultipartInvalidQuoting will be set to 1 when a multipart part's "filename*"
++	// Content-Disposition parameter was quoted, which RFC 5987 does not permit
++	MultipartInvalidQuoting = variables.MultipartInvalidQuoting
+ 	// Time holds a formatted string representing the time (hour:minute:second).
+ 	Time = variables.Time
+ 	// TimeDay holds the current day of the month (1-31)
+
+===== coraza.conf-recommended:106-131 =====
+# Enforces strict validation by default for what is accepted in the
+# multipart/form-data request body. If the rule below proves to be
+# too strict consider changing it to detection-only.
+# Do NOT remove it, as it will catch many evasion attempts.
+#
+# MULTIPART_DUPLICATE_PART_HEADER and MULTIPART_INVALID_QUOTING are the two
+# contributors to MULTIPART_STRICT_ERROR that Coraza reports separately, so
+# the rule logs both to say why validation failed.
+# MULTIPART_DUPLICATE_PART_HEADER is set when a part repeats a header (two
+# Content-Disposition headers), or repeats a parameter inside its
+# Content-Disposition (two "filename" parameters). Backends disagree about
+# which copy wins, so the duplicate itself is the signal.
+# MULTIPART_INVALID_QUOTING is set when a part's "filename*" parameter was
+# wrapped in a quoted-string, which RFC 5987 does not permit.
+#
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+    "id:'200003',phase:2,t:none,log,deny,status:400, \
+    msg:'Multipart request body failed strict validation.', \
+    logdata:'MULTIPART_DUPLICATE_PART_HEADER=%{MULTIPART_DUPLICATE_PART_HEADER}, \
+    MULTIPART_INVALID_QUOTING=%{MULTIPART_INVALID_QUOTING}'"
+
+# Rejects requests when the argument limit has been reached and arguments
+# were silently dropped. Without this rule, an attacker can flood a request
+# with filler parameters to push a malicious payload past the limit,
+# causing it to be invisible to all ARGS-targeted rules.
+#
+
+===== experimental/plugins/plugintypes/transaction.go:40-130 =====
+// TransactionVariables has pointers to all the variables of the transaction
+type TransactionVariables interface {
+	// All iterates over all the variables in this TransactionVariables, invoking f for each.
+	// Results are passed in no defined order. If f returns false, iteration stops.
+	All(f func(v variables.RuleVariable, col collection.Collection) bool)
+
+	// Simple Variables
+	UrlencodedError() collection.Single
+	ResponseContentType() collection.Single
+	UniqueID() collection.Single
+	ArgsCombinedSize() collection.Collection
+	FilesCombinedSize() collection.Single
+	FullRequestLength() collection.Single
+	InboundDataError() collection.Single
+	MatchedVar() collection.Single
+	MatchedVarName() collection.Single
+	MultipartDataAfter() collection.Single
+	MultipartPartHeaders() collection.Map
+	OutboundDataError() collection.Single
+	QueryString() collection.Single
+	RemoteAddr() collection.Single
+	RemoteHost() collection.Single
+	RemotePort() collection.Single
+	RequestBodyError() collection.Single
+	RequestBodyErrorMsg() collection.Single
+	RequestBodyProcessorError() collection.Single
+	RequestBodyProcessorErrorMsg() collection.Single
+	RequestBodyProcessor() collection.Single
+	RequestBasename() collection.Single
+	RequestBody() collection.Single
+	RequestBodyLength() collection.Single
+	RequestFilename() collection.Single
+	RequestLine() collection.Single
+	RequestMethod() collection.Single
+	RequestProtocol() collection.Single
+	RequestURI() collection.Single
+	RequestURIRaw() collection.Single
+	ResponseBody() collection.Single
+	ResponseArgs() collection.Map
+	ResponseContentLength() collection.Single
+	ResponseProtocol() collection.Single
+	ResponseStatus() collection.Single
+	ResponseBodyProcessor() collection.Single
+	ServerAddr() collection.Single
+	ServerName() collection.Single
+	ServerPort() collection.Single
+	HighestSeverity() collection.Single
+	StatusLine() collection.Single
+	Env() collection.Map
+	TX() collection.Map
+	Rule() collection.Map
+	Duration() collection.Single
+	Args() collection.Keyed
+	ArgsGet() collection.Map
+	ArgsPost() collection.Map
+	ArgsPath() collection.Map
+	FilesTmpNames() collection.Map
+	Geo() collection.Map
+	Files() collection.Map
+	RequestCookies() collection.Map
+	RequestHeaders() collection.Map
+	ResponseHeaders() collection.Map
+	MultipartName() collection.Map
+	MatchedVarsNames() collection.Keyed
+	MultipartFilename() collection.Map
+	MultipartFilenameCharset() collection.Map
+	MultipartFilenameLanguage() collection.Map
+	MatchedVars() collection.Map
+	FilesSizes() collection.Map
+	FilesNames() collection.Map
+	FilesTmpContent() collection.Map
+	ResponseHeadersNames() collection.Keyed
+	RequestHeadersNames() collection.Keyed
+	RequestCookiesNames() collection.Keyed
+	XML() collection.Map
+	RequestXML() collection.Map
+	ResponseXML() collection.Map
+	ArgsNames() collection.Keyed
+	ArgsGetNames() collection.Keyed
+	ArgsPostNames() collection.Keyed
+	MultipartStrictError() collection.Single
+
+	// MultipartDuplicatePartHeader is 1 when a multipart part repeated a part header or a
+	// Content-Disposition parameter
+	MultipartDuplicatePartHeader() collection.Single
+
+	// MultipartInvalidQuoting is 1 when a multipart part's "filename*" Content-Disposition
+	// parameter was quoted, which RFC 5987 does not permit
+	MultipartInvalidQuoting() collection.Single
+	ArgumentsLimitReached() collection.Single
+}
+
+===== internal/bodyprocessors/multipart.go:22-182 =====
+func (mbp *multipartBodyProcessor) ProcessRequest(reader io.Reader, v plugintypes.TransactionVariables, options plugintypes.BodyProcessorOptions) error {
+	mimeType := options.Mime
+	storagePath := options.StoragePath
+	mediaType, params, err := mime.ParseMediaType(mimeType)
+	if err != nil {
+		v.MultipartStrictError().(*collections.Single).Set("1")
+		return err
+	}
+	if !strings.HasPrefix(mediaType, "multipart/") {
+		return errors.New("not a multipart body")
+	}
+	mr := multipart.NewReader(reader, params["boundary"])
+	totalSize := int64(0)
+	filesCol := v.Files()
+	filesTmpNamesCol := v.FilesTmpNames()
+	fileSizesCol := v.FilesSizes()
+	postCol := v.ArgsPost()
+	filesCombinedSizeCol := v.FilesCombinedSize()
+	filesNamesCol := v.FilesNames()
+	headersNames := v.MultipartPartHeaders()
+	multipartFilenameCol := v.MultipartFilename()
+	multipartFilenameCharsetCol := v.MultipartFilenameCharset()
+	multipartFilenameLanguageCol := v.MultipartFilenameLanguage()
+	multipartNameCol := v.MultipartName()
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			v.MultipartStrictError().(*collections.Single).Set("1")
+			return err
+		}
+		partName := p.FormName()
+		duplicateHeader := false
+		for key, values := range p.Header {
+			if len(values) > 1 {
+				duplicateHeader = true
+			}
+			for _, value := range values {
+				headersNames.Add(partName, fmt.Sprintf("%s: %s", key, value))
+			}
+		}
+		fields := originFileName(p)
+		if duplicateHeader || fields.duplicateParam {
+			v.MultipartDuplicatePartHeader().(*collections.Single).Set("1")
+		}
+		if fields.invalidQuoting {
+			v.MultipartInvalidQuoting().(*collections.Single).Set("1")
+		}
+		if duplicateHeader || fields.duplicateParam || fields.malformed || fields.invalidQuoting {
+			v.MultipartStrictError().(*collections.Single).Set("1")
+		}
+		// Add, not Set: distinct parts sharing one "name" (e.g. a multi-file
+		// input) must each keep their own filename visible to rules. Set
+		// would let the last part silently overwrite the ones before it,
+		// the same class of bypass this advisory already covers -- see
+		// ModSecurity's [ADVISORY-ID], which names this "a second,
+		// distinct bypass" fixed by keeping MULTIPART_FILENAME/_NAME as
+		// multi-valued collections rather than single overwritable slots.
+		multipartNameCol.Add(partName, partName)
+		if fields.filename != "" {
+			multipartFilenameCol.Add(partName, fields.filename)
+		}
+		// altFilename is the reading a backend using different filename*
+		// precedence than Coraza would resolve instead: added alongside the
+		// primary one rather than picking a side, so a rule matches whichever
+		// name is actually used downstream.
+		if fields.altFilename != "" {
+			multipartFilenameCol.Add(partName, fields.altFilename)
+		}
+		if fields.hasExtended {
+			multipartFilenameCharsetCol.Add(partName, fields.charset)
+			multipartFilenameLanguageCol.Add(partName, fields.language)
+		}
+		// if is a file
+		filename := fields.filename
+		if filename == "" {
+			// An extended "filename*" that decodes to the empty string (e.g.
+			// filename*=utf-8'') would otherwise misclassify the part as a
+			// field even though a non-empty plain "filename" is present --
+			// PHP, Go mime/multipart, python-multipart and formidable all
+			// still resolve it as a file. See [ADVISORY-ID] review.
+			filename = fields.altFilename
+		}
+		if filename != "" {
+			var size int64
+			seenUnexpectedEOF := false
+			if environment.HasAccessToFS {
+				// Only copy file to temp when not running in TinyGo
+				temp, err := os.CreateTemp(storagePath, "crzmp*")
+				if err != nil {
+					v.MultipartStrictError().(*collections.Single).Set("1")
+					return err
+				}
+				sz, err := io.Copy(temp, p)
+				if cerr := temp.Close(); cerr != nil && err == nil {
+					err = cerr
+				}
+				// Record the temp file before checking the copy/close error: it is
+				// already on disk at this point on every path, and only a name in
+				// FILES_TMPNAMES gets cleaned up when the transaction closes.
+				filesTmpNamesCol.Add("", temp.Name())
+				if err != nil {
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						v.MultipartStrictError().(*collections.Single).Set("1")
+						return err
+					}
+					v.MultipartStrictError().(*collections.Single).Set("1")
+					seenUnexpectedEOF = true
+				}
+				size = sz
+			} else {
+				sz, err := io.Copy(io.Discard, p)
+				if err != nil {
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						v.MultipartStrictError().(*collections.Single).Set("1")
+						return err
+					}
+					v.MultipartStrictError().(*collections.Single).Set("1")
+					seenUnexpectedEOF = true
+				}
+				size = sz
+			}
+			totalSize += size
+			filesCol.Add("", filename)
+			fileSizesCol.SetIndex(filename, 0, fmt.Sprintf("%d", size))
+			if fields.altFilename != "" && fields.altFilename != filename {
+				// Same part, same bytes, same size -- just a second name a
+				// differently-implemented backend might resolve instead.
+				// (Skipped when equal to filename: that happens when
+				// fields.filename was empty and altFilename was already
+				// promoted to primary above -- not two distinct readings.)
+				filesCol.Add("", fields.altFilename)
+				fileSizesCol.SetIndex(fields.altFilename, 0, fmt.Sprintf("%d", size))
+			}
+			filesNamesCol.Add("", p.FormName())
+			filesCombinedSizeCol.(*collections.Single).Set(fmt.Sprintf("%d", totalSize))
+			if seenUnexpectedEOF {
+				break
+			}
+		} else {
+			// if is a field
+			data, err := io.ReadAll(p)
+			if err != nil {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					v.MultipartStrictError().(*collections.Single).Set("1")
+					return err
+				}
+				v.MultipartStrictError().(*collections.Single).Set("1")
+			}
+			totalSize += int64(len(data))
+			postCol.Add(p.FormName(), string(data))
+			filesCombinedSizeCol.(*collections.Single).Set(fmt.Sprintf("%d", totalSize))
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+===== internal/bodyprocessors/multipart.go:184-521 =====
+func (mbp *multipartBodyProcessor) ProcessResponse(_ io.Reader, _ plugintypes.TransactionVariables, options plugintypes.BodyProcessorOptions) error {
+	return nil
+}
+
+var (
+	_ plugintypes.BodyProcessor = (*multipartBodyProcessor)(nil)
+)
+
+// filenameFields holds the effective filename of a multipart Part, plus the
+// RFC 5987 charset/language its Content-Disposition "filename*" parameter
+// declared, if any (both empty when the part has no "filename*").
+type filenameFields struct {
+	filename string
+	// altFilename is the plain "filename" parameter's value when a
+	// well-formed "filename*" was also present and picked a different value.
+	// A rule-visible backend may resolve either reading depending on its own
+	// parser, so both are surfaced (see originFileName) rather than the
+	// engine silently discarding one. Empty when there is only one reading.
+	altFilename string
+	charset     string
+	language    string
+	// hasExtended reports whether a well-formed "filename*" parameter was
+	// found, independent of whether charset/language themselves are empty
+	// (language is optional and legitimately blank even when present).
+	hasExtended bool
+	// malformed reports that a Content-Disposition header was present but
+	// could not be parsed, or carried a "filename*" that did not match the
+	// RFC 5987 "charset'[language]'value" shape at all. The part is still
+	// processed with whatever plain "filename" could be recovered; the flag
+	// exists so the caller can raise MULTIPART_STRICT_ERROR rather than
+	// dropping the discrepancy silently.
+	malformed bool
+	// duplicateParam reports that a parameter name appeared more than once
+	// in the Content-Disposition header (e.g. two "filename" parameters).
+	duplicateParam bool
+	// invalidQuoting reports that "filename*" was wrapped in a quoted-string,
+	// which RFC 5987 does not permit for ext-value. The value is still
+	// unwrapped and used (see originFileName) rather than dropped, but the
+	// flag lets the caller raise MULTIPART_INVALID_QUOTING/STRICT_ERROR for
+	// the discrepancy.
+	invalidQuoting bool
+}
+
+// originFileName returns the effective filename of the Part's
+// Content-Disposition header, together with the charset/language declared by
+// an RFC 5987 extended "filename*" parameter, if present.
+//
+// This intentionally does not rely on mime.ParseMediaType's own handling of
+// "filename*": the stdlib only decodes it when the declared charset is
+// exactly "us-ascii" or "utf-8" (mime/mediatype.go's decode2231Enc), silently
+// leaving any other charset -- including "iso-8859-1", which RFC 5987
+// explicitly permits -- undecoded, with no error and no way for a caller to
+// detect it happened. That let an attacker present a decoy plain "filename"
+// to Coraza while the real filename, carried in "filename*" under an
+// unrecognized charset, reached the backend untouched. See
+// [ADVISORY-ID].
+//
+// mime.ParseMediaType is still used for overall header validation (rejecting
+// malformed headers and conflicting duplicate parameters); findFilenameStar
+// independently locates "filename*" in the same raw header text to extract
+// its charset/language/value without that restriction. Per RFC 7578 section
+// 4.2, when both are present "filename*" is authoritative over "filename" for
+// the primary filename field -- but a backend that itself does not implement
+// that precedence (or implements it differently) may resolve the plain
+// "filename" instead, so the discarded reading is returned as altFilename
+// rather than dropped: the caller adds both to FILES/MULTIPART_FILENAME so a
+// rule catches either interpretation.
+//
+// The charset and language are exposed as-is (not validated against the RFC
+// 5987 grammar, and not used to transcode the filename -- it is always the
+// raw percent-decoded bytes). A malformed "filename*" (not matching the
+// "charset'[language]'value" shape at all) falls back to the plain "filename"
+// parameter with empty charset/language, and reports itself through the
+// malformed field so the discrepancy is still visible to rules.
+func originFileName(p *multipart.Part) filenameFields {
+	cd := p.Header.Get("Content-Disposition")
+	var f filenameFields
+
+	_, dispositionParams, err := mime.ParseMediaType(cd)
+	if err != nil {
+		// A part with no Content-Disposition at all simply carries no
+		// filename; only a header that is present but unparseable is a
+		// discrepancy worth surfacing.
+		if cd != "" {
+			f.malformed = true
+			f.duplicateParam = hasDuplicateParam(cd)
+		}
+		return f
+	}
+	plainFilename := dispositionParams["filename"]
+	f.filename = plainFilename
+
+	raw, ok := findFilenameStar(cd)
+	if !ok {
+		if hasFilenameContinuation(cd) {
+			// An RFC 2231 numbered continuation ("filename*0=", "filename*0*=",
+			// ...) is not reassembled and decoded here -- a form real browsers
+			// never emit, resolved by only a minority of backends (e.g.
+			// Werkzeug/Flask). mime.ParseMediaType partially handles a single
+			// continuation piece itself, blanking or silently overwriting
+			// dispositionParams["filename"] with the continuation's own
+			// (possibly still-encoded) value -- reliably for a utf-8/us-ascii
+			// continuation, but unreliably otherwise (see the bare "filename*"
+			// handling above). Neither reading is dropped: "filename" is
+			// reparsed directly from the raw header as the primary value, and
+			// plainFilename (mime.ParseMediaType's own, possibly
+			// continuation-resolved reading) is kept as altFilename when it
+			// differs, so a rule matches whichever one a given backend
+			// actually resolves -- the same "don't pick a side" principle
+			// already applied to the bare "filename*" case. malformed is still
+			// set so MULTIPART_STRICT_ERROR fires: Coraza does not reassemble
+			// or decode the continuation itself, so its own resolved value may
+			// still disagree with a backend that does. See [ADVISORY-ID]
+			// review.
+			f.malformed = true
+			if rawPlain, pok := findParam(cd, "filename"); pok {
+				if unquoted, wasQuoted := unquoteIfQuoted(rawPlain); wasQuoted {
+					rawPlain = unquoted
+				}
+				f.filename = rawPlain
+				if plainFilename != "" && plainFilename != rawPlain {
+					f.altFilename = plainFilename
+				}
+			}
+		}
+		return f
+	}
+	// RFC 5987 does not permit ext-value to be a quoted-string, but a
+	// general Content-Disposition parameter parser -- Go's mime.ParseMediaType
+	// included -- accepts a quoted-string for any parameter, filename*
+	// included. Matching that keeps Coraza's parsed value the same as what
+	// the backend resolves; without it, the literal quote characters end up
+	// inside the filename and charset, breaking anchored rules. See
+	// [ADVISORY-ID]. The quoting is still invalid RFC 5987, though, so
+	// it is surfaced via MULTIPART_INVALID_QUOTING rather than accepted
+	// silently -- ModSecurity's equivalent parser rejects a quoted filename*
+	// outright rather than normalizing it.
+	if unquoted, wasQuoted := unquoteIfQuoted(raw); wasQuoted {
+		raw = unquoted
+		f.invalidQuoting = true
+	}
+	parts := strings.SplitN(raw, "'", 3)
+	if len(parts) != 3 {
+		f.malformed = true
+		return f
+	}
+	filename, invalidEscape := percentDecodeLenient(parts[2])
+	f.filename = filename
+	f.charset, f.language, f.hasExtended = parts[0], parts[1], true
+	// plainFilename (from dispositionParams) cannot be trusted for the
+	// altFilename comparison: mime.ParseMediaType decodes "filename*" itself
+	// for utf-8/us-ascii charsets and overwrites the "filename" map entry
+	// with that same decoded value, so plainFilename may already equal
+	// filename rather than reflect what the plain "filename" parameter
+	// actually said. Parse it independently, the same way filename* already
+	// is, instead of relying on the stdlib's own precedence handling.
+	if rawPlain, ok := findParam(cd, "filename"); ok {
+		if unquoted, wasQuoted := unquoteIfQuoted(rawPlain); wasQuoted {
+			rawPlain = unquoted
+		}
+		if rawPlain != "" && rawPlain != filename {
+			f.altFilename = rawPlain
+		}
+	}
+	// An unresolvable "%" escape leaves the raw bytes in place (see
+	// percentDecodeLenient) rather than falling back to a decoy plain
+	// filename, but it must still raise MULTIPART_STRICT_ERROR: a backend
+	// decoding the same escape differently (or rejecting it outright, as
+	// ModSecurity's [ADVISORY-ID] fix does) is exactly the kind of
+	// discrepancy this advisory exists to surface.
+	if invalidEscape {
+		f.malformed = true
+	}
+	return f
+}
+
+// unquoteIfQuoted strips a surrounding RFC 2045 quoted-string from s,
+// unescaping any backslash-escaped character, and reports whether s was
+// quoted at all. s is returned unchanged with ok=false when it is not a
+// quoted-string (no surrounding double quotes).
+func unquoteIfQuoted(s string) (unquoted string, ok bool) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return s, false
+	}
+	inner := s[1 : len(s)-1]
+	var buf strings.Builder
+	buf.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+		}
+		buf.WriteByte(inner[i])
+	}
+	return buf.String(), true
+}
+
+// findFilenameStar scans a Content-Disposition-style parameter list for a
+// "filename*" parameter and returns its raw (still percent-encoded) value.
+func findFilenameStar(s string) (rawValue string, ok bool) {
+	return findParam(s, "filename*")
+}
+
+// hasFilenameContinuation reports whether s declares an RFC 2231 numbered
+// continuation of "filename" -- a parameter named "filename*N" or
+// "filename*N*" for some decimal N (e.g. "filename*0=", "filename*1*=") --
+// as distinct from the bare "filename*" extended parameter itself.
+func hasFilenameContinuation(s string) bool {
+	found := false
+	forEachParam(s, func(seg string) bool {
+		key, _, ok := strings.Cut(seg, "=")
+		if !ok {
+			return true
+		}
+		key = strings.TrimSuffix(strings.TrimSpace(key), "*")
+		digits, ok := strings.CutPrefix(strings.ToLower(key), "filename*")
+		if !ok || digits == "" {
+			return true
+		}
+		for _, c := range digits {
+			if c < '0' || c > '9' {
+				return true
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+// findParam scans a Content-Disposition-style parameter list for a parameter
+// named key (case-insensitive) and returns its raw value, honoring
+// quoted-string boundaries so that a ';' or the substring "key=" appearing
+// inside another parameter's quoted value (e.g. a crafted plain "filename")
+// is never mistaken for a parameter separator or name.
+func findParam(s, key string) (rawValue string, ok bool) {
+	forEachParam(s, func(seg string) bool {
+		k, value, found := strings.Cut(seg, "=")
+		if !found || !strings.EqualFold(strings.TrimSpace(k), key) {
+			return true
+		}
+		rawValue, ok = strings.TrimSpace(value), true
+		return false
+	})
+	return rawValue, ok
+}
+
+// hasDuplicateParam reports whether a parameter name occurs more than once in
+// a Content-Disposition-style parameter list. It is only consulted once
+// mime.ParseMediaType has already rejected the header -- the stdlib treats a
+// repeated parameter name as a parse error -- so its allocation stays off the
+// path taken by well-formed parts.
+func hasDuplicateParam(s string) bool {
+	var seen []string
+	duplicate := false
+	forEachParam(s, func(seg string) bool {
+		key, _, found := strings.Cut(seg, "=")
+		if !found {
+			return true
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		for _, k := range seen {
+			if k == key {
+				duplicate = true
+				return false
+			}
+		}
+		seen = append(seen, key)
+		return true
+	})
+	return duplicate
+}
+
+// forEachParam walks a Content-Disposition-style parameter list, calling fn
+// with each "name=value" segment, and stops early when fn returns false.
+func forEachParam(s string, fn func(seg string) bool) {
+	inQuotes := false
+	segStart := 0
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && inQuotes:
+			i++ // an escaped character inside a quoted-string is never a boundary
+		case s[i] == '"':
+			inQuotes = !inQuotes
+		case s[i] == ';' && !inQuotes:
+			if !fn(s[segStart:i]) {
+				return
+			}
+			segStart = i + 1
+		}
+	}
+	fn(s[segStart:])
+}
+
+// percentDecodeLenient percent-decodes %XX escapes in s. A '%' not followed
+// by two valid hex digits is left untouched rather than rejecting the whole
+// value: this feeds a rule-matching string, not a filesystem path, so making
+// a malformed escape visible as-is is preferable to hiding it behind an
+// error and falling back to a possibly attacker-controlled decoy filename.
+// invalidEscape reports whether such an unresolvable "%" was found, so the
+// caller can still raise MULTIPART_STRICT_ERROR for the discrepancy.
+func percentDecodeLenient(s string) (decoded string, invalidEscape bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var buf strings.Builder
+	buf.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok := fromHex(s[i+1]); ok {
+				if lo, ok := fromHex(s[i+2]); ok {
+					buf.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		buf.WriteByte(s[i])
+		if s[i] == '%' {
+			invalidEscape = true
+		}
+	}
+	return buf.String(), invalidEscape
+}
+
+func fromHex(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func init() {
+
+===== internal/corazawaf/rule_multiphase.go:40-249 =====
+// minPhase returns the earliest phase a variable may be populated.
+// NOTE: variables.Args and variables.ArgsNames should ideally be evaluated
+// both in phase 1 and 2, but rules can set state in the transaction, e.g. a
+// counter, which prevents evaluating any variable multiple times.
+func minPhase(v variables.RuleVariable) types.RulePhase {
+	switch v {
+	case variables.ResponseContentType:
+		return types.PhaseResponseHeaders
+	case variables.UniqueID:
+		return types.PhaseRequestHeaders
+	case variables.Time:
+		return types.PhaseRequestHeaders
+	case variables.TimeDay:
+		return types.PhaseRequestHeaders
+	case variables.TimeEpoch:
+		return types.PhaseRequestHeaders
+	case variables.TimeHour:
+		return types.PhaseRequestHeaders
+	case variables.TimeMin:
+		return types.PhaseRequestHeaders
+	case variables.TimeMon:
+		return types.PhaseRequestHeaders
+	case variables.TimeSec:
+		return types.PhaseRequestHeaders
+	case variables.TimeWday:
+		return types.PhaseRequestHeaders
+	case variables.TimeYear:
+		return types.PhaseRequestHeaders
+	case variables.ArgsCombinedSize:
+		// Size changes between phase 1 and 2 so evaluate both times
+		return types.PhaseRequestHeaders
+	case variables.FilesCombinedSize:
+		return types.PhaseRequestBody
+	case variables.FullRequestLength:
+		// Not populated by Coraza
+		return types.PhaseRequestBody
+	case variables.InboundDataError:
+		// Not populated by Coraza
+		return types.PhaseRequestBody
+	case variables.MatchedVar:
+		// MatchedVar is only for logging, not evaluation
+		return types.PhaseUnknown
+	case variables.MatchedVarName:
+		// MatchedVar is only for logging, not evaluation
+		return types.PhaseUnknown
+	// MultipartBoundaryWhitespace kept for compatibility
+	case variables.MultipartDataAfter:
+		// Not populated by Coraza
+		return types.PhaseRequestBody
+	case variables.MultipartDuplicatePartHeader:
+		return types.PhaseRequestBody
+	case variables.MultipartInvalidQuoting:
+		return types.PhaseRequestBody
+	case variables.OutboundDataError:
+		return types.PhaseResponseBody
+	case variables.QueryString:
+		return types.PhaseRequestHeaders
+	case variables.RemoteAddr:
+		return types.PhaseRequestHeaders
+	case variables.RemoteHost:
+		// Not implemented
+		return types.PhaseRequestHeaders
+	case variables.RemotePort:
+		return types.PhaseRequestHeaders
+	case variables.ReqbodyError:
+		return types.PhaseRequestBody
+	case variables.ReqbodyErrorMsg:
+		return types.PhaseRequestBody
+	case variables.ReqbodyProcessorError:
+		return types.PhaseRequestBody
+	case variables.ReqbodyProcessorErrorMsg:
+		return types.PhaseRequestBody
+	case variables.ReqbodyProcessor:
+		// Configuration of Coraza itself, though shouldn't be used in phases
+		return types.PhaseUnknown
+	case variables.RequestBasename:
+		return types.PhaseRequestHeaders
+	case variables.RequestBody:
+		return types.PhaseRequestBody
+	case variables.RequestBodyLength:
+		return types.PhaseRequestBody
+	case variables.RequestFilename:
+		return types.PhaseRequestHeaders
+	case variables.RequestLine:
+		return types.PhaseRequestHeaders
+	case variables.RequestMethod:
+		return types.PhaseRequestHeaders
+	case variables.RequestProtocol:
+		return types.PhaseRequestHeaders
+	case variables.RequestURI:
+		return types.PhaseRequestHeaders
+	case variables.RequestURIRaw:
+		return types.PhaseRequestHeaders
+	case variables.ResponseBody:
+		return types.PhaseResponseBody
+	case variables.ResponseContentLength:
+		return types.PhaseResponseBody
+	case variables.ResponseProtocol:
+		return types.PhaseResponseHeaders
+	case variables.ResponseStatus:
+		return types.PhaseResponseHeaders
+	case variables.ServerAddr:
+		// Configuration of the server itself
+		return types.PhaseRequestHeaders
+	case variables.ServerName:
+		// Configuration of the server itself
+		return types.PhaseRequestHeaders
+	case variables.ServerPort:
+		// Configuration of the server itself
+		return types.PhaseRequestHeaders
+	case variables.HighestSeverity:
+		// Result of matching, not used in phaes
+		return types.PhaseUnknown
+	case variables.StatusLine:
+		return types.PhaseResponseHeaders
+	case variables.Duration:
+		// If used in matching, would need to be defined for multiple inferredPhases to make sense
+		return types.PhaseUnknown
+	case variables.ResponseHeadersNames:
+		return types.PhaseResponseHeaders
+	case variables.RequestHeadersNames:
+		return types.PhaseRequestHeaders
+	case variables.Args:
+		// Updated between headers and body
+		return types.PhaseRequestBody
+	case variables.ArgsGet:
+		return types.PhaseRequestHeaders
+	case variables.ArgsPost:
+		return types.PhaseRequestBody
+	case variables.ArgsPath:
+		return types.PhaseRequestHeaders
+	case variables.FilesSizes:
+		return types.PhaseRequestBody
+	case variables.FilesNames:
+		return types.PhaseRequestBody
+	case variables.FilesTmpContent:
+		// Not populated by Coraza
+		return types.PhaseRequestBody
+	case variables.MultipartFilename:
+		return types.PhaseRequestBody
+	case variables.MultipartFilenameCharset:
+		return types.PhaseRequestBody
+	case variables.MultipartFilenameLanguage:
+		return types.PhaseRequestBody
+	case variables.MultipartName:
+		return types.PhaseRequestBody
+	case variables.MatchedVarsNames:
+		// Result of execution, not used in inferredPhases
+		return types.PhaseUnknown
+	case variables.MatchedVars:
+		// Result of execution, not used in inferredPhases
+		return types.PhaseUnknown
+	case variables.Files:
+		return types.PhaseRequestBody
+	case variables.RequestCookies:
+		return types.PhaseRequestHeaders
+	case variables.RequestHeaders:
+		return types.PhaseRequestHeaders
+	case variables.ResponseHeaders:
+		return types.PhaseResponseHeaders
+	case variables.Geo:
+		// Not populated by Coraza
+		return types.PhaseRequestHeaders
+	case variables.RequestCookiesNames:
+		return types.PhaseRequestHeaders
+	case variables.FilesTmpNames:
+		return types.PhaseRequestBody
+	case variables.ArgsNames:
+		// Updated between headers and body
+		return types.PhaseRequestBody
+	case variables.ArgsGetNames:
+		return types.PhaseRequestHeaders
+	case variables.ArgsPostNames:
+		return types.PhaseRequestBody
+	case variables.TX:
+		return types.PhaseUnknown
+	case variables.Rule:
+		// Shouldn't be used in phases
+		return types.PhaseUnknown
+	case variables.JSON:
+		return types.PhaseRequestBody
+	case variables.Env:
+		return types.PhaseRequestHeaders
+	case variables.UrlencodedError:
+		return types.PhaseRequestHeaders
+	case variables.URIParseError:
+		return types.PhaseRequestHeaders
+	case variables.ResponseArgs:
+		return types.PhaseResponseBody
+	case variables.ResponseXML:
+		return types.PhaseResponseBody
+	case variables.RequestXML:
+		return types.PhaseRequestBody
+	case variables.XML:
+		return types.PhaseRequestBody
+	case variables.MultipartPartHeaders:
+		return types.PhaseRequestBody
+	}
+
+	return types.PhaseUnknown
+}
+
+// TODO(anuraaga): This is effectively lazily computing the min phase of a rule with chain the first
+// time we evaluate the rule. Instead, we should do this at parse time, but this will require a
+// large-ish refactoring of the parser, which adds parent rules to a rule group before preparing
+// the child rules. In the meantime, only evaluating this once should allow performance to be fine.
+//
+// chainMinPhase is the minimum phase among all the rules in which the chained rule may match.
+// We evaluate the min possible phase for each rule in the chain and we take the minimum in common
+// If we reached this point, it means that the parent rule already reached its min phase.
+
+===== internal/corazawaf/transaction.go:150-339 =====
+func (tx *Transaction) Collection(idx variables.RuleVariable) collection.Collection {
+	switch idx {
+	case variables.ResponseContentType:
+		return tx.variables.responseContentType
+	case variables.UniqueID:
+		return tx.variables.uniqueID
+	case variables.ArgsCombinedSize:
+		return tx.variables.argsCombinedSize
+	case variables.FilesCombinedSize:
+		return tx.variables.filesCombinedSize
+	case variables.FullRequestLength:
+		return tx.variables.fullRequestLength
+	case variables.InboundDataError:
+		return tx.variables.inboundDataError
+	case variables.MatchedVar:
+		return tx.variables.matchedVar
+	case variables.MatchedVarName:
+		return tx.variables.matchedVarName
+	case variables.MultipartDataAfter:
+		return tx.variables.multipartDataAfter
+	case variables.OutboundDataError:
+		return tx.variables.outboundDataError
+	case variables.QueryString:
+		return tx.variables.queryString
+	case variables.RemoteAddr:
+		return tx.variables.remoteAddr
+	case variables.RemoteHost:
+		return tx.variables.remoteHost
+	case variables.RemotePort:
+		return tx.variables.remotePort
+	case variables.ReqbodyError:
+		return tx.variables.reqbodyError
+	case variables.ReqbodyErrorMsg:
+		return tx.variables.reqbodyErrorMsg
+	case variables.ReqbodyProcessorError:
+		return tx.variables.reqbodyProcessorError
+	case variables.ReqbodyProcessorErrorMsg:
+		return tx.variables.reqbodyProcessorErrorMsg
+	case variables.ReqbodyProcessor:
+		return tx.variables.reqbodyProcessor
+	case variables.RequestBasename:
+		return tx.variables.requestBasename
+	case variables.RequestBody:
+		return tx.variables.requestBody
+	case variables.RequestBodyLength:
+		return tx.variables.requestBodyLength
+	case variables.RequestFilename:
+		return tx.variables.requestFilename
+	case variables.RequestLine:
+		return tx.variables.requestLine
+	case variables.RequestMethod:
+		return tx.variables.requestMethod
+	case variables.RequestProtocol:
+		return tx.variables.requestProtocol
+	case variables.RequestURI:
+		return tx.variables.requestURI
+	case variables.RequestURIRaw:
+		return tx.variables.requestURIRaw
+	case variables.ResponseBody:
+		return tx.variables.responseBody
+	case variables.ResponseContentLength:
+		return tx.variables.responseContentLength
+	case variables.ResponseProtocol:
+		return tx.variables.responseProtocol
+	case variables.ResponseStatus:
+		return tx.variables.responseStatus
+	case variables.ServerAddr:
+		return tx.variables.serverAddr
+	case variables.ServerName:
+		return tx.variables.serverName
+	case variables.ServerPort:
+		return tx.variables.serverPort
+	case variables.HighestSeverity:
+		return tx.variables.highestSeverity
+	case variables.StatusLine:
+		return tx.variables.statusLine
+	case variables.Duration:
+		return tx.variables.duration
+	case variables.ResponseHeadersNames:
+		return tx.variables.responseHeadersNames
+	case variables.RequestHeadersNames:
+		return tx.variables.requestHeadersNames
+	case variables.Args:
+		return tx.variables.args
+	case variables.ArgsGet:
+		return tx.variables.argsGet
+	case variables.ArgsPost:
+		return tx.variables.argsPost
+	case variables.ArgsPath:
+		return tx.variables.argsPath
+	case variables.FilesSizes:
+		return tx.variables.filesSizes
+	case variables.FilesNames:
+		return tx.variables.filesNames
+	case variables.FilesTmpContent:
+		return tx.variables.filesTmpContent
+	case variables.MultipartFilename:
+		return tx.variables.multipartFilename
+	case variables.MultipartFilenameCharset:
+		return tx.variables.multipartFilenameCharset
+	case variables.MultipartFilenameLanguage:
+		return tx.variables.multipartFilenameLanguage
+	case variables.MultipartName:
+		return tx.variables.multipartName
+	case variables.MatchedVarsNames:
+		return tx.variables.matchedVarsNames
+	case variables.MatchedVars:
+		return tx.variables.matchedVars
+	case variables.Files:
+		return tx.variables.files
+	case variables.RequestCookies:
+		return tx.variables.requestCookies
+	case variables.RequestHeaders:
+		return tx.variables.requestHeaders
+	case variables.ResponseHeaders:
+		return tx.variables.responseHeaders
+	case variables.Geo:
+		return tx.variables.geo
+	case variables.RequestCookiesNames:
+		return tx.variables.requestCookiesNames
+	case variables.FilesTmpNames:
+		return tx.variables.filesTmpNames
+	case variables.ArgsNames:
+		return tx.variables.argsNames
+	case variables.ArgsGetNames:
+		return tx.variables.argsGetNames
+	case variables.ArgsPostNames:
+		return tx.variables.argsPostNames
+	case variables.ResBodyProcessor:
+		return tx.variables.resBodyProcessor
+	case variables.TX:
+		return tx.variables.tx
+	case variables.Rule:
+		return tx.variables.rule
+	case variables.JSON:
+		// TODO(anuraaga): This collection seems to be missing.
+		return nil
+	case variables.Env:
+		return tx.variables.env
+	case variables.UrlencodedError:
+		return tx.variables.urlencodedError
+	case variables.URIParseError:
+		return tx.variables.uriParseError
+	case variables.ResponseArgs:
+		return tx.variables.responseArgs
+	case variables.ResponseXML:
+		return tx.variables.responseXML
+	case variables.RequestXML:
+		return tx.variables.requestXML
+	case variables.XML:
+		return tx.variables.xml
+	case variables.MultipartPartHeaders:
+		return tx.variables.multipartPartHeaders
+	case variables.MultipartStrictError:
+		return tx.variables.multipartStrictError
+	case variables.MultipartDuplicatePartHeader:
+		return tx.variables.multipartDuplicatePartHeader
+	case variables.MultipartInvalidQuoting:
+		return tx.variables.multipartInvalidQuoting
+	case variables.Time:
+		return tx.variables.time
+	case variables.TimeDay:
+		return tx.variables.timeDay
+	case variables.TimeEpoch:
+		return tx.variables.timeEpoch
+	case variables.TimeHour:
+		return tx.variables.timeHour
+	case variables.TimeMin:
+		return tx.variables.timeMin
+	case variables.TimeMon:
+		return tx.variables.timeMon
+	case variables.TimeSec:
+		return tx.variables.timeSec
+	case variables.TimeWday:
+		return tx.variables.timeWday
+	case variables.TimeYear:
+		return tx.variables.timeYear
+	case variables.ArgumentsLimitReached:
+		return tx.variables.argumentsLimitReached
+	}
+
+	return collections.Noop
+}
+
+// Interrupt sets the interruption for the transaction.
+// It complies with DetectionOnly definition which requires that disruptive actions are not executed.
+// Depending on the RuleEngine mode:
+// If On: it immediately interrupts the transaction and generates a response.
+// If DetectionOnly: it keeps track of what the interruption would have been if the engine was "On",
+// allowing consistent logging and visibility of potential disruptions without actually interrupting the transaction.
+
+===== internal/corazawaf/transaction.go:1797-2009 =====
+
+// TransactionVariables has pointers to all the variables of the transaction
+type TransactionVariables struct {
+	args                         *collections.ConcatKeyed
+	argsCombinedSize             *collections.SizeCollection
+	argsGet                      *collections.NamedCollection
+	argsGetNames                 collection.Keyed
+	argsNames                    *collections.ConcatKeyed
+	argsPath                     *collections.NamedCollection
+	argsPost                     *collections.NamedCollection
+	argsPostNames                collection.Keyed
+	duration                     *collections.Single
+	env                          *collections.Map
+	files                        *collections.Map
+	filesCombinedSize            *collections.Single
+	filesNames                   *collections.Map
+	filesSizes                   *collections.Map
+	filesTmpContent              *collections.Map
+	filesTmpNames                *collections.Map
+	fullRequestLength            *collections.Single
+	geo                          *collections.Map
+	highestSeverity              *collections.Single
+	inboundDataError             *collections.Single
+	matchedVar                   *collections.Single
+	matchedVarName               *collections.Single
+	matchedVars                  *collections.NamedCollection
+	matchedVarsNames             collection.Keyed
+	multipartDataAfter           *collections.Single
+	multipartFilename            *collections.Map
+	multipartFilenameCharset     *collections.Map
+	multipartFilenameLanguage    *collections.Map
+	multipartName                *collections.Map
+	multipartPartHeaders         *collections.Map
+	multipartStrictError         *collections.Single
+	multipartDuplicatePartHeader *collections.Single
+	multipartInvalidQuoting      *collections.Single
+	outboundDataError            *collections.Single
+	queryString                  *collections.Single
+	remoteAddr                   *collections.Single
+	remoteHost                   *collections.Single
+	remotePort                   *collections.Single
+	reqbodyError                 *collections.Single
+	reqbodyErrorMsg              *collections.Single
+	reqbodyProcessor             *collections.Single
+	reqbodyProcessorError        *collections.Single
+	reqbodyProcessorErrorMsg     *collections.Single
+	requestBasename              *collections.Single
+	requestBody                  *collections.Single
+	requestBodyLength            *collections.Single
+	requestCookies               *collections.NamedCollection
+	requestCookiesNames          collection.Keyed
+	requestFilename              *collections.Single
+	requestHeaders               *collections.NamedCollection
+	requestHeadersNames          collection.Keyed
+	requestLine                  *collections.Single
+	requestMethod                *collections.Single
+	requestProtocol              *collections.Single
+	requestURI                   *collections.Single
+	requestURIRaw                *collections.Single
+	requestXML                   *collections.Map
+	responseBody                 *collections.Single
+	responseContentLength        *collections.Single
+	responseContentType          *collections.Single
+	responseHeaders              *collections.NamedCollection
+	responseHeadersNames         collection.Keyed
+	responseProtocol             *collections.Single
+	responseStatus               *collections.Single
+	responseXML                  *collections.Map
+	responseArgs                 *collections.Map
+	resBodyProcessor             *collections.Single
+	rule                         *collections.Map
+	serverAddr                   *collections.Single
+	serverName                   *collections.Single
+	serverPort                   *collections.Single
+	statusLine                   *collections.Single
+	tx                           *collections.Map
+	uniqueID                     *collections.Single
+	urlencodedError              *collections.Single
+	uriParseError                *collections.Single
+	argumentsLimitReached        *collections.Single
+	xml                          *collections.Map
+	resBodyError                 *collections.Single
+	resBodyErrorMsg              *collections.Single
+	resBodyProcessorError        *collections.Single
+	resBodyProcessorErrorMsg     *collections.Single
+	time                         *collections.Single
+	timeDay                      *collections.Single
+	timeEpoch                    *collections.Single
+	timeHour                     *collections.Single
+	timeMin                      *collections.Single
+	timeMon                      *collections.Single
+	timeSec                      *collections.Single
+	timeWday                     *collections.Single
+	timeYear                     *collections.Single
+}
+
+func NewTransactionVariables() *TransactionVariables {
+	v := &TransactionVariables{}
+	v.urlencodedError = collections.NewSingle(variables.UrlencodedError)
+	v.uriParseError = collections.NewSingle(variables.URIParseError)
+	v.argumentsLimitReached = collections.NewSingle(variables.ArgumentsLimitReached)
+	v.responseContentType = collections.NewSingle(variables.ResponseContentType)
+	v.uniqueID = collections.NewSingle(variables.UniqueID)
+	v.filesCombinedSize = collections.NewSingle(variables.FilesCombinedSize)
+	v.fullRequestLength = collections.NewSingle(variables.FullRequestLength)
+	v.inboundDataError = collections.NewSingle(variables.InboundDataError)
+	v.matchedVar = collections.NewSingle(variables.MatchedVar)
+	v.matchedVarName = collections.NewSingle(variables.MatchedVarName)
+	v.multipartDataAfter = collections.NewSingle(variables.MultipartDataAfter)
+	v.outboundDataError = collections.NewSingle(variables.OutboundDataError)
+	v.queryString = collections.NewSingle(variables.QueryString)
+	v.remoteAddr = collections.NewSingle(variables.RemoteAddr)
+	v.remoteHost = collections.NewSingle(variables.RemoteHost)
+	v.remotePort = collections.NewSingle(variables.RemotePort)
+	v.reqbodyError = collections.NewSingle(variables.ReqbodyError)
+	v.reqbodyErrorMsg = collections.NewSingle(variables.ReqbodyErrorMsg)
+	v.reqbodyProcessorError = collections.NewSingle(variables.ReqbodyProcessorError)
+	v.reqbodyProcessorErrorMsg = collections.NewSingle(variables.ReqbodyProcessorErrorMsg)
+	v.reqbodyProcessor = collections.NewSingle(variables.ReqbodyProcessor)
+	v.requestBasename = collections.NewSingle(variables.RequestBasename)
+	v.requestBody = collections.NewSingle(variables.RequestBody)
+	v.requestBodyLength = collections.NewSingle(variables.RequestBodyLength)
+	v.requestFilename = collections.NewSingle(variables.RequestFilename)
+	v.requestLine = collections.NewSingle(variables.RequestLine)
+	v.requestMethod = collections.NewSingle(variables.RequestMethod)
+	v.requestProtocol = collections.NewSingle(variables.RequestProtocol)
+	v.requestURI = collections.NewSingle(variables.RequestURI)
+	v.requestURIRaw = collections.NewSingle(variables.RequestURIRaw)
+	v.responseBody = collections.NewSingle(variables.ResponseBody)
+	v.responseContentLength = collections.NewSingle(variables.ResponseContentLength)
+	v.responseProtocol = collections.NewSingle(variables.ResponseProtocol)
+	v.responseStatus = collections.NewSingle(variables.ResponseStatus)
+	v.responseArgs = collections.NewMap(variables.ResponseArgs)
+	v.serverAddr = collections.NewSingle(variables.ServerAddr)
+	v.serverName = collections.NewSingle(variables.ServerName)
+	v.serverPort = collections.NewSingle(variables.ServerPort)
+	v.highestSeverity = collections.NewSingle(variables.HighestSeverity)
+	v.statusLine = collections.NewSingle(variables.StatusLine)
+	v.duration = collections.NewSingle(variables.Duration)
+	v.resBodyError = collections.NewSingle(variables.ResBodyError)
+	v.resBodyErrorMsg = collections.NewSingle(variables.ResBodyErrorMsg)
+	v.resBodyProcessorError = collections.NewSingle(variables.ResBodyProcessorError)
+	v.resBodyProcessorErrorMsg = collections.NewSingle(variables.ResBodyProcessorErrorMsg)
+
+	v.filesSizes = collections.NewMap(variables.FilesSizes)
+	v.filesTmpContent = collections.NewMap(variables.FilesTmpContent)
+	v.multipartFilename = collections.NewMap(variables.MultipartFilename)
+	v.multipartFilenameCharset = collections.NewMap(variables.MultipartFilenameCharset)
+	v.multipartFilenameLanguage = collections.NewMap(variables.MultipartFilenameLanguage)
+	v.multipartName = collections.NewMap(variables.MultipartName)
+	v.matchedVars = collections.NewNamedCollection(variables.MatchedVars)
+	v.matchedVarsNames = v.matchedVars.Names(variables.MatchedVarsNames)
+	v.requestCookies = collections.NewNamedCollection(variables.RequestCookies)
+	v.requestCookiesNames = v.requestCookies.Names(variables.RequestCookiesNames)
+	v.requestHeaders = collections.NewNamedCollection(variables.RequestHeaders)
+	v.requestHeadersNames = v.requestHeaders.Names(variables.RequestHeadersNames)
+	v.responseHeaders = collections.NewNamedCollection(variables.ResponseHeaders)
+	v.responseHeadersNames = v.responseHeaders.Names(variables.ResponseHeadersNames)
+	v.resBodyProcessor = collections.NewSingle(variables.ResBodyProcessor)
+	v.geo = collections.NewMap(variables.Geo)
+	v.tx = collections.NewMap(variables.TX)
+	v.rule = collections.NewMap(variables.Rule)
+	v.env = collections.NewMap(variables.Env)
+	v.files = collections.NewMap(variables.Files)
+	v.filesNames = collections.NewMap(variables.FilesNames)
+	v.filesTmpNames = collections.NewMap(variables.FilesTmpNames)
+	v.responseXML = collections.NewMap(variables.ResponseXML)
+	v.requestXML = collections.NewMap(variables.RequestXML)
+	v.multipartPartHeaders = collections.NewMap(variables.MultipartPartHeaders)
+	v.multipartStrictError = collections.NewSingle(variables.MultipartStrictError)
+	v.multipartDuplicatePartHeader = collections.NewSingle(variables.MultipartDuplicatePartHeader)
+	v.multipartInvalidQuoting = collections.NewSingle(variables.MultipartInvalidQuoting)
+	v.time = collections.NewSingle(variables.Time)
+	v.timeDay = collections.NewSingle(variables.TimeDay)
+	v.timeEpoch = collections.NewSingle(variables.TimeEpoch)
+	v.timeHour = collections.NewSingle(variables.TimeHour)
+	v.timeMin = collections.NewSingle(variables.TimeMin)
+	v.timeMon = collections.NewSingle(variables.TimeMon)
+	v.timeSec = collections.NewSingle(variables.TimeSec)
+	v.timeWday = collections.NewSingle(variables.TimeWday)
+	v.timeYear = collections.NewSingle(variables.TimeYear)
+
+	// XML is a pointer to RequestXML
+	v.xml = v.requestXML
+
+	if shouldUseCaseSensitiveNamedCollection {
+		v.argsGet = collections.NewCaseSensitiveNamedCollection(variables.ArgsGet)
+		v.argsPost = collections.NewCaseSensitiveNamedCollection(variables.ArgsPost)
+		v.argsPath = collections.NewCaseSensitiveNamedCollection(variables.ArgsPath)
+	} else {
+		v.argsGet = collections.NewNamedCollection(variables.ArgsGet)
+		v.argsPost = collections.NewNamedCollection(variables.ArgsPost)
+		v.argsPath = collections.NewNamedCollection(variables.ArgsPath)
+	}
+
+	v.argsGetNames = v.argsGet.Names(variables.ArgsGetNames)
+	v.argsPostNames = v.argsPost.Names(variables.ArgsPostNames)
+	v.argsCombinedSize = collections.NewSizeCollection(variables.ArgsCombinedSize, v.argsGet, v.argsPost)
+	v.args = collections.NewConcatKeyed(
+		variables.Args,
+		v.argsGet,
+		v.argsPost,
+		v.argsPath,
+	)
+	v.argsNames = collections.NewConcatKeyed(
+		variables.ArgsNames,
+		v.argsGetNames,
+		v.argsPostNames,
+		// Only used in a concatenating collection so variable name doesn't matter.
+		v.argsPath.Names(variables.Unknown),
+	)
+	return v
+}
+
+===== internal/corazawaf/transaction.go:2236-2249 =====
+	return v.matchedVarsNames
+}
+
+func (v *TransactionVariables) MultipartFilenameCharset() collection.Map {
+	return v.multipartFilenameCharset
+}
+
+func (v *TransactionVariables) MultipartFilenameLanguage() collection.Map {
+	return v.multipartFilenameLanguage
+}
+
+func (v *TransactionVariables) MultipartFilename() collection.Map {
+	return v.multipartFilename
+}
+
+===== internal/corazawaf/transaction.go:2327-2605 =====
+func (v *TransactionVariables) MultipartStrictError() collection.Single {
+	return v.multipartStrictError
+}
+
+func (v *TransactionVariables) MultipartDuplicatePartHeader() collection.Single {
+	return v.multipartDuplicatePartHeader
+}
+
+func (v *TransactionVariables) MultipartInvalidQuoting() collection.Single {
+	return v.multipartInvalidQuoting
+}
+
+// All iterates over the variables. We return both variable and its collection, i.e. key/value, to follow
+// general range iteration in Go which always has a key and value (key is int index for slices). Notably,
+// this is consistent with discussions for custom iterable types in a future language version
+// https://github.com/golang/go/discussions/56413
+func (v *TransactionVariables) All(f func(v variables.RuleVariable, col collection.Collection) bool) {
+	if !f(variables.Args, v.args) {
+		return
+	}
+	if !f(variables.ArgsCombinedSize, v.argsCombinedSize) {
+		return
+	}
+	if !f(variables.ArgsGet, v.argsGet) {
+		return
+	}
+	if !f(variables.ArgsGetNames, v.argsGetNames) {
+		return
+	}
+	if !f(variables.ArgsNames, v.argsNames) {
+		return
+	}
+	if !f(variables.ArgsPath, v.argsPath) {
+		return
+	}
+	if !f(variables.ArgsPost, v.argsPost) {
+		return
+	}
+	if !f(variables.ArgsPostNames, v.argsPostNames) {
+		return
+	}
+	if !f(variables.Duration, v.duration) {
+		return
+	}
+	if !f(variables.Env, v.env) {
+		return
+	}
+	if !f(variables.Files, v.files) {
+		return
+	}
+	if !f(variables.FilesCombinedSize, v.filesCombinedSize) {
+		return
+	}
+	if !f(variables.FilesNames, v.filesNames) {
+		return
+	}
+	if !f(variables.FilesSizes, v.filesSizes) {
+		return
+	}
+	if !f(variables.FilesTmpContent, v.filesTmpContent) {
+		return
+	}
+	if !f(variables.FilesTmpNames, v.filesTmpNames) {
+		return
+	}
+	if !f(variables.FullRequestLength, v.fullRequestLength) {
+		return
+	}
+	if !f(variables.Geo, v.geo) {
+		return
+	}
+	if !f(variables.HighestSeverity, v.highestSeverity) {
+		return
+	}
+	if !f(variables.InboundDataError, v.inboundDataError) {
+		return
+	}
+	if !f(variables.MatchedVar, v.matchedVar) {
+		return
+	}
+	if !f(variables.MatchedVarName, v.matchedVarName) {
+		return
+	}
+	if !f(variables.MatchedVars, v.matchedVars) {
+		return
+	}
+	if !f(variables.MatchedVarsNames, v.matchedVarsNames) {
+		return
+	}
+	if !f(variables.MultipartDataAfter, v.multipartDataAfter) {
+		return
+	}
+	if !f(variables.MultipartFilename, v.multipartFilename) {
+		return
+	}
+	if !f(variables.MultipartFilenameCharset, v.multipartFilenameCharset) {
+		return
+	}
+	if !f(variables.MultipartFilenameLanguage, v.multipartFilenameLanguage) {
+		return
+	}
+	if !f(variables.MultipartName, v.multipartName) {
+		return
+	}
+	if !f(variables.MultipartPartHeaders, v.multipartPartHeaders) {
+		return
+	}
+	if !f(variables.MultipartDuplicatePartHeader, v.multipartDuplicatePartHeader) {
+		return
+	}
+	if !f(variables.MultipartInvalidQuoting, v.multipartInvalidQuoting) {
+		return
+	}
+	if !f(variables.MultipartStrictError, v.multipartStrictError) {
+		return
+	}
+	if !f(variables.OutboundDataError, v.outboundDataError) {
+		return
+	}
+	if !f(variables.QueryString, v.queryString) {
+		return
+	}
+	if !f(variables.RemoteAddr, v.remoteAddr) {
+		return
+	}
+	if !f(variables.RemoteHost, v.remoteHost) {
+		return
+	}
+	if !f(variables.RemotePort, v.remotePort) {
+		return
+	}
+	if !f(variables.ReqbodyError, v.reqbodyError) {
+		return
+	}
+	if !f(variables.ReqbodyErrorMsg, v.reqbodyErrorMsg) {
+		return
+	}
+	if !f(variables.ReqbodyProcessor, v.reqbodyProcessor) {
+		return
+	}
+	if !f(variables.ReqbodyProcessorError, v.reqbodyProcessorError) {
+		return
+	}
+	if !f(variables.ReqbodyProcessorErrorMsg, v.reqbodyProcessorErrorMsg) {
+		return
+	}
+	if !f(variables.RequestBasename, v.requestBasename) {
+		return
+	}
+	if !f(variables.RequestBody, v.requestBody) {
+		return
+	}
+	if !f(variables.RequestBodyLength, v.requestBodyLength) {
+		return
+	}
+	if !f(variables.RequestCookies, v.requestCookies) {
+		return
+	}
+	if !f(variables.RequestCookiesNames, v.requestCookiesNames) {
+		return
+	}
+	if !f(variables.RequestFilename, v.requestFilename) {
+		return
+	}
+	if !f(variables.RequestHeaders, v.requestHeaders) {
+		return
+	}
+	if !f(variables.RequestHeadersNames, v.requestHeadersNames) {
+		return
+	}
+	if !f(variables.RequestLine, v.requestLine) {
+		return
+	}
+	if !f(variables.RequestMethod, v.requestMethod) {
+		return
+	}
+	if !f(variables.RequestProtocol, v.requestProtocol) {
+		return
+	}
+	if !f(variables.RequestURI, v.requestURI) {
+		return
+	}
+	if !f(variables.RequestURIRaw, v.requestURIRaw) {
+		return
+	}
+	if !f(variables.RequestXML, v.requestXML) {
+		return
+	}
+	if !f(variables.ResponseBody, v.responseBody) {
+		return
+	}
+	if !f(variables.ResponseContentLength, v.responseContentLength) {
+		return
+	}
+	if !f(variables.ResponseContentType, v.responseContentType) {
+		return
+	}
+	if !f(variables.ResponseHeaders, v.responseHeaders) {
+		return
+	}
+	if !f(variables.ResponseHeadersNames, v.responseHeadersNames) {
+		return
+	}
+	if !f(variables.ResponseProtocol, v.responseProtocol) {
+		return
+	}
+	if !f(variables.ResponseStatus, v.responseStatus) {
+		return
+	}
+	if !f(variables.ResponseXML, v.responseXML) {
+		return
+	}
+	if !f(variables.ResponseArgs, v.responseArgs) {
+		return
+	}
+	if !f(variables.ResBodyProcessor, v.resBodyProcessor) {
+		return
+	}
+	if !f(variables.Rule, v.rule) {
+		return
+	}
+	if !f(variables.ServerAddr, v.serverAddr) {
+		return
+	}
+	if !f(variables.ServerName, v.serverName) {
+		return
+	}
+	if !f(variables.ServerPort, v.serverPort) {
+		return
+	}
+	if !f(variables.StatusLine, v.statusLine) {
+		return
+	}
+	if !f(variables.TX, v.tx) {
+		return
+	}
+	if !f(variables.UniqueID, v.uniqueID) {
+		return
+	}
+	if !f(variables.UrlencodedError, v.urlencodedError) {
+		return
+	}
+	if !f(variables.URIParseError, v.uriParseError) {
+		return
+	}
+	if !f(variables.XML, v.xml) {
+		return
+	}
+	if !f(variables.Time, v.time) {
+		return
+	}
+	if !f(variables.TimeDay, v.timeDay) {
+		return
+	}
+	if !f(variables.TimeEpoch, v.timeEpoch) {
+		return
+	}
+	if !f(variables.TimeHour, v.timeHour) {
+		return
+	}
+	if !f(variables.TimeMin, v.timeMin) {
+		return
+	}
+	if !f(variables.TimeMon, v.timeMon) {
+		return
+	}
+	if !f(variables.TimeSec, v.timeSec) {
+		return
+	}
+	if !f(variables.TimeWday, v.timeWday) {
+		return
+	}
+	if !f(variables.TimeYear, v.timeYear) {
+		return
+	}
+	if !f(variables.ArgumentsLimitReached, v.argumentsLimitReached) {
+		return
+	}
+}
+
+===== internal/corazawaf/waf.go:202-291 =====
+// NewTransactionWithID Creates a new initialized transaction for this WAF instance
+// Using the specified ID
+func (w *WAF) newTransaction(opts Options) *Transaction {
+	tx := w.txPool.Get().(*Transaction)
+	tx.id = opts.ID
+	tx.context = opts.Context
+	tx.matchedRules = []types.MatchedRule{}
+	tx.interruption = nil
+	tx.detectionOnlyInterruption = nil
+	tx.Logdata = "" // Deprecated, this variable is not used. Logdata for each matched rule is stored in the MatchData field.
+	tx.SkipAfter = ""
+	tx.AuditEngine = w.AuditEngine
+	tx.AuditLogParts = w.AuditLogParts
+	tx.AuditLogFormat = w.AuditLogFormat
+	tx.ForceRequestBodyVariable = false
+	tx.RequestBodyAccess = w.RequestBodyAccess
+	tx.RequestBodyLimit = w.RequestBodyLimit
+	tx.ForceResponseBodyVariable = false
+	tx.ResponseBodyAccess = w.ResponseBodyAccess
+	tx.ResponseBodyLimit = w.ResponseBodyLimit
+	tx.RuleEngine = w.RuleEngine
+	tx.HashEngine = false
+	tx.HashEnforcement = false
+	tx.lastPhase = 0
+	tx.ruleRemoveByID = nil
+	tx.ruleRemoveByIDRanges = nil
+	tx.ruleRemoveTargetByID = map[int][]ruleVariableParams{}
+	tx.Skip = 0
+	tx.AllowType = 0
+	tx.Capture = false
+	tx.stopWatches = map[types.RulePhase]int64{}
+	tx.WAF = w
+	tx.debugLogger = w.Logger.With(debuglog.Str("tx_id", tx.id))
+	tx.Timestamp = time.Now().UnixNano()
+	tx.audit = false
+
+	// Always non-nil if buffers / collections were already initialized, so we don't do any of them
+	// based on the presence of RequestBodyBuffer.
+	if tx.requestBodyBuffer == nil {
+		// if no requestBodyInMemoryLimit has been set we default to the requestBodyLimit
+		requestBodyInMemoryLimit := w.RequestBodyLimit
+		if w.requestBodyInMemoryLimit != nil {
+			requestBodyInMemoryLimit = *w.requestBodyInMemoryLimit
+		}
+
+		tx.requestBodyBuffer = NewBodyBuffer(types.BodyBufferOptions{
+			TmpPath:     w.TmpDir,
+			MemoryLimit: requestBodyInMemoryLimit,
+			Limit:       w.RequestBodyLimit,
+		})
+
+		tx.responseBodyBuffer = NewBodyBuffer(types.BodyBufferOptions{
+			TmpPath: w.TmpDir,
+			// the response body is just buffered in memory. Therefore, Limit and MemoryLimit are equal.
+			MemoryLimit: w.ResponseBodyLimit,
+			Limit:       w.ResponseBodyLimit,
+		})
+
+		tx.variables = *NewTransactionVariables()
+		tx.transformationCache = map[transformationKey]transformationValue{}
+	}
+
+	// set capture variables
+	for i := 0; i <= 10; i++ {
+		is := strconv.Itoa(i)
+		tx.variables.tx.Set(is, []string{""})
+	}
+
+	// Some defaults
+	tx.variables.filesCombinedSize.Set("0")
+	tx.variables.urlencodedError.Set("0")
+	tx.variables.uriParseError.Set("0")
+	tx.variables.argumentsLimitReached.Set("0")
+	tx.variables.fullRequestLength.Set("0")
+	tx.variables.multipartDataAfter.Set("0")
+	tx.variables.multipartDuplicatePartHeader.Set("0")
+	tx.variables.multipartInvalidQuoting.Set("0")
+	tx.variables.outboundDataError.Set("0")
+	tx.variables.reqbodyError.Set("0")
+	tx.variables.reqbodyProcessorError.Set("0")
+	tx.variables.requestBodyLength.Set("0")
+	tx.variables.duration.Set("0")
+	tx.variables.highestSeverity.Set(strconv.Itoa(defaultHighestSeverity))
+	tx.variables.uniqueID.Set(tx.id)
+	tx.setTimeVariables()
+
+	tx.debugLogger.Debug().Msg("Transaction started")
+
+	return tx
+}
+
+===== internal/variables/variables.go:395-457 =====
+	// Description: Contains a key-value set where value is the content of the file which was
+	// uploaded. Useful when used together with @fuzzyHash.
+	// ---
+	// ```seclang
+	// SecRule FILES_TMP_CONTENT "@fuzzyHash $ENV{CONF_DIR}/ssdeep.txt 1" "id:192372,log,deny"
+	// ```
+	//
+	// **Note**: SecUploadKeepFiles must be set to 'On' in order to have this collection filled.
+	// **Note:** This variable is currently NOT implemented by Coraza
+	FilesTmpContent // CanBeSelected
+	// Description: Contains the filename submitted for a multipart file upload part,
+	// keyed by the part's field name. When the part's Content-Disposition header carries
+	// an RFC 5987 extended "filename*" parameter, its (percent-decoded) value takes
+	// precedence over the plain "filename" parameter, per RFC 7578 section 4.2.
+	// ---
+	// ```seclang
+	// SecRule MULTIPART_FILENAME:upfile "@rx \.(?:php|jsp|exe)$" "id:198"
+	// ```
+	MultipartFilename // CanBeSelected
+	// Description: This variable contains the multipart data from field NAME.
+	//
+	// **Note:** This variable is currently NOT implemented by Coraza
+	MultipartName // CanBeSelected
+	// Description: Contains the RFC 5987 charset declared by a multipart part's
+	// Content-Disposition "filename*" parameter, keyed by the part's field name.
+	// Empty when the part has no "filename*" parameter. The charset is exposed
+	// as-is, without validation against the RFC 5987 grammar or the IANA charset
+	// registry -- use an operator such as @within to enforce an allowlist.
+	// ---
+	// ```seclang
+	// SecRule MULTIPART_FILENAME_CHARSET:upfile "!@within utf-8,iso-8859-1,us-ascii" "id:199"
+	// ```
+	MultipartFilenameCharset // CanBeSelected
+	// Description: Contains the RFC 5987 language tag declared by a multipart part's
+	// Content-Disposition "filename*" parameter, keyed by the part's field name. Empty
+	// when the part has no "filename*" parameter, or when the (optional) language
+	// segment was omitted.
+	// ---
+	// ```seclang
+	// SecRule MULTIPART_FILENAME_LANGUAGE:upfile "@rx ." "id:200"
+	// ```
+	MultipartFilenameLanguage // CanBeSelected
+	// Description: Set to 1 when a multipart part repeats a part header (for example two
+	// Content-Disposition headers), or repeats a parameter inside its Content-Disposition
+	// header (for example two "filename" parameters). Such a part is interpreted differently
+	// by different backends, so the duplicate itself is the signal. This variable also
+	// contributes to MULTIPART_STRICT_ERROR.
+	// ---
+	// ```seclang
+	// SecRule MULTIPART_STRICT_ERROR "@eq 1" "id:201,phase:2,deny,t:none,chain"
+	//   SecRule MULTIPART_DUPLICATE_PART_HEADER "@eq 1"
+	// ```
+	MultipartDuplicatePartHeader
+	// Description: Similar to MATCHED_VAR_NAME except that it is a collection of all variable
+	// names that matched during the current operator check.
+	// ---
+	// ```seclang
+	// SecRule ARGS "pattern" "chain,deny,id:28"
+	//   SecRule MATCHED_VARS_NAMES "@eq ARGS:param" "t:none"
+	// ```
+	MatchedVarsNames // CanBeSelected
+	// Description: Similar to MATCHED_VAR except that it is a collection of all values
+	// that matched during the current operator check.
+
+===== internal/variables/variablesmap.gen.go:107-132 =====
+	case FilesSizes:
+		return "FILES_SIZES"
+	case FilesNames:
+		return "FILES_NAMES"
+	case FilesTmpContent:
+		return "FILES_TMP_CONTENT"
+	case MultipartFilename:
+		return "MULTIPART_FILENAME"
+	case MultipartName:
+		return "MULTIPART_NAME"
+	case MultipartFilenameCharset:
+		return "MULTIPART_FILENAME_CHARSET"
+	case MultipartFilenameLanguage:
+		return "MULTIPART_FILENAME_LANGUAGE"
+	case MultipartDuplicatePartHeader:
+		return "MULTIPART_DUPLICATE_PART_HEADER"
+	case MatchedVarsNames:
+		return "MATCHED_VARS_NAMES"
+	case MatchedVars:
+		return "MATCHED_VARS"
+	case Files:
+		return "FILES"
+	case RequestCookies:
+		return "REQUEST_COOKIES"
+	case RequestHeaders:
+		return "REQUEST_HEADERS"
+
+===== internal/variables/variablesmap.gen.go:258-281 =====
+	case FilesSizes:
+		return true
+	case FilesNames:
+		return true
+	case FilesTmpContent:
+		return true
+	case MultipartFilename:
+		return true
+	case MultipartName:
+		return true
+	case MultipartFilenameCharset:
+		return true
+	case MultipartFilenameLanguage:
+		return true
+	case MatchedVarsNames:
+		return true
+	case MatchedVars:
+		return true
+	case Files:
+		return true
+	case RequestCookies:
+		return true
+	case RequestHeaders:
+		return true
+
+===== internal/variables/variablesmap.gen.go:360-382 =====
+	"REQUEST_HEADERS_NAMES":            RequestHeadersNames,
+	"ARGS":                             Args,
+	"ARGS_GET":                         ArgsGet,
+	"ARGS_POST":                        ArgsPost,
+	"ARGS_PATH":                        ArgsPath,
+	"FILES_SIZES":                      FilesSizes,
+	"FILES_NAMES":                      FilesNames,
+	"FILES_TMP_CONTENT":                FilesTmpContent,
+	"MULTIPART_FILENAME":               MultipartFilename,
+	"MULTIPART_NAME":                   MultipartName,
+	"MULTIPART_FILENAME_CHARSET":       MultipartFilenameCharset,
+	"MULTIPART_FILENAME_LANGUAGE":      MultipartFilenameLanguage,
+	"MULTIPART_DUPLICATE_PART_HEADER":  MultipartDuplicatePartHeader,
+	"MATCHED_VARS_NAMES":               MatchedVarsNames,
+	"MATCHED_VARS":                     MatchedVars,
+	"FILES":                            Files,
+	"REQUEST_COOKIES":                  RequestCookies,
+	"REQUEST_HEADERS":                  RequestHeaders,
+	"RESPONSE_HEADERS":                 ResponseHeaders,
+	"RES_BODY_PROCESSOR":               ResBodyProcessor,
+	"GEO":                              Geo,
+	"REQUEST_COOKIES_NAMES":            RequestCookiesNames,
+	"FILES_TMPNAMES":                   FilesTmpNames,
+
+===== magefile_adr.go:1-51 =====
+// Copyright 2026 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build mage
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+const adrDir = "docs/adr"
+
+var (
+	adrFileRe  = regexp.MustCompile(`^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$`)
+	adrTitleRe = regexp.MustCompile(`(?m)^# ADR-(\d{4}): \S`)
+	adrFieldRe = regexp.MustCompile(`(?m)^- \*\*([^*]+):\*\* *(.*)$`)
+	adrQuoteRe = regexp.MustCompile(`(?m)^> — @[A-Za-z0-9_+.-]+ .*?\(\[[^\]]+\]\(([^)]+)\)\)`)
+	// A permalink normally lives in the public repo, but an ADR written
+	// alongside embargoed security work quotes discussion on the private
+	// advisory fork instead (named "coraza-[ADVISORY-ID]", see
+	// SECURITY.md / AGENTS.md); that repo is real and reviewer-accessible,
+	// just not this one, so it is accepted under its own name rather than
+	// forcing a quote to wait until the advisory publishes.
+	adrPermalink    = regexp.MustCompile(`^https://github\.com/corazawaf/(?:coraza|coraza-ghsa-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})/(?:pull|issues)/\d+#(?:discussion_r|issuecomment-)\d+$`)
+	adrIndexRowRe   = regexp.MustCompile(`(?m)^\| *\[?(?:ADR-)?(\d{4})[\]|(]`)
+	adrSupersededRe = regexp.MustCompile(`^superseded by ADR-\d{4}$`)
+	// A bare category, or one followed by a single parenthetical qualifier
+	// ("Parity (ModSecurity parity)"). The delimiter stops "Performance"
+	// passing as "Perf"; allowing nothing after the qualifier keeps each
+	// record countable under exactly one category.
+	adrMarkerRe   = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(adrNoDiscussion))
+	adrCategoryRe = regexp.MustCompile(`^(?:` + strings.Join(adrCategories, "|") + `)(?: \([^)]+\))?$`)
+)
+
+var (
+	adrStatuses     = []string{"proposed", "accepted", "deprecated"}
+	adrCategories   = []string{"Feature", "Parity", "Perf", "Refactor"}
+	adrNoDiscussion = "No substantive technical discussion recorded"
+)
+
+// Adr validates the Architecture Decision Records under docs/adr.
+//
+// Structure only: it cannot tell whether a quote matches what the person
+// actually wrote. Reviewers must open the permalinks and read them.
+
+===== magefile_adr.go:105-160 =====
+func checkADR(name, num, body string) []string {
+	var out []string
+	bad := func(format string, args ...any) {
+		out = append(out, name+": "+fmt.Sprintf(format, args...))
+	}
+
+	// Only the document's own title counts: a later heading, or one inside an
+	// example, must not stand in for a missing or misnumbered title.
+	title := ""
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "# ") {
+			title = line
+			break
+		}
+	}
+	if m := adrTitleRe.FindStringSubmatch(title); m == nil {
+		bad("missing '# ADR-%s: <title>' heading", num)
+	} else if m[1] != num {
+		bad("heading says ADR-%s but the filename says %s", m[1], num)
+	}
+
+	// Only the block above the first section counts: a "- **Status:** ..." line
+	// further down the document must not stand in for a missing header field.
+	fields := map[string]string{}
+	for _, m := range adrFieldRe.FindAllStringSubmatch(adrHeaderBlock(body), -1) {
+		fields[m[1]] = strings.TrimSpace(m[2])
+	}
+	for _, want := range []string{"Status", "Date", "Version", "PR", "Issue(s)", "Deciders", "Category"} {
+		if fields[want] == "" {
+			bad("missing or empty '- **%s:**' header field", want)
+		}
+	}
+
+	if s := fields["Status"]; s != "" && !containsString(adrStatuses, s) && !adrSupersededRe.MatchString(s) {
+		bad("Status %q must be one of %v or 'superseded by ADR-NNNN'", s, adrStatuses)
+	}
+	if c := fields["Category"]; c != "" && !adrCategoryRe.MatchString(c) {
+		bad("Category %q must be one of %v, optionally followed by a parenthetical qualifier", c, adrCategories)
+	}
+
+	// The evidence has to be in the Technical Discussion section itself: a quote
+	// elsewhere in the document does not make an empty section acceptable.
+	discussion, ok := adrSection(body, "## Technical Discussion")
+	if !ok {
+		bad("missing '## Technical Discussion' section")
+	} else if len(adrQuotedComments(discussion)) == 0 && !adrMarkerRe.MatchString(discussion) {
+		bad("Technical Discussion needs an attributed quote with a permalink, or the marker %q", adrNoDiscussion)
+	}
+
+	for _, q := range adrQuoteRe.FindAllStringSubmatch(body, -1) {
+		if !adrPermalink.MatchString(q[1]) {
+			bad("quote attribution links to %q, want a corazawaf/coraza (or corazawaf/coraza-[ADVISORY-ID] advisory fork) comment permalink", q[1])
+		}
+	}
+	return out
+}
+
+===== testing/engine/multipart.go:1-536 =====
+// Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package engine
+
+import (
+	"github.com/corazawaf/coraza/v3/testing/profile"
+)
+
+var _ = profile.RegisterProfile(profile.Profile{
+	Meta: profile.Meta{
+		Author:      "airween",
+		Description: "Test against multipart payloads",
+		Enabled:     true,
+		Name:        "multipart.yaml",
+	},
+	Tests: []profile.Test{
+		{
+			Title: "multipart",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI: "/test.php?id=12345",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="_msg_body"
+
+Hi Martin,
+
+this is the test message.
+
+Regards,
+
+--
+airween
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{100, 200, 250, 300},
+							NonTriggeredRules: []int{150, 200002},
+						},
+					},
+				},
+			},
+		},
+	},
+	Rules: `
+SecRequestBodyAccess On
+SecRule ARGS_POST:_msg_body "Hi" "id:100, phase:2,log"
+SecRule ARGS_GET:_msg_body "Hi" "id:150, phase:2,log"
+SecRule ARGS:_msg_body "@rx Hi Martin," "id:200, phase:2,log"
+SecRule MULTIPART_PART_HEADERS:_msg_body "Content-Disposition" "id:250, phase:2, log"
+SecRule MULTIPART_PART_HEADERS "Content-Disposition" "id:300, phase:2, log"
+SecRule REQBODY_ERROR "!@eq 0" \
+  "id:'200002', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"
+`,
+})
+
+var _ = profile.RegisterProfile(profile.Profile{
+	Meta: profile.Meta{
+		Author:      "M4tteoP",
+		Description: "MULTIPART_STRICT_ERROR rule triggered",
+		Enabled:     true,
+		Name:        "multipart_error.yaml",
+	},
+	Tests: []profile.Test{
+		{
+			Title: "multipart error invalid 0x0E",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI: "/test.php?id=1",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+\x0EContent-Disposition: form-data; name="_msg_body"
+
+The Content-Disposition header contains an invalid character (0x0E).
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200002, 200003},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "multipart error invalid 0x20",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI: "/test.php",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-\x20Disposition: form-data; name="file"; filename="1.php"
+
+0x20 character is expected to be the last invalid character before the valid range.
+Therefore, the parser should fail and raise MULTIPART_STRICT_ERROR.
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200002, 200003},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "multipart error duplicate boundary parameter",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI: "/test.php",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000; boundary=--0001",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="_msg_body"
+
+Duplicate boundary parameters make the Content-Type header ambiguous.
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200002},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "multipart error trailing junk parameter",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI: "/test.php",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000; junk",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="_msg_body"
+
+A trailing junk parameter still selects the MULTIPART processor, but
+the malformed header is rejected when the body is actually parsed.
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200002},
+						},
+					},
+				},
+			},
+		},
+	},
+	Rules: `
+SecRuleEngine DetectionOnly
+SecRequestBodyAccess On
+SecRule REQBODY_ERROR "!@eq 0" \
+  "id:'200002', phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}'"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+    "id:'200003',phase:2,t:none,log,deny,status:400, msg:'Multipart request body failed strict validation."
+  `,
+})
+
+var _ = profile.RegisterProfile(profile.Profile{
+	Meta: profile.Meta{
+		Author:      "fzipi",
+		Description: "Content-Disposition filename* precedence, and the strict-error signals around it",
+		Enabled:     true,
+		Name:        "multipart_filename_star.yaml",
+	},
+	Tests: []profile.Test{
+		{
+			// [ADVISORY-ID]: the real filename rides in filename* under a
+			// charset the Go stdlib refuses to decode, with a benign decoy in
+			// the plain filename. Rule 933110 is CRS's own PHP-upload rule,
+			// transformations included, to show FILES carries what the backend
+			// would actually use.
+			Title: "filename* under a non-utf-8 charset reaches FILES",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename*=iso-8859-1''shell.php
+
+<?php system($_GET['c']); ?>
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{933110},
+							NonTriggeredRules: []int{200003, 200004},
+						},
+					},
+				},
+			},
+		},
+		{
+			// Making filename* unconditionally authoritative closes the case
+			// above but relocates the same bypass to the opposite payload
+			// shape: swap which field carries the real name and a backend
+			// that resolves the plain "filename" instead would still be
+			// missed if only one reading reached FILES. Both readings are
+			// kept so 933110 fires either way.
+			Title: "fields swapped: real name in plain filename, decoy in filename* -- still reaches FILES",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="shell.php"; filename*=iso-8859-1''safe.jpg
+
+<?php system($_GET['c']); ?>
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{933110},
+							NonTriggeredRules: []int{200003, 200004},
+						},
+					},
+				},
+			},
+		},
+		{
+			// A percent-encoded separator is decoded by every backend that
+			// implements RFC 5987, so FILES has to carry the decoded name for
+			// an extension rule to see it.
+			Title: "percent-encoded filename* still reaches FILES decoded",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename*=UTF-8''shell%2Ephp
+
+<?php system($_GET['c']); ?>
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{933110},
+							NonTriggeredRules: []int{200003, 200004},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "a filename* that is not charset'language'value raises MULTIPART_STRICT_ERROR",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename*=noquoteshere
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{200003},
+							NonTriggeredRules: []int{933110, 200004},
+						},
+					},
+				},
+			},
+		},
+		{
+			// The advisory tells operators to police the declared charset with
+			// an allowlist rule of their own. That rule has to stay quiet on
+			// ordinary parts: the charset collection is only populated when a
+			// part actually carries a filename*, so a plain upload leaves
+			// nothing for "!@within" to match. Setting it to an empty string
+			// for every part instead would make the anchored-regex form of the
+			// rule fire on every form field. Both forms are checked because
+			// they disagree: "" is trivially within any haystack, so the
+			// "!@within" form stays quiet either way, while "!@rx ^(...)$"
+			// does not match "" and so fires. Only the regex form actually
+			// distinguishes the two behaviours.
+			Title: "the recommended charset allowlist rule stays quiet without filename*",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="holiday.jpg"
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							NonTriggeredRules: []int{200010, 200011},
+						},
+					},
+				},
+			},
+		},
+		{
+			// And it has to fire when a filename* declares a charset outside
+			// the allowlist, or it protects nothing.
+			Title: "the recommended charset allowlist rule fires on an unlisted charset",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename*=shift_jis''shell.php
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200010, 200011},
+						},
+					},
+				},
+			},
+		},
+		{
+			// A filename* that declares no charset at all. The advisory used
+			// to recommend "!@within", which never fires here: @within treats
+			// its parameter as the haystack, so an empty value is trivially
+			// contained and the negation is always false. The anchored regex
+			// catches it. This is why the advisory recommends the regex form.
+			Title: "an empty charset is caught by the regex allowlist, not by @within",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename*=''shell.php
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{200011},
+							NonTriggeredRules: []int{200010},
+						},
+					},
+				},
+			},
+		},
+		{
+			// RFC 5987 does not permit filename* to be a quoted-string. Coraza
+			// still unwraps it (so FILES/933110 sees what a backend such as
+			// Go's mime.ParseMediaType resolves), but the quoting itself is
+			// invalid and must not be absorbed silently.
+			Title: "a quoted filename* raises MULTIPART_INVALID_QUOTING but still reaches FILES",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename*="UTF-8''shell.php"
+
+<?php system($_GET['c']); ?>
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{200003, 200005, 933110},
+							NonTriggeredRules: []int{200004},
+						},
+					},
+				},
+			},
+		},
+		{
+			Title: "a repeated filename parameter raises MULTIPART_DUPLICATE_PART_HEADER",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="safe.jpg"; filename="shell.php"
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules:    []int{200003, 200004},
+							NonTriggeredRules: []int{933110},
+						},
+					},
+				},
+			},
+		},
+		{
+			// M4tteoP's review: MULTIPART_INVALID_QUOTING was never defaulted
+			// to "0" the way MULTIPART_DUPLICATE_PART_HEADER is, so logdata
+			// referencing it (as coraza.conf-recommended's rule 200003 does)
+			// printed an empty value here instead of "0" for a part that
+			// never had a quoted filename* at all.
+			Title: "MULTIPART_INVALID_QUOTING defaults to 0 without a quoted filename*",
+			Stages: []profile.Stage{
+				{
+					Stage: profile.SubStage{
+						Input: profile.StageInput{
+							URI:    "/upload",
+							Method: "POST",
+							Headers: map[string]string{
+								"Host":         "www.example.com",
+								"Content-Type": "multipart/form-data; boundary=--0000",
+							},
+							Data: `
+----0000
+Content-Disposition: form-data; name="upload"; filename="holiday.jpg"
+
+file content
+----0000--
+`,
+						},
+						Output: profile.ExpectedOutput{
+							TriggeredRules: []int{200012},
+							LogContains:    "MULTIPART_INVALID_QUOTING=0",
+						},
+					},
+				},
+			},
+		},
+	},
+	Rules: `
+SecRuleEngine DetectionOnly
+SecRequestBodyAccess On
+SecRule FILES|REQUEST_HEADERS:X-Filename "@rx .*\.ph(?:p\d*|tml|ar|ps|t|pt)\.*$" \
+    "id:933110,phase:2,block,capture,t:none,t:lowercase,t:removeWhitespace,msg:'PHP Injection Attack: PHP Script File Upload Found'"
+SecRule MULTIPART_STRICT_ERROR "!@eq 0" \
+    "id:'200003',phase:2,t:none,log,pass,msg:'Multipart request body failed strict validation'"
+SecRule MULTIPART_DUPLICATE_PART_HEADER "@eq 1" \
+    "id:'200004',phase:2,t:none,log,pass,msg:'Multipart part repeats a header or a Content-Disposition parameter'"
+SecRule MULTIPART_INVALID_QUOTING "@eq 1" \
+    "id:'200005',phase:2,t:none,log,pass,msg:'filename* was wrapped in a quoted-string'"
+SecRule MULTIPART_FILENAME_CHARSET "!@within utf-8,iso-8859-1,us-ascii" \
+    "id:'200010',phase:2,t:none,t:lowercase,log,pass,msg:'filename* declares a charset outside the allowlist'"
+SecRule MULTIPART_FILENAME_CHARSET "!@rx ^(?:utf-8|iso-8859-1|us-ascii)$" \
+    "id:'200011',phase:2,t:none,t:lowercase,log,pass,msg:'same allowlist, anchored-regex form'"
+SecRule REQBODY_PROCESSOR "@streq MULTIPART" \
+    "id:'200012',phase:2,t:none,log,pass,logdata:'MULTIPART_INVALID_QUOTING=%{MULTIPART_INVALID_QUOTING}'"
+`,
+})
+
+===== types/variables/variables.go:1-242 =====
+// Copyright 2022 Juan Pablo Tosso and the OWASP Coraza contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package variables contains the representation of the variables used in the rules
+// Variables are created as bytes and they have a string representation
+package variables
+
+import (
+	"github.com/corazawaf/coraza/v3/internal/variables"
+)
+
+// This file repeats the same content many times in order to make access
+// efficient for seclang and transactions
+
+// RuleVariable is used to identify information from a transaction
+type RuleVariable = variables.RuleVariable
+
+const (
+	// Unknown is used as placeholder for errors
+	Unknown = variables.Unknown
+	// ResponseContentType is the content type of the response
+	ResponseContentType = variables.ResponseContentType
+	// UniqueID is the unique id of the transaction
+	UniqueID = variables.UniqueID
+	// ArgsCombinedSize is the combined size of the arguments
+	ArgsCombinedSize = variables.ArgsCombinedSize
+	// FilesCombinedSize is the combined size of the uploaded files
+	FilesCombinedSize = variables.FilesCombinedSize
+	// FullRequestLength is the length of the full request
+	FullRequestLength = variables.FullRequestLength
+	// InboundDataError will be set to 1 when the request body size
+	// InboundDataError will be set to 1 when the request body size exceeds
+	// SecRequestBodyLimit. Only actionable in Phase 2 rules when
+	// SecRequestBodyLimitAction is ProcessPartial; in Reject mode the
+	// transaction is interrupted before Phase 2 rules run.
+	InboundDataError = variables.InboundDataError
+	// MatchedVar is the value of the matched variable
+	MatchedVar = variables.MatchedVar
+	// MatchedVarName is the name of the matched variable
+	MatchedVarName = variables.MatchedVarName
+	// MultipartDataAfter kept for compatibility
+	MultipartDataAfter = variables.MultipartDataAfter
+	// OutboundDataError will be set to 1 when the response body size exceeds
+	// SecResponseBodyLimit. Only actionable in Phase 4 rules when
+	// SecResponseBodyLimitAction is ProcessPartial; in Reject mode the
+	// transaction is interrupted before Phase 4 rules run.
+	OutboundDataError = variables.OutboundDataError
+	// QueryString contains the raw query string part of a request URI
+	QueryString = variables.QueryString
+	// RemoteAddr is the remote address of the connection
+	RemoteAddr = variables.RemoteAddr
+	// RemoteHost is the remote host of the connection, not implemented
+	RemoteHost = variables.RemoteHost
+	// RemotePort is the remote port of the connection
+	RemotePort = variables.RemotePort
+	// ReqbodyError contains the status of the request body processor used
+	// for request body parsing, 0 means no error, 1 means error
+	ReqbodyError = variables.ReqbodyError
+	// ReqbodyErrorMsg contains the error message of the request body processor error
+	ReqbodyErrorMsg = variables.ReqbodyErrorMsg
+	// ReqbodyProcessorError is the same as ReqbodyErrr ?
+	ReqbodyProcessorError = variables.ReqbodyProcessorError
+	// ReqbodyProcessorErrorMsg is the same as ReqbodyErrorMsg ?
+	ReqbodyProcessorErrorMsg = variables.ReqbodyProcessorErrorMsg
+	// ReqbodyProcessor contains the name of the request body processor used, default
+	// ones are: URLENCODED, MULTIPART, and XML. They can be extended using plugins.
+	ReqbodyProcessor = variables.ReqbodyProcessor
+	// RequestBasename contains the name after the last slash in the request URI
+	// It does not pass through any anti-evasion, use with transformations
+	RequestBasename = variables.RequestBasename
+	// RequestBody contains the full request body, it will only be available
+	// For urlencoded requests. It is possible to force it's presence by using
+	// the ctl:forceRequestBodyVariable action
+	RequestBody = variables.RequestBody
+	// RequestBodyLength contains the length of the request body in bytes calculated from
+	// the BodyBuffer, not from the content-type header
+	RequestBodyLength = variables.RequestBodyLength
+	// RequestFilename holds the relative request URL without the query string part.
+	// Anti-evasion transformations are not used by default
+	RequestFilename = variables.RequestFilename
+	// RequestLine This variable holds the complete request line sent to the server
+	// (including the request method and HTTP version information).
+	RequestLine = variables.RequestLine
+	// RequestMethod is the request method
+	RequestMethod = variables.RequestMethod
+	// RequestProtocol is the protocol used in the request
+	RequestProtocol = variables.RequestProtocol
+	// RequestURI holds the full request URL including the query string data without
+	// the domain name
+	RequestURI = variables.RequestURI
+	// RequestURIRaw is the same as RequestURI but with the domain name in case
+	// it was provided in the request line
+	RequestURIRaw = variables.RequestURIRaw
+	// ResponseBody contains the full response body, it will only be available if
+	// responseBodyAccess is set to on and the response mime matches the configured
+	// processable mime types
+	ResponseBody = variables.ResponseBody
+	// ResponseContentLength contains the length of the response body in bytes calculated from
+	// the BodyBuffer, not from the content-type header
+	ResponseContentLength = variables.ResponseContentLength
+	// ResponseProtocol is the protocol used in the response
+	ResponseProtocol = variables.ResponseProtocol
+	// ResponseStatus is the status code of the response
+	ResponseStatus = variables.ResponseStatus
+	// ResBodyProcessor contains the name of the response body processor used, no default
+	ResBodyProcessor = variables.ResBodyProcessor
+	// ServerAddr is the address of the server
+	ServerAddr = variables.ServerAddr
+	// ServerName is the name of the server
+	ServerName = variables.ServerName
+	// ServerPort is the port of the server
+	ServerPort = variables.ServerPort
+	// HighestSeverity is the highest severity from all matched rules
+	HighestSeverity = variables.HighestSeverity
+	// StatusLine is the status line of the response, including the request method
+	// and HTTP version information
+	StatusLine = variables.StatusLine
+	// Duration contains the time in miliseconds from
+	// the beginning of the transaction until this point
+	Duration = variables.Duration
+	// ResponseHeadersNames contains the names of the response headers
+	ResponseHeadersNames = variables.ResponseHeadersNames
+	// RequestHeadersNames contains the names of the request headers
+	RequestHeadersNames = variables.RequestHeadersNames
+	// Args contains copies of ArgsGet and ArgsPost
+	Args = variables.Args
+	// ArgsGet contains the GET (URL) arguments
+	ArgsGet = variables.ArgsGet
+	// ArgsPost contains the POST (BODY) arguments
+	ArgsPost = variables.ArgsPost
+	// ArgsPath contains the url path parts
+	ArgsPath = variables.ArgsPath
+	// FilesSizes contains the sizes of the uploaded files
+	FilesSizes = variables.FilesSizes
+	// FilesNames contains the names of the uploaded files
+	FilesNames = variables.FilesNames
+	// FilesTmpContent is not supported
+	FilesTmpContent = variables.FilesTmpContent
+	// MultipartFilename contains the multipart data from field FILENAME
+	MultipartFilename = variables.MultipartFilename
+	// MultipartFilenameCharset contains the RFC 5987 charset declared by a
+	// multipart part's filename* parameter, if any.
+	MultipartFilenameCharset = variables.MultipartFilenameCharset
+	// MultipartFilenameLanguage contains the RFC 5987 language tag declared
+	// by a multipart part's filename* parameter, if any.
+	MultipartFilenameLanguage = variables.MultipartFilenameLanguage
+	// MultipartName contains the multipart data from field NAME.
+	MultipartName = variables.MultipartName
+	// MatchedVarsNames is similar to MATCHED_VAR_NAME except that it is
+	// a collection of all matches for the current operator check.
+	MatchedVarsNames = variables.MatchedVarsNames
+	// MatchedVars is similar to MATCHED_VAR except that it is a collection
+	// of all matches for the current operator check
+	MatchedVars = variables.MatchedVars
+	// Files contains a collection of original file names
+	// (as they were called on the remote user’s filesys- tem).
+	// Available only on inspected multipart/form-data requests.
+	Files = variables.Files
+	// RequestCookies is a collection of all of request cookies (values only
+	RequestCookies = variables.RequestCookies
+	// RequestHeaders can be used as either a collection of all of the request
+	// headers or can be used to inspect selected headers
+	RequestHeaders = variables.RequestHeaders
+	// ResponseHeaders can be used as either a collection of all of the response
+	// headers or can be used to inspect selected headers
+	ResponseHeaders = variables.ResponseHeaders
+	// Geo contains the location information of the client
+	Geo = variables.Geo
+	// RequestCookiesNames contains the names of the request cookies
+	RequestCookiesNames = variables.RequestCookiesNames
+	// FilesTmpNames contains the names of the uploaded temporal files
+	FilesTmpNames = variables.FilesTmpNames
+	// ArgsNames contains the names of the arguments (POST and GET)
+	ArgsNames = variables.ArgsNames
+	// ArgsGetNames contains the names of the GET arguments
+	ArgsGetNames = variables.ArgsGetNames
+	// ArgsPostNames contains the names of the POST arguments
+	ArgsPostNames = variables.ArgsPostNames
+	// TX contains transaction specific variables created with setvar
+	TX = variables.TX
+	// Rule contains rule metadata
+	Rule = variables.Rule
+	// JSON does not provide any data, might be removed
+	JSON = variables.JSON
+	// Env contains the process environment variables
+	Env = variables.Env
+	// UrlencodedError equals 1 if we failed to parse de URL
+	// It applies for URL query part and urlencoded post body
+	UrlencodedError = variables.UrlencodedError
+	// ResponseArgs contains the response parsed arguments
+	ResponseArgs = variables.ResponseArgs
+	// ResponseXML contains the response parsed XML
+	ResponseXML = variables.ResponseXML
+	// RequestXML contains the request parsed XML
+	RequestXML = variables.RequestXML
+	// XML is a pointer to ResponseXML
+	XML = variables.XML
+	// MultipartPartHeaders contains the multipart headers
+	MultipartPartHeaders = variables.MultipartPartHeaders
+	// ResBodyError is 1 if the response body processor failed
+	ResBodyError = variables.ResBodyError
+	// ResBodyErrorMsg contains the error message if the response body processor failed
+	ResBodyErrorMsg = variables.ResBodyErrorMsg
+	// ResBodyProcessorError is 1 if the response body processor failed
+	ResBodyProcessorError = variables.ResBodyProcessorError
+	// ResBodyProcessorErrorMsg contains the error message if the response body processor failed
+	ResBodyProcessorErrorMsg = variables.ResBodyProcessorErrorMsg
+	// MultipartStrictError will be set to 1 when there is an error parsing multipart
+	MultipartStrictError = variables.MultipartStrictError
+	// MultipartDuplicatePartHeader will be set to 1 when a multipart part repeats a part
+	// header, or repeats a parameter inside its Content-Disposition header
+	MultipartDuplicatePartHeader = variables.MultipartDuplicatePartHeader
+	// MultipartInvalidQuoting will be set to 1 when a multipart part's "filename*"
+	// Content-Disposition parameter was quoted, which RFC 5987 does not permit
+	MultipartInvalidQuoting = variables.MultipartInvalidQuoting
+	// Time holds a formatted string representing the time (hour:minute:second).
+	Time = variables.Time
+	// TimeDay holds the current day of the month (1-31)
+	TimeDay = variables.TimeDay
+	// TimeEpoch holds the time in seconds since 1970
+	TimeEpoch = variables.TimeEpoch
+	// TimeHour holds the current hour of the day (0-23)
+	TimeHour = variables.TimeHour
+	// TimeMin holds the current minute of the hour (0-59)
+	TimeMin = variables.TimeMin
+	// TimeMon holds the current month of the year (0-11)
+	TimeMon = variables.TimeMon
+	// TimeSec holds the current second of the minute (0-59)
+	TimeSec = variables.TimeSec
+	// TimeWday holds the current weekday value (1–7), where Monday is 1
+	TimeWday = variables.TimeWday
+	// TimeYear the current four-digit year value
+	TimeYear = variables.TimeYear
+	// URIParseError is set to 1 when the request URI could not be parsed
+	URIParseError = variables.URIParseError
+	// ArgumentsLimitReached is set to 1 when arguments were dropped due to SecArgumentsLimit
+	ArgumentsLimitReached = variables.ArgumentsLimitReached
+)
+
+// Parse returns the byte interpretation
+// of a variable from a string
+// Returns error if there is no representation

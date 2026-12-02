@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-pjwx-r37v-7724",
+  "summary": "The first patch added an allowlist to load(), but it explicitly passed allowed_objects=\"all\" in the old runtime paths that deserialize run data. It also left escaping for secret-marker kwargs based on the dict's shape. The second patch narrows those runtime calls to \"messages\" and makes the secret check depend on the field name. The hub.pull changes (explicit \"core\", deprecation) and the default-value warning do not close a bypass.",
+  "bypass_reasons": [
+    {
+      "check": "langchain_core/runnables/history.py, RunnableWithMessageHistory._exit_history / _aexit_history: after the first patch these call load(run.inputs, allowed_objects=\"all\") and load(run.outputs, allowed_objects=\"all\")",
+      "bypass": "Untrusted structured input that is kept as-is in run inputs or outputs can carry a serialized constructor dict, e.g. {\"lc\":1,\"type\":\"constructor\",\"id\":[...],\"kwargs\":{...}}. Run data is a raw dict, not escaped by dumps, so load() revives it. With \"all\", any class in the full serialization mapping can be built with attacker-chosen kwargs, including partner chat models/LLMs with a custom base_url, headers, or env/client side effects, as well as prompts, runnables, and messages. The revived objects then end up in the stored chat history.",
+      "fixed_by": "The second patch changes all four load() calls in history.py to allowed_objects=\"messages\", a new mode in load.py/_get_default_allowed_class_paths limited to langchain_core AIMessage/HumanMessage/SystemMessage/ToolMessage, their chunk variants, and RemoveMessage. It also deprecates RunnableWithMessageHistory via warn_deprecated in __init__."
+    },
+    {
+      "check": "langchain_core/tracers/log_stream.py, _get_standardized_inputs / _get_standardized_outputs: after the first patch these call load(run.inputs/run.outputs, allowed_objects=\"all\")",
+      "bypass": "With astream_log() or astream_events(version=\"v1\"), attacker-supplied nested dicts in a run's inputs or outputs that are shaped like LC constructors are revived against the full \"all\" allowlist. This instantiates arbitrary mapped LangChain classes, partner integrations included, with attacker-controlled constructor arguments.",
+      "fixed_by": "The second patch changes both calls to allowed_objects=\"messages\". It also adds warn_deprecated to Runnable.astream_log and to the version=\"v1\" branch of astream_events in runnables/base.py."
+    },
+    {
+      "check": "langchain_core/load/_validation.py, _serialize_lc_object / _is_lc_secret: kwargs whose value merely looks like a secret marker (3 keys: lc==1, type==\"secret\", id) are not passed through _serialize_value, so they are never escaped",
+      "bypass": "A user-controlled kwarg value, such as metadata or other free-form dict fields, can be shaped as {\"lc\":1,\"type\":\"secret\",\"id\":[<constructor dict>]}. dumps()/dumpd() then emits it unescaped. On loads()/load(), _load recurses into children before applying the reviver, so the constructor dict nested in id reaches Reviver and is instantiated (or the marker is resolved as a secret). This gets past the escaping protection the first patch added for dumps() -> loads() round-trips.",
+      "fixed_by": "The second patch replaces _is_lc_secret with _get_secret_keys(obj). This walks the MRO and collects the lc_secrets names plus their aliases, and _serialize_lc_object now skips escaping only when the kwarg name is one of those declared secret keys (k in secret_keys). Forged marker-shaped user data is therefore escaped."
+    }
+  ]
+}

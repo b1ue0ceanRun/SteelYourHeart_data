@@ -1,0 +1,499 @@
+Determine whether the following code contains an exploitable sandbox escape vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== docs/ATTACKS.md:1785-1875 =====
+The race window between the canonicalization syscall and the subsequent loader syscalls is narrow but not eliminated; full mitigation would require atomic `openat`/`O_NOFOLLOW` APIs Node does not expose to user code. CWE-367 residual risk is documented but considered acceptable.
+
+### Detection Rules
+
+- **Symlink inside `require.root`** pointing outside (file-level or directory-level).
+- **`fs.realpathSync` on the candidate ≠ `path.resolve` on the candidate** — the smoking gun for this class.
+- **pnpm / npm-workspaces / `npm link` layouts** with NodeVM `require.root` configured.
+
+### Considered Attack Surfaces
+
+- **Custom `fs` adapters without `realpath`/`realpathSync`**: existing `VMFileSystem({ fs: customFs })` users whose `customFs` lacks `realpathSync`, and fully custom `FileSystem` adapters that omit `realpath()`, are surfaced at construction time by the eager probe (Mitigation #4). The probe converts what would otherwise be a silent deny-by-default at every later `require()` into a single, clearly-labelled `VMError` at `new NodeVM(...)` — strict security with an actionable error message.
+- **Race between resolver-side realpath and loader-side `require`**: theoretically exploitable on a fast filesystem with attacker-controlled symlinks; not closed structurally because Node does not expose `openat`/`O_NOFOLLOW` to user code. Documented residual risk.
+- **`mocks` / `overrides`** are unaffected — they don't go through the path resolver.
+
+---
+
+## Attack Category 25: NodeVM `nesting: true` + `require: false` Configuration Trap
+
+### Description
+
+`NodeVM`'s `nesting: true` option injects a `NESTING_OVERRIDE` builtin that exposes the `vm2` package to sandbox code regardless of any other `require` configuration. The override is unconditional — it survives `require: false`, narrow `builtin` allowlists, and every other restriction the user might set. With `vm2` reachable, the sandbox constructs an inner `NodeVM` whose `require` config is **chosen by the sandbox code, not constrained by the outer config** (this is by design of `nesting`). The inner NodeVM can be configured with `child_process`, `fs`, or any other host module → full host RCE.
+
+The **specific** trap [ADVISORY-ID] flagged is the contradictory pair `{ nesting: true, require: false }`: a developer who sets `require: false` to lock down modules then enables `nesting: true` for legitimate child-VM use believes the sandbox is restricted. It is not. The deeper issue — `nesting: true` is fundamentally an escape hatch — is separately documented in the README.
+
+CWE-284 (Improper Access Control).
+
+### Attack Flow
+
+1. **Host configures contradictory pair**: `new NodeVM({ nesting: true, require: false })`.
+2. **Sandbox code requires `vm2`**: succeeds because `NESTING_OVERRIDE` injected `vm2` into the builtin map regardless of `require: false`.
+3. **Sandbox constructs inner NodeVM** with attacker-chosen `require` config: `new NVM({ require: { builtin: ['child_process'] } })`.
+4. **Inner sandbox loads `child_process`** and runs arbitrary commands as the host process user.
+
+### Canonical Example
+
+```javascript
+// (advisory [ADVISORY-ID])
+const vm = new NodeVM({ nesting: true, require: false });
+vm.run(`
+  const { NodeVM: NVM } = require('vm2');
+  const inner = new NVM({ require: { builtin: ['child_process'] } });
+  module.exports = inner.run(
+    'module.exports = require("child_process").execSync("id").toString()'
+  );
+`);
+// uid=1000(...) ...
+```
+
+### Why It Works
+
+The bug lives in `lib/resolver-compat.js` `makeResolverFromLegacyOptions`:
+
+```javascript
+function makeResolverFromLegacyOptions(options, override, compiler) {
+    if (!options) {
+        if (!override) return DENY_RESOLVER;     // require:false alone → deny all
+        // require:false + nesting:true → permissive resolver with vm2 loadable:
+        const builtins = makeBuiltinsFromLegacyOptions(undefined, defaultRequire, undefined, override);
+        return new Resolver(DEFAULT_FS, [], builtins);
+    }
+    ...
+}
+```
+
+`require: false` makes `requireOpts` falsy; `nesting: true` passes `NESTING_OVERRIDE` as `override`. The `(!options && override)` branch builds a resolver containing the override (which carries `vm2`) instead of returning `DENY_RESOLVER`. `lib/builtin.js`'s `makeBuiltinsFromLegacyOptions` merges `override` unconditionally, so `vm2` always lands in the resolver's builtin map.
+
+The reporter's framing — "mental-model mismatch" — is precise: there's no implementation bug in any individual line; the bug is the **interaction** between two options that look orthogonal but aren't.
+
+### Mitigation
+
+`NodeVM` constructor (`lib/nodevm.js`) throws `VMError` immediately when both `nesting: true` and `require: false` are set explicitly. Same shape as the GHSA-cp6g eager FileSystem-contract probe — surface contradictory configuration at construction with a clear, actionable error message citing the advisory and pointing to the README escape-hatch section. Enforces the principle that any configuration where vm2 cannot honor the developer's stated intent must fail loudly at the API surface, not produce a silently-permissive sandbox.
+
+The narrow fix closes the **specific** contradictory pair. The **broader** issue — `nesting: true` is documented as an escape hatch and grants sandbox code unrestricted host access via inner NodeVMs — is now documented prominently in README § "`nesting: true` is an escape hatch" and in the JSDoc on the `nesting` option. Embedders running untrusted code should not enable `nesting: true`.
+
+### Detection Rules
+
+- **`new NodeVM({ nesting: true, ... })`** with any `require` setting in code reviewing untrusted-code flows — flag as a likely escape path.
+- **`new NodeVM({ nesting: true, require: false })`** specifically — now throws at construction, but pre-3.11.1 codebases may have this pattern.
+- **Sandbox code containing `require('vm2')`** — only reachable when `nesting: true`; almost always indicates an escape attempt unless the embedder explicitly built a VM-spawning host integration.
+
+### Considered Attack Surfaces
+
+- **`{ nesting: true, require: { builtin: ['something'] } }`** (no `require: false`) — does NOT throw. The developer has explicitly opted into the escape hatch by configuring a non-`false` require. The README and JSDoc loudly state that `nesting: true` is unsafe for untrusted code; this is a documentation-level mitigation, not a code-level one. Constraint propagation from outer to inner NodeVM (where the outer's `require` config would constrain inner construction) is out of scope for the 3.11.1 patch — it would change the documented semantics of `nesting: true` substantially.
+- **Sandbox-side `require('vm2')` when `nesting: false`** — already throws `EDENIED` because the override is not installed. Unaffected.
+- **`mocks` / `overrides`** — bypass the resolver entirely; unaffected by this fix and unaffected by `nesting: true` (mocks don't carry the `vm2` package).
+
+---
+
+## Considered Attack Surfaces
+
+These attack surfaces were analyzed and found to be safe or low-risk. They are documented here so future reviewers do not re-investigate them.
+
+===== docs/ATTACKS.md:1934-1993 =====
+The most dangerous attacks combine multiple categories. Each pattern references its constituent categories:
+
+1. **Prototype Pollution + Proxy Trap** [Categories 2, 6]: Pollute `Object.prototype` to inject trap handlers, then trigger the trap via bridge operations.
+2. **Symbol.species + Async Error** [Categories 3, 7]: Set `Symbol.species` to custom class, trigger host error in async path, receive unsanitized error in custom class constructor.
+3. **Built-in Override + Type Coercion** [Categories 10, 11]: Override `Array` or `Object.create`, then pass object with `valueOf()` to `Buffer.from()` to trigger the override.
+4. **Monkey-patch + Promise** [Categories 7, 11]: Override `Function.prototype.call`, then trigger `Promise.then()` to intercept internal callback dispatch.
+5. **Object.defineProperty disable + Species Attack** [Categories 3, 11]: Override `Object.defineProperty` to no-op, preventing species reset, then exploit unprotected species.
+6. **Symbol Extraction + Array Monkey-patch** [Categories 8, 11]: Override `Array.prototype.splice`/`push` to no-op, then call `Object.getOwnPropertySymbols(hostObj)` hoping the filter uses array methods.
+7. **Internal [[OwnPropertyKeys]] + Proxy Trap** [Categories 6, 8]: Call `Object.assign(proxyTarget, hostObj)` where `proxyTarget` is a Proxy with a `set` trap to leak real symbols.
+8. **Constructor Accessor TOCTOU + Species Attack** [Categories 3, 7]: Define a getter on `p.constructor` that returns `Promise` on first read (passes check) but returns malicious `Symbol.species` on subsequent reads.
+9. **Prototype Mutation + Species TOCTOU** [Categories 2, 7]: Access `globalPromise.prototype` and replace `constructor` data property with accessor. Own-property checks miss inherited accessors.
+10. **Symbol.hasInstance + Species Attack** [Categories 3, 7]: Override `Symbol.hasInstance` on `globalPromise` so `instanceof` fails, causing `resetPromiseSpecies` to skip.
+11. **Promise Static Method Stealing + Error Trigger** [Categories 4, 7]: Copy Promise static methods to FakePromise, trigger host error during iteration/callback. Unsanitized error goes to FakePromise's reject handler.
+12. **Reflect.construct instanceof bypass + Species** [Categories 3, 7]: Use `Reflect.construct(Promise, [...], FakePromise)` to bypass `instanceof` guard, combined with `FakePromise[Symbol.species] = FakePromise`.
+13. **Duck-typing + showProxy + Handler Exposure** [Categories 8, 9]: Create Buffer duck-type, invoke inspect with `showProxy: true`, probe exposed handler.
+14. **Duck-typing + showProxy + fromOtherWithContext** [Categories 8, 9] (NOW FIXED): Same as 13 but specifically exploits `fromOtherWithContext` method. Variant: `doPreventExtensions` (NOW FIXED).
+15. **Host prepareStackTrace + Array.fromAsync + SuppressedError** [Categories 4, 7, 16, 19] (NOW FIXED): Walk prototype chain to get host Array, call `Array.fromAsync` for host promise, use `using` + Error Generation Primitive to create SuppressedError with host TypeError, catch via host promise's unsanitized `.catch()`.
+16. **Duck-typing + showProxy + handler.get() with forged target** [Categories 1, 9] (NOW FIXED): Obtain handler via showProxy, use host-side `Array.reduce` to call `handler.get(rawHostFunction, 'constructor')`, leaking raw host `Function` via prototype chain fallback.
+17. **Descriptor Extraction + Object.entries + Array Unwrap** [Categories 1, 15]: Get property descriptor for `Function.prototype.constructor`, build nesting via chained `getOwnPropertyDescriptors`, extract with `Object.entries()`. Defense: recursive `containsDangerousConstructor` with cycle detection.
+18. **SuppressedError + Symbol Name Trick** [Categories 4, 16]: `DisposableStack.defer()` or `using` with dispose method triggering Error Generation Primitive. `SuppressedError` wraps unsanitized host TypeError. Also works with `AsyncDisposableStack`.
+19. **WebAssembly JSTag Exception Catch** [Categories 4, 12, 17]: Wasm module imports JSTag and trigger function. Trigger causes host TypeError via Error Generation Primitive. Wasm `try_table/catch` catches and returns unsanitized externref.
+20. **Array Species Self-Return + Object.assign** [Categories 3, 10, 18]: Create host array, set up self-referential species constructor, inject via `Object.assign` (bypasses proxy `set` trap), call `r.map(f)` for raw host values. Chain `cwu` calls to extract host `Function`.
+21. **Host Built-in Identity Leak via Proto Walk** [Categories 1, 2, 8] (NOW FIXED): Walk the prototype chain via `({}).__lookupGetter__('__proto__')` composed with `Buffer.apply` (or any host-bound `__proto__` getter) to terminate at host `Object.prototype`, then read `.constructor` to obtain a *reference* to host `Object` whose identity is disjoint from sandbox `Object`. The original symbol-filter patch (commit `67bc511`) closed the demonstrated RCE payload but left this primitive intact — any future bypass that turns "I have a host built-in handle" into "I can read a host symbol or call a host method that bypasses bridge sanitisation" would re-enable the same escape class. Closed structurally by `thisAddIdentityMapping` in `lib/bridge.js` (see Category 8 mitigation).
+
+### How The Bridge Defends
+
+| Attack | Defense |
+|--------|---------|
+| Constructor chain | Returns `{}` for Function constructor access; `isThisDangerousFunctionConstructor` blocks all variants |
+| __proto__ access | Intercepts and returns sandbox-side prototype |
+| Proxy traps | Wraps Proxy constructor, sanitizes handler objects, null-prototype handlers |
+| Symbol.species (Promise) | Unconditionally sets `p.constructor = localPromise` as own data property before every `.then()`/`.catch()` (eliminates TOCTOU) |
+| Symbol.species (Array) | Three-layer defense: set/defineProperty traps + neutralizeArraySpecies in apply trap |
+| Reflect.construct instanceof bypass | `resetPromiseSpecies` sets constructor on any object, not just `instanceof globalPromise` |
+| Species TOCTOU via accessor | Own data property set by `Reflect.defineProperty`; no getter invoked |
+| Species TOCTOU via prototype | `globalPromise.prototype` is frozen |
+| Symbol.hasInstance bypass | `globalPromise` is frozen |
+| Non-extensible promise | `Reflect.defineProperty` fails -> throws `LocalError` |
+| Error exploitation | Safe `defaultSandboxPrepareStackTrace`; V8 never falls back to host formatter |
+| Promise callbacks | All callbacks wrapped with `ensureThis()` sanitization |
+| Promise static methods | All wrapped to use `localPromise` as constructor, ignoring `this` |
+| Built-in override | Caches references at init time, uses `Reflect.apply` |
+| caller/callee | Throws immediately on access |
+| Monkey-patching | Uses cached `Reflect.*` methods, not prototype methods |
+| Transformer bypass | Validates against internal variable name patterns |
+| Dynamic import | Throws `VMError` unconditionally |
+| Prototype trap pollution | Handlers use null-prototype objects |
+| Cross-realm symbols | Bridge proxy traps filter dangerous symbols; sandbox overrides reflection APIs |
+| Host built-in identity leak | `thisAddIdentityMapping` pre-caches every well-known prototype + constructor in `mappingOtherToThis`/`mappingThisToOther`; cache check in `thisFromOtherWithFactory` short-circuits before wrapping. Function-family prototypes intentionally NOT cached so the dangerous-constructor sentinel still fires. |
+| Proxy handler exposure | Closure-scoped WeakMap and conversion methods; `isThisDangerousFunctionConstructor` on `get` trap returns |
+| Property descriptor extraction | `containsDangerousConstructor` + `preventUnwrap` blocks unwrapping |
+| SuppressedError | `handleException` detects and recursively sanitizes `.error`/`.suppressed` |
+| WebAssembly JSTag | `WebAssembly.JSTag` deleted from sandbox |
+| Array species self-return | set/defineProperty traps + neutralizeArraySpecies + SPECIES_ATTACK_SENTINEL |
+| Host prepareStackTrace fallback | Safe default always set; setter resets to safe default instead of `undefined` |
+| NodeVM `require.root` symlink bypass | `isPathAllowed` realpaths candidate before prefix check; `rootPaths` canonicalized at construction; deny-by-default if realpath throws |
+| NodeVM `nesting: true` + `require: false` config trap | Constructor throws `VMError` at the contradictory option pair, citing [ADVISORY-ID] and the README escape-hatch section |
+
+### Key Security Invariant: Promise Species Resolution Timing
+
+
+===== lib/builtin.js:151-193 =====
+function makeBuiltinsFromLegacyOptions(builtins, hostRequire, mocks, overrides) {
+	const res = new Map();
+	if (mocks) {
+		const keys = Object.getOwnPropertyNames(mocks);
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i];
+			res.set(key, (tvm) => tvm.readonly(mocks[key]));
+		}
+	}
+	if (overrides) {
+		const keys = Object.getOwnPropertyNames(overrides);
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i];
+			res.set(key, overrides[key]);
+		}
+	}
+	if (Array.isArray(builtins)) {
+		const def = builtins.indexOf('*') >= 0;
+		if (def) {
+			for (let i = 0; i < BUILTIN_MODULES.length; i++) {
+				const name = BUILTIN_MODULES[i];
+				if (builtins.indexOf(`-${name}`) === -1) {
+					addDefaultBuiltin(res, name, hostRequire);
+				}
+			}
+		} else {
+			for (let i = 0; i < BUILTIN_MODULES.length; i++) {
+				const name = BUILTIN_MODULES[i];
+				if (builtins.indexOf(name) !== -1) {
+					addDefaultBuiltin(res, name, hostRequire);
+				}
+			}
+		}
+	} else if (builtins) {
+		for (let i = 0; i < BUILTIN_MODULES.length; i++) {
+			const name = BUILTIN_MODULES[i];
+			if (builtins[name]) {
+				addDefaultBuiltin(res, name, hostRequire);
+			}
+		}
+	}
+	return res;
+}
+
+===== lib/nodevm.js:93-99 =====
+let cacheSandboxScript = null;
+let cacheMakeNestingScript = null;
+
+const NESTING_OVERRIDE = Object.freeze({
+	__proto__: null,
+	vm2: vm2NestingLoader
+});
+
+===== lib/nodevm.js:187-408 =====
+/**
+ * Class NodeVM.
+ *
+ * @public
+ * @extends {VM}
+ * @extends {EventEmitter}
+ */
+class NodeVM extends VM {
+
+	/**
+	 * Create a new NodeVM instance.<br>
+	 *
+	 * Unlike VM, NodeVM lets you use require same way like in regular node.<br>
+	 *
+	 * However, it does not use the timeout.
+	 *
+	 * @public
+	 * @param {Object} [options] - VM options.
+	 * @param {Object} [options.sandbox] - Objects that will be copied into the global object of the sandbox.
+	 * @param {(string|compileCallback)} [options.compiler="javascript"] - The compiler to use.
+	 * @param {boolean} [options.eval=true] - Allow the dynamic evaluation of code via eval(code) or Function(code)().<br>
+	 * Only available for node v10+.
+	 * @param {boolean} [options.wasm=true] - Allow to run wasm code.<br>
+	 * Only available for node v10+.
+	 * @param {("inherit"|"redirect"|"off")} [options.console="inherit"] - Sets the behavior of the console in the sandbox.
+	 * <code>inherit</code> to enable console, <code>redirect</code> to redirect to events, <code>off</code> to disable console.
+	 * @param {Object|boolean|Resolver} [options.require=false] - Allow require inside the sandbox.
+	 * @param {(boolean|string[]|Object)} [options.require.external=false] - <b>WARNING: When allowing require the option <code>options.require.root</code>
+	 * should be set to restrict the script from requiring any module. Values can be true, an array of allowed external modules or an object.
+	 * @param {(string[])} [options.require.external.modules] - Array of allowed external modules. Also supports wildcards, so specifying ['@scope/*-ver-??],
+	 * for instance, will allow using all modules having a name of the form @scope/something-ver-aa, @scope/other-ver-11, etc.
+	 * @param {boolean} [options.require.external.transitive=false] - Boolean which indicates if transitive dependencies of external modules are allowed.
+	 * @param {string[]} [options.require.builtin=[]] - Array of allowed built-in modules, accepts ["*"] for all.
+	 * @param {(string|string[])} [options.require.root] - Restricted path(s) where local modules can be required. If omitted every path is allowed.
+	 * @param {Object} [options.require.mock] - Collection of mock modules (both external or built-in).
+	 * @param {("host"|"sandbox"|pathContextCallback)} [options.require.context="host"] -
+	 * <code>host</code> to require modules in host and proxy them to sandbox.
+	 * <code>sandbox</code> to load, compile and require modules in sandbox.
+	 * <code>pathContext(modulePath, ext)</code> to choose a mode per module (full path provided).
+	 * Builtin modules except <code>events</code> always required in host and proxied to sandbox.
+	 * @param {string[]} [options.require.import] - Array of modules to be loaded into NodeVM on start.
+	 * @param {resolveCallback} [options.require.resolve] - An additional lookup function in case a module wasn't
+	 * found in one of the traditional node lookup paths.
+	 * @param {customRequire} [options.require.customRequire=require] - Custom require to require host and built-in modules.
+	 * @param {boolean} [options.require.strict=true] - Load required modules in strict mode.
+	 * @param {boolean} [options.nesting=false] -
+	 * <b>WARNING: <code>nesting: true</code> is an escape hatch — sandbox code
+	 * can <code>require('vm2')</code> and construct nested NodeVMs whose
+	 * <code>require</code> config is chosen by the sandbox, NOT constrained by
+	 * the outer config. Enabling <code>nesting: true</code> grants the sandbox
+	 * unrestricted host module access. Do not enable for untrusted code.
+	 * See README "`nesting: true` is an escape hatch".</b>
+	 * Combining <code>nesting: true</code> with <code>require: false</code>
+	 * throws <code>VMError</code> at construction ([ADVISORY-ID]) — the
+	 * pair is contradictory.
+	 * @param {("commonjs"|"none")} [options.wrapper="commonjs"] - <code>commonjs</code> to wrap script into CommonJS wrapper,
+	 * <code>none</code> to retrieve value returned by the script.
+	 * @param {string[]} [options.sourceExtensions=["js"]] - Array of file extensions to treat as source code.
+	 * @param {string[]} [options.argv=[]] - Array of arguments passed to <code>process.argv</code>.
+	 * This object will not be copied and the script can change this object.
+	 * @param {Object} [options.env={}] - Environment map passed to <code>process.env</code>.
+	 * This object will not be copied and the script can change this object.
+	 * @param {boolean} [options.strict=false] - If modules should be loaded in strict mode.
+	 * @throws {VMError} If the compiler is unknown.
+	 */
+	constructor(options = {}) {
+		// SECURITY ([ADVISORY-ID]): `nesting: true` injects a NESTING_OVERRIDE
+		// builtin that exposes `vm2` to the sandbox regardless of `require: false`.
+		// The sandbox then constructs an inner NodeVM with attacker-chosen `require`
+		// config (unconstrained by the outer config — by design of nesting) and
+		// reaches `child_process` for full host RCE. The contradictory option pair
+		// is the specific trap the advisory describes; reject it at construction
+		// with a clear error rather than silently producing an unsandboxed config.
+		// (Bare `nesting: true` without `require: false` continues to work as the
+		// documented escape hatch; the README "`nesting: true` is an escape hatch"
+		// section explains the broader trade-off.)
+		if (options.nesting === true && options.require === false) {
+			throw new VMError(
+				'NodeVM `nesting: true` is incompatible with `require: false`. '
+				+ '`nesting: true` is an escape hatch that lets sandbox code '
+				+ '`require(\'vm2\')` and construct nested VMs unconstrained by the outer '
+				+ 'config — which contradicts `require: false`. To deny all requires, '
+				+ 'remove `nesting: true`. To allow nested VMs, replace `require: false` '
+				+ 'with an explicit config (e.g. `require: { builtin: [] }`) so the '
+				+ 'tradeoff is visible. See README "`nesting: true` is an escape hatch". '
+				+ 'Context: [ADVISORY-ID].'
+			);
+		}
+		const {
+			compiler,
+			eval: allowEval,
+			wasm,
+			console: consoleType = 'inherit',
+			require: requireOpts = false,
+			nesting = false,
+			wrapper = 'commonjs',
+			sourceExtensions = ['js'],
+			argv,
+			env,
+			strict = false,
+			sandbox,
+			timeout,
+			allowAsync,
+			bufferAllocLimit
+		} = options;
+
+		// Throw this early
+		if (sandbox && 'object' !== typeof sandbox) {
+			throw new VMError('Sandbox must be an object.');
+		}
+
+		// SECURITY ([ADVISORY-ID]): forward bufferAllocLimit so embedders
+		// using NodeVM (the more common form for module-loading sandboxes) can
+		// opt into the cap. Also forward timeout / allowAsync which were
+		// previously silently dropped by the super() call.
+		super({__proto__: null, compiler: compiler, eval: allowEval, wasm, timeout, allowAsync, bufferAllocLimit});
+
+		const customResolver = requireOpts instanceof Resolver;
+		const resolver = customResolver ? requireOpts : makeResolverFromLegacyOptions(requireOpts, nesting && NESTING_OVERRIDE, this._compiler);
+
+		// This is only here for backwards compatibility.
+		objectDefineProperty(this, 'options', {__proto__: null, value: {
+			console: consoleType,
+			require: requireOpts,
+			nesting,
+			wrapper,
+			sourceExtensions,
+			strict
+		}});
+
+		objectDefineProperty(this, 'resolver', {__proto__: null, value: resolver, enumerable: true});
+
+		if (!cacheSandboxScript) {
+			cacheSandboxScript = compileScript(`${__dirname}/setup-node-sandbox.js`,
+				`(function (host, data) { ${fs.readFileSync(`${__dirname}/setup-node-sandbox.js`, 'utf8')}\n})`);
+		}
+
+		const closure = this._runScript(cacheSandboxScript);
+
+		const extensions = makeCustomExtensions(this, resolver, sourceExtensions);
+
+		this.readonly(HOST);
+
+		const {
+			Module,
+			jsonParse,
+			createRequireForModule,
+			requireImpl
+		} = closure(HOST, {
+			__proto__: null,
+			argv,
+			env,
+			console: consoleType,
+			extensions,
+			emitArgs: (event, args) => {
+				if (typeof event !== 'string' && typeof event !== 'symbol') throw new Error('Event is not a string');
+				return this.emit(event, ...args);
+			},
+			globalPaths: [...resolver.globalPaths],
+			getLookupPathsFor: (path) => {
+				if (typeof path !== 'string') return [];
+				return [...resolver.genLookupPaths(path)];
+			},
+			resolve: (mod, id, opt, ext, direct) => {
+				if (typeof id !== 'string') throw new Error('Id is not a string');
+				const extList = Object.getOwnPropertyNames(ext);
+				return resolver.resolve(mod, id, makeSafeOptions(opt), extList, !!direct);
+			},
+			lookupPaths: (mod, id) => {
+				if (typeof id !== 'string') throw new Error('Id is not a string');
+				return [...resolver.lookupPaths(mod, id)];
+			},
+			loadBuiltinModule: (id) => {
+				if (typeof id !== 'string') throw new Error('Id is not a string');
+				return resolver.loadBuiltinModule(this, id);
+			},
+			registerModule: (mod, filename, path, parent, direct) => {
+				return resolver.registerModule(mod, filename, path, parent, direct);
+			},
+			builtinModules: [...resolver.getBuiltinModulesList(this)],
+			dirname: (path) => {
+				if (typeof path !== 'string') return path;
+				return resolver.fs.dirname(path);
+			},
+			basename: (path) => {
+				if (typeof path !== 'string') return path;
+				return resolver.fs.basename(path);
+			}
+		});
+
+		objectDefineProperties(this, {
+			__proto__: null,
+			_Module: {__proto__: null, value: Module},
+			_jsonParse: {__proto__: null, value: jsonParse},
+			_createRequireForModule: {__proto__: null, value: createRequireForModule},
+			_requireImpl: {__proto__: null, value: requireImpl},
+			_cacheRequireModule: {__proto__: null, value: null, writable: true}
+		});
+
+
+		resolver.init(this);
+
+		// prepare global sandbox
+		if (sandbox) {
+			this.setGlobals(sandbox);
+		}
+
+		if (!customResolver && requireOpts && requireOpts.import) {
+			if (Array.isArray(requireOpts.import)) {
+				for (let i = 0, l = requireOpts.import.length; i < l; i++) {
+					this.require(requireOpts.import[i]);
+				}
+			} else {
+				this.require(requireOpts.import);
+			}
+		}
+	}
+
+	/**
+	 * @ignore
+	 * @deprecated
+	 */
+
+===== lib/nodevm.js:610-616 =====
+function vm2NestingLoader(vm) {
+	if (!cacheMakeNestingScript) {
+		cacheMakeNestingScript = compileScript('nesting.js', '(vm, nodevm) => ({VM: vm, NodeVM: nodevm})');
+	}
+	const makeNesting = vm._runScript(cacheMakeNestingScript);
+	return makeNesting(vm.readonly(VM), vm.readonly(NodeVM));
+}
+
+===== lib/resolver-compat.js:201-226 =====
+const DEFAULT_FS = new DefaultFileSystem();
+
+const DENY_RESOLVER = new Resolver(DEFAULT_FS, [], new Map());
+
+function makeResolverFromLegacyOptions(options, override, compiler) {
+	if (!options) {
+		if (!override) return DENY_RESOLVER;
+		const builtins = makeBuiltinsFromLegacyOptions(undefined, defaultRequire, undefined, override);
+		return new Resolver(DEFAULT_FS, [], builtins);
+	}
+
+	const {
+		builtin: builtinOpt,
+		mock: mockOpt,
+		external: externalOpt,
+		root: rootPaths,
+		resolve: customResolver,
+		customRequire: hostRequire = defaultRequire,
+		context = 'host',
+		strict = true,
+		fs: fsOpt = DEFAULT_FS,
+	} = options;
+
+	const builtins = makeBuiltinsFromLegacyOptions(builtinOpt, hostRequire, mockOpt, override);
+
+	if (!externalOpt) return new Resolver(fsOpt, [], builtins);
+
+===== lib/resolver.js:23-29 =====
+class Resolver {
+
+	constructor(fs, globalPaths, builtins) {
+		this.fs = fs;
+		this.globalPaths = globalPaths;
+		this.builtins = builtins;
+	}
+
+===== lib/resolver.js:62-78 =====
+	getBuiltinModulesList(vm) {
+		if (this.builtins === undefined) return [];
+		const res = [];
+		this.builtins.forEach((value, key) => {
+			if (typeof value === 'object') value.init(vm);
+			res.push(key);
+		});
+		return res;
+	}
+
+	loadBuiltinModule(vm, id) {
+		if (this.builtins === undefined) return undefined;
+		const builtin = this.builtins.get(id);
+		if (!builtin) return undefined;
+		if (typeof builtin === 'function') return builtin(vm);
+		return builtin.load(vm);
+	}

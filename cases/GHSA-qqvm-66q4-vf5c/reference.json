@@ -1,0 +1,46 @@
+{
+  "id": "GHSA-qqvm-66q4-vf5c",
+  "summary": "The first patch hardened secureFetch/secureAxiosRequest (pinned DNS resolution) but only moved WebScraperTool and ApiChain postCore onto them. The second patch moves the remaining direct node-fetch/axios/global-fetch callers onto the wrappers. Arxiv (named in the bypass report) is not changed. MCP's StreamableHTTP path gets only a one-time checkDenyList and keeps the default fetch, with no IP pinning.",
+  "bypass_reasons": [
+    {
+      "check": "packages/components/nodes/tools/OpenAPIToolkit/OpenAPIToolkit.ts – loading the OpenAPI spec when inputType === 'link' used raw node-fetch, with no deny-list or IP validation",
+      "bypass": "Set openApiLink to an internal address or metadata URL (e.g. http://169.254.169.254/latest/meta-data/... or http://127.0.0.1:port/). fetch(openApiLink) reaches it even with HTTP_DENY_LIST configured, and the response is parsed as the spec, so its content can leak.",
+      "fixed_by": "OpenAPIToolkit.ts: replaces the node-fetch import and fetch(openApiLink) with secureFetch(openApiLink), which resolves the host, checks every resolved IP against the deny list and pins the connection."
+    },
+    {
+      "check": "packages/components/nodes/tools/MCP/core.ts – remote MCP (SSE / streamable HTTP) transport: no validation of serverParams.url, and SSE eventSource requests used the default/global fetch",
+      "bypass": "Set the MCP server URL to an internal host. client.connect() opens SSE/HTTP connections to the internal service with no deny-list check (SSRF from the MCP toolkit).",
+      "fixed_by": "MCP/core.ts: calls checkDenyList(serverParams.url) before building the transport and passes a custom eventSourceInit.fetch that sends SSE requests through secureFetch, both with and without headers."
+    },
+    {
+      "check": "packages/components/nodes/documentloaders/API/APILoader.ts – executeGetRequest/executePostRequest used axios.get/axios.post directly, with an optional custom-CA https.Agent",
+      "bypass": "Configure the API document loader with an internal URL such as the metadata service or localhost. axios fetches it and the response is returned as document content.",
+      "fixed_by": "APILoader.ts: switches to secureAxiosRequest(config, 5, agentOptions). httpSecurity.ts adds the SecureRequestAgentOptions/agentOptions parameter and passes the CA into createPinnedAgent, so a custom CA works together with pinning and caller-supplied httpAgent/httpsAgent are cleared."
+    },
+    {
+      "check": "packages/components/nodes/tools/Jira/core.ts – BaseJiraTool.makeJiraRequest used raw node-fetch with its own https.Agent",
+      "bypass": "Set jiraHost to an internal address. Requests go there directly without deny-list validation.",
+      "fixed_by": "Jira/core.ts: uses secureFetch(url, fetchOptions, 5, agentOptions), passing the sslCertificate as the CA via the new agentOptions support in secureFetch/createPinnedAgent."
+    },
+    {
+      "check": "packages/components/nodes/tools/Searxng/Searxng.ts – _call used the global fetch on apiBase",
+      "bypass": "Point the Searxng apiBase at an internal host. The POST search request reaches the internal service without validation.",
+      "fixed_by": "Searxng.ts: replaces fetch with secureFetch."
+    },
+    {
+      "check": "packages/components/nodes/agentflow/ExecuteFlow/ExecuteFlow.ts – the remote flow call used axios(requestConfig) directly",
+      "bypass": "Configure the ExecuteFlow base URL to point at an internal host. The axios POST reaches it without the deny-list check.",
+      "fixed_by": "ExecuteFlow.ts: uses secureAxiosRequest(requestConfig)."
+    },
+    {
+      "check": "packages/components/nodes/documentloaders/FireCrawl/FireCrawl.ts and Spider/SpiderApp.ts – postRequest/getRequest used axios.post/axios.get on the user-configurable apiUrl",
+      "bypass": "Set the FireCrawl/Spider API URL to an internal address. Requests go there unvalidated.",
+      "fixed_by": "FireCrawl.ts and SpiderApp.ts: postRequest/getRequest now call secureAxiosRequest."
+    },
+    {
+      "check": "packages/components/nodes/retrievers/AzureRerankRetriever/AzureRerank.ts – compressDocuments used axios.post on the configurable azureApiUrl",
+      "bypass": "Set the Azure rerank endpoint URL to an internal host. The POST is sent without validation.",
+      "fixed_by": "AzureRerank.ts: uses secureAxiosRequest({ method: 'POST', url, data, ...config })."
+    }
+  ]
+}

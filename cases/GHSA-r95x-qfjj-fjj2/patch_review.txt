@@ -1,0 +1,241 @@
+The following is a fix for an open redirect vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable open redirect vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/authlib/oauth2/rfc6749/authorization_server.py b/authlib/oauth2/rfc6749/authorization_server.py
+--- a/authlib/oauth2/rfc6749/authorization_server.py
++++ b/authlib/oauth2/rfc6749/authorization_server.py
+@@ -241,10 +241,21 @@ def get_authorization_grant(self, request):
+             if grant_cls.check_authorization_endpoint(request):
+                 return _create_grant(grant_cls, extensions, request, self)
+ 
++        # Per RFC 6749 §4.1.2.1, only redirect with the error if the client
++        # exists and the redirect_uri has been validated against it.
++        redirect_uri = None
++        if client_id := request.payload.client_id:
++            if client := self.query_client(client_id):
++                if requested_uri := request.payload.redirect_uri:
++                    if client.check_redirect_uri(requested_uri):
++                        redirect_uri = requested_uri
++                else:
++                    redirect_uri = client.get_default_redirect_uri()
++
+         raise UnsupportedResponseTypeError(
+             f"The response type '{request.payload.response_type}' is not supported by the server.",
+             request.payload.response_type,
+-            redirect_uri=request.payload.redirect_uri,
++            redirect_uri=redirect_uri,
+         )
+ 
+     def get_consent_grant(self, request=None, end_user=None):
+
+===== authlib/oauth2/base.py:24-62 =====
+    def __init__(
+        self,
+        description=None,
+        uri=None,
+        status_code=None,
+        state=None,
+        redirect_uri=None,
+        redirect_fragment=False,
+        error=None,
+    ):
+        # Human-readable ASCII [USASCII] text providing
+        # additional information, used to assist the client developer in
+        # understanding the error that occurred.
+        # Values for the "error_description" parameter MUST NOT include
+        # characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+        if description:
+            if chars := invalid_error_characters(description):
+                raise ValueError(
+                    f"Error description contains forbidden characters: {', '.join(chars)}."
+                )
+
+        super().__init__(error, description, uri, status_code)
+        self.state = state
+        self.redirect_uri = redirect_uri
+        self.redirect_fragment = redirect_fragment
+
+    def get_body(self):
+        """Get a list of body."""
+        error = super().get_body()
+        if self.state:
+            error.append(("state", self.state))
+        return error
+
+    def __call__(self, uri=None):
+        if self.redirect_uri:
+            params = self.get_body()
+            loc = add_params_to_uri(self.redirect_uri, params, self.redirect_fragment)
+            return 302, "", [("Location", loc)]
+        return super().__call__(uri=uri)
+
+===== authlib/oauth2/rfc6749/__init__.py:32-32 =====
+from .grants import ImplicitGrant
+
+===== authlib/oauth2/rfc6749/authorization_server.py:233-281 =====
+    @hooked
+    def get_authorization_grant(self, request):
+        """Find the authorization grant for current request.
+
+        :param request: OAuth2Request instance.
+        :return: grant instance
+        """
+        for grant_cls, extensions in self._authorization_grants:
+            if grant_cls.check_authorization_endpoint(request):
+                return _create_grant(grant_cls, extensions, request, self)
+
+        # Per RFC 6749 §4.1.2.1, only redirect with the error if the client
+        # exists and the redirect_uri has been validated against it.
+        redirect_uri = None
+        if client_id := request.payload.client_id:
+            if client := self.query_client(client_id):
+                if requested_uri := request.payload.redirect_uri:
+                    if client.check_redirect_uri(requested_uri):
+                        redirect_uri = requested_uri
+                else:
+                    redirect_uri = client.get_default_redirect_uri()
+
+        raise UnsupportedResponseTypeError(
+            f"The response type '{request.payload.response_type}' is not supported by the server.",
+            request.payload.response_type,
+            redirect_uri=redirect_uri,
+        )
+
+    def get_consent_grant(self, request=None, end_user=None):
+        """Validate current HTTP request for authorization page. This page
+        is designed for resource owner to grant or deny the authorization.
+        """
+        request = self.create_oauth2_request(request)
+
+        try:
+            request.user = end_user
+
+            grant = self.get_authorization_grant(request)
+            grant.validate_no_multiple_request_parameter(request)
+            grant.validate_consent_request()
+
+        except OAuth2Error as error:
+            # REQUIRED if a "state" parameter was present in the client
+            # authorization request.  The exact value received from the
+            # client.
+            error.state = request.payload.state
+            raise
+        return grant
+
+
+===== authlib/oauth2/rfc6749/authorization_server.py:314-342 =====
+    def create_authorization_response(self, request=None, grant_user=None, grant=None):
+        """Validate authorization request and create authorization response.
+
+        :param request: HTTP request instance.
+        :param grant_user: if granted, it is resource owner. If denied,
+            it is None.
+        :returns: Response
+        """
+        if not isinstance(request, OAuth2Request):
+            request = self.create_oauth2_request(request)
+
+        if not grant:
+            deprecate("The 'grant' parameter will become mandatory.", version="1.8")
+            try:
+                grant = self.get_authorization_grant(request)
+            except UnsupportedResponseTypeError as error:
+                error.state = request.payload.state
+                return self.handle_error_response(request, error)
+
+        try:
+            redirect_uri = grant.validate_authorization_request()
+            args = grant.create_authorization_response(redirect_uri, grant_user)
+            response = self.handle_response(*args)
+        except OAuth2Error as error:
+            error.state = request.payload.state
+            response = self.handle_error_response(request, error)
+
+        grant.execute_hook("after_authorization_response", response)
+        return response
+
+===== authlib/oauth2/rfc6749/authorization_server.py:362-363 =====
+    def handle_error_response(self, request, error):
+        return self.handle_response(*error(self.get_error_uri(request, error)))
+
+===== authlib/oauth2/rfc6749/grants/__init__.py:28-28 =====
+from .implicit import ImplicitGrant
+
+===== authlib/oauth2/rfc6749/grants/base.py:110-131 =====
+    RESPONSE_TYPES = set()
+    ERROR_RESPONSE_FRAGMENT = False
+
+    @classmethod
+    def check_authorization_endpoint(cls, request: OAuth2Request):
+        return request.payload.response_type in cls.RESPONSE_TYPES
+
+    @staticmethod
+    def validate_authorization_redirect_uri(request: OAuth2Request, client):
+        if request.payload.redirect_uri:
+            if not client.check_redirect_uri(request.payload.redirect_uri):
+                raise InvalidRequestError(
+                    f"Redirect URI {request.payload.redirect_uri} is not supported by client.",
+                )
+            return request.payload.redirect_uri
+        else:
+            redirect_uri = client.get_default_redirect_uri()
+            if not redirect_uri:
+                raise InvalidRequestError(
+                    "Missing 'redirect_uri' in request.", state=request.payload.state
+                )
+            return redirect_uri
+
+===== authlib/oauth2/rfc6749/grants/implicit.py:15-15 =====
+class ImplicitGrant(BaseGrant, AuthorizationEndpointMixin):
+
+===== authlib/oauth2/rfc6749/grants/implicit.py:120-140 =====
+
+        .. _`Section 4.2.1`: https://tools.ietf.org/html/rfc6749#section-4.2.1
+        """
+        # ignore validate for response_type, since it is validated by
+        # check_authorization_endpoint
+
+        # The implicit grant type is optimized for public clients
+        client = self.authenticate_token_endpoint_client()
+        log.debug("Validate authorization request of %r", client)
+
+        redirect_uri = self.validate_authorization_redirect_uri(self.request, client)
+
+        response_type = self.request.payload.response_type
+        if not client.check_response_type(response_type):
+            raise UnauthorizedClientError(
+                f"The client is not authorized to use 'response_type={response_type}'",
+                redirect_uri=redirect_uri,
+                redirect_fragment=True,
+            )
+
+        try:
+
+===== authlib/oidc/core/grants/implicit.py:5-5 =====
+from authlib.oauth2.rfc6749 import ImplicitGrant
+
+===== authlib/oidc/core/grants/implicit.py:20-22 =====
+class OpenIDImplicitGrant(ImplicitGrant):
+    RESPONSE_TYPES = {"id_token token", "id_token"}
+    DEFAULT_RESPONSE_MODE = "fragment"
+
+===== authlib/oidc/core/grants/implicit.py:83-97 =====
+
+    def validate_authorization_request(self):
+        if not is_openid_scope(self.request.payload.scope):
+            raise InvalidScopeError(
+                "Missing 'openid' scope",
+                redirect_uri=self.request.payload.redirect_uri,
+                redirect_fragment=True,
+            )
+        redirect_uri = super().validate_authorization_request()
+        try:
+            validate_nonce(self.request, self.exists_nonce, required=True)
+        except OAuth2Error as error:
+            error.redirect_uri = redirect_uri
+            error.redirect_fragment = True
+            raise error
+
+===== authlib/oidc/core/grants/util.py:16-18 =====
+def is_openid_scope(scope):
+    scopes = scope_to_list(scope)
+    return scopes and "openid" in scopes

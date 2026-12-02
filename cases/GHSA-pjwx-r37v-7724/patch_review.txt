@@ -1,0 +1,2836 @@
+The following is a fix for an unsafe deserialization vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable unsafe deserialization vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/libs/core/langchain_core/load/__init__.py b/libs/core/langchain_core/load/__init__.py
+--- a/libs/core/langchain_core/load/__init__.py
++++ b/libs/core/langchain_core/load/__init__.py
+@@ -6,7 +6,7 @@
+ 
+ if TYPE_CHECKING:
+     from langchain_core.load.dump import dumpd, dumps
+-    from langchain_core.load.load import loads
++    from langchain_core.load.load import InitValidator, loads
+     from langchain_core.load.serializable import Serializable
+ 
+ # Unfortunately, we have to eagerly import load from langchain_core/load/load.py
+@@ -15,11 +15,19 @@
+ # the `from langchain_core.load.load import load` absolute import should also work.
+ from langchain_core.load.load import load
+ 
+-__all__ = ("Serializable", "dumpd", "dumps", "load", "loads")
++__all__ = (
++    "InitValidator",
++    "Serializable",
++    "dumpd",
++    "dumps",
++    "load",
++    "loads",
++)
+ 
+ _dynamic_imports = {
+     "dumpd": "dump",
+     "dumps": "dump",
++    "InitValidator": "load",
+     "loads": "load",
+     "Serializable": "serializable",
+ }
+diff --git a/libs/core/langchain_core/load/_validation.py b/libs/core/langchain_core/load/_validation.py
+new file mode 100644
+--- /dev/null
++++ b/libs/core/langchain_core/load/_validation.py
+@@ -0,0 +1,176 @@
++"""Validation utilities for LangChain serialization.
++
++Provides escape-based protection against injection attacks in serialized objects. The
++approach uses an allowlist design: only dicts explicitly produced by
++`Serializable.to_json()` are treated as LC objects during deserialization.
++
++## How escaping works
++
++During serialization, plain dicts (user data) that contain an `'lc'` key are wrapped:
++
++```python
++{"lc": 1, ...}  # user data that looks like LC object
++# becomes:
++{"__lc_escaped__": {"lc": 1, ...}}
++```
++
++During deserialization, escaped dicts are unwrapped and returned as plain dicts,
++NOT instantiated as LC objects.
++"""
++
++from typing import Any
++
++_LC_ESCAPED_KEY = "__lc_escaped__"
++"""Sentinel key used to mark escaped user dicts during serialization.
++
++When a plain dict contains 'lc' key (which could be confused with LC objects),
++we wrap it as {"__lc_escaped__": {...original...}}.
++"""
++
++
++def _needs_escaping(obj: dict[str, Any]) -> bool:
++    """Check if a dict needs escaping to prevent confusion with LC objects.
++
++    A dict needs escaping if:
++
++    1. It has an `'lc'` key (could be confused with LC serialization format)
++    2. It has only the escape key (would be mistaken for an escaped dict)
++    """
++    return "lc" in obj or (len(obj) == 1 and _LC_ESCAPED_KEY in obj)
++
++
++def _escape_dict(obj: dict[str, Any]) -> dict[str, Any]:
++    """Wrap a dict in the escape marker.
++
++    Example:
++        ```python
++        {"key": "value"}  # becomes {"__lc_escaped__": {"key": "value"}}
++        ```
++    """
++    return {_LC_ESCAPED_KEY: obj}
++
++
++def _is_escaped_dict(obj: dict[str, Any]) -> bool:
++    """Check if a dict is an escaped user dict.
++
++    Example:
++        ```python
++        {"__lc_escaped__": {...}}  # is an escaped dict
++        ```
++    """
++    return len(obj) == 1 and _LC_ESCAPED_KEY in obj
++
++
++def _serialize_value(obj: Any) -> Any:
++    """Serialize a value with escaping of user dicts.
++
++    Called recursively on kwarg values to escape any plain dicts that could be confused
++    with LC objects.
++
++    Args:
++        obj: The value to serialize.
++
++    Returns:
++        The serialized value with user dicts escaped as needed.
++    """
++    from langchain_core.load.serializable import (  # noqa: PLC0415
++        Serializable,
++        to_json_not_implemented,
++    )
++
++    if isinstance(obj, Serializable):
++        # This is an LC object - serialize it properly (not escaped)
++        return _serialize_lc_object(obj)
++    if isinstance(obj, dict):
++        if not all(isinstance(k, (str, int, float, bool, type(None))) for k in obj):
++            # if keys are not json serializable
++            return to_json_not_implemented(obj)
++        # Check if dict needs escaping BEFORE recursing into values.
++        # If it needs escaping, wrap it as-is - the contents are user data that
++        # will be returned as-is during deserialization (no instantiation).
++        # This prevents re-escaping of already-escaped nested content.
++        if _needs_escaping(obj):
++            return _escape_dict(obj)
++        # Safe dict (no 'lc' key) - recurse into values
++        return {k: _serialize_value(v) for k, v in obj.items()}
++    if isinstance(obj, (list, tuple)):
++        return [_serialize_value(item) for item in obj]
++    if isinstance(obj, (str, int, float, bool, type(None))):
++        return obj
++
++    # Non-JSON-serializable object (datetime, custom objects, etc.)
++    return to_json_not_implemented(obj)
++
++
++def _is_lc_secret(obj: Any) -> bool:
++    """Check if an object is a LangChain secret marker."""
++    expected_num_keys = 3
++    return (
++        isinstance(obj, dict)
++        and obj.get("lc") == 1
++        and obj.get("type") == "secret"
++        and "id" in obj
++        and len(obj) == expected_num_keys
++    )
++
++
++def _serialize_lc_object(obj: Any) -> dict[str, Any]:
++    """Serialize a `Serializable` object with escaping of user data in kwargs.
++
++    Args:
++        obj: The `Serializable` object to serialize.
++
++    Returns:
++        The serialized dict with user data in kwargs escaped as needed.
++
++    Note:
++        Kwargs values are processed with `_serialize_value` to escape user data (like
++        metadata) that contains `'lc'` keys. Secret fields (from `lc_secrets`) are
++        skipped because `to_json()` replaces their values with secret markers.
++    """
++    from langchain_core.load.serializable import Serializable  # noqa: PLC0415
++
++    if not isinstance(obj, Serializable):
++        msg = f"Expected Serializable, got {type(obj)}"
++        raise TypeError(msg)
++
++    serialized: dict[str, Any] = dict(obj.to_json())
++
++    # Process kwargs to escape user data that could be confused with LC objects
++    # Skip secret fields - to_json() already converted them to secret markers
++    if serialized.get("type") == "constructor" and "kwargs" in serialized:
++        serialized["kwargs"] = {
++            k: v if _is_lc_secret(v) else _serialize_value(v)
++            for k, v in serialized["kwargs"].items()
++        }
++
++    return serialized
++
++
++def _unescape_value(obj: Any) -> Any:
++    """Unescape a value, processing escape markers in dict values and lists.
++
++    When an escaped dict is encountered (`{"__lc_escaped__": ...}`), it's
++    unwrapped and the contents are returned AS-IS (no further processing).
++    The contents represent user data that should not be modified.
++
++    For regular dicts and lists, we recurse to find any nested escape markers.
++
++    Args:
++        obj: The value to unescape.
++
++    Returns:
++        The unescaped value.
++    """
++    if isinstance(obj, dict):
++        if _is_escaped_dict(obj):
++            # Unwrap and return the user data as-is (no further unescaping).
++            # The contents are user data that may contain more escape keys,
++            # but those are part of the user's actual data.
++            return obj[_LC_ESCAPED_KEY]
++
++        # Regular dict - recurse into values to find nested escape markers
++        return {k: _unescape_value(v) for k, v in obj.items()}
++    if isinstance(obj, list):
++        return [_unescape_value(item) for item in obj]
++    return obj
+diff --git a/libs/core/langchain_core/load/dump.py b/libs/core/langchain_core/load/dump.py
+--- a/libs/core/langchain_core/load/dump.py
++++ b/libs/core/langchain_core/load/dump.py
+@@ -1,10 +1,26 @@
+-"""Dump objects to json."""
++"""Serialize LangChain objects to JSON.
++
++Provides `dumps` (to JSON string) and `dumpd` (to dict) for serializing
++`Serializable` objects.
++
++## Escaping
++
++During serialization, plain dicts (user data) that contain an `'lc'` key are escaped
++by wrapping them: `{"__lc_escaped__": {...original...}}`. This prevents injection
++attacks where malicious data could trick the deserializer into instantiating
++arbitrary classes. The escape marker is removed during deserialization.
++
++This is an allowlist approach: only dicts explicitly produced by
++`Serializable.to_json()` are treated as LC objects; everything else is escaped if it
++could be confused with the LC format.
++"""
+ 
+ import json
+ from typing import Any
+ 
+ from pydantic import BaseModel
+ 
++from langchain_core.load._validation import _serialize_value
+ from langchain_core.load.serializable import Serializable, to_json_not_implemented
+ from langchain_core.messages import AIMessage
+ from langchain_core.outputs import ChatGeneration
+@@ -25,6 +41,20 @@ def default(obj: Any) -> Any:
+ 
+ 
+ def _dump_pydantic_models(obj: Any) -> Any:
++    """Convert nested Pydantic models to dicts for JSON serialization.
++
++    Handles the special case where a `ChatGeneration` contains an `AIMessage`
++    with a parsed Pydantic model in `additional_kwargs["parsed"]`. Since
++    Pydantic models aren't directly JSON serializable, this converts them to
++    dicts.
++
++    Args:
++        obj: The object to process.
++
++    Returns:
++        A copy of the object with nested Pydantic models converted to dicts, or
++            the original object unchanged if no conversion was needed.
++    """
+     if (
+         isinstance(obj, ChatGeneration)
+         and isinstance(obj.message, AIMessage)
+@@ -40,10 +70,17 @@ def _dump_pydantic_models(obj: Any) -> Any:
+ def dumps(obj: Any, *, pretty: bool = False, **kwargs: Any) -> str:
+     """Return a JSON string representation of an object.
+ 
++    Note:
++        Plain dicts containing an `'lc'` key are automatically escaped to prevent
++        confusion with LC serialization format. The escape marker is removed during
++        deserialization.
++
+     Args:
+         obj: The object to dump.
+-        pretty: Whether to pretty print the json. If `True`, the json will be
+-            indented with 2 spaces (if no indent is provided as part of `kwargs`).
++        pretty: Whether to pretty print the json.
++
++            If `True`, the json will be indented by either 2 spaces or the amount
++            provided in the `indent` kwarg.
+         **kwargs: Additional arguments to pass to `json.dumps`
+ 
+     Returns:
+@@ -55,28 +92,29 @@ def dumps(obj: Any, *, pretty: bool = False, **kwargs: Any) -> str:
+     if "default" in kwargs:
+         msg = "`default` should not be passed to dumps"
+         raise ValueError(msg)
+-    try:
+-        obj = _dump_pydantic_models(obj)
+-        if pretty:
+-            indent = kwargs.pop("indent", 2)
+-            return json.dumps(obj, default=default, indent=indent, **kwargs)
+-        return json.dumps(obj, default=default, **kwargs)
+-    except TypeError:
+-        if pretty:
+-            indent = kwargs.pop("indent", 2)
+-            return json.dumps(to_json_not_implemented(obj), indent=indent, **kwargs)
+-        return json.dumps(to_json_not_implemented(obj), **kwargs)
++
++    obj = _dump_pydantic_models(obj)
++    serialized = _serialize_value(obj)
++
++    if pretty:
++        indent = kwargs.pop("indent", 2)
++        return json.dumps(serialized, indent=indent, **kwargs)
++    return json.dumps(serialized, **kwargs)
+ 
+ 
+ def dumpd(obj: Any) -> Any:
+     """Return a dict representation of an object.
+ 
++    Note:
++        Plain dicts containing an `'lc'` key are automatically escaped to prevent
++        confusion with LC serialization format. The escape marker is removed during
++        deserialization.
++
+     Args:
+         obj: The object to dump.
+ 
+     Returns:
+         Dictionary that can be serialized to json using `json.dumps`.
+     """
+-    # Unfortunately this function is not as efficient as it could be because it first
+-    # dumps the object to a json string and then loads it back into a dictionary.
+-    return json.loads(dumps(obj))
++    obj = _dump_pydantic_models(obj)
++    return _serialize_value(obj)
+diff --git a/libs/core/langchain_core/load/load.py b/libs/core/langchain_core/load/load.py
+--- a/libs/core/langchain_core/load/load.py
++++ b/libs/core/langchain_core/load/load.py
+@@ -1,16 +1,83 @@
+ """Load LangChain objects from JSON strings or objects.
+ 
+-!!! warning
+-    `load` and `loads` are vulnerable to remote code execution. Never use with untrusted
+-    input.
++## How it works
++
++Each `Serializable` LangChain object has a unique identifier (its "class path"), which
++is a list of strings representing the module path and class name. For example:
++
++- `AIMessage` -> `["langchain_core", "messages", "ai", "AIMessage"]`
++- `ChatPromptTemplate` -> `["langchain_core", "prompts", "chat", "ChatPromptTemplate"]`
++
++When deserializing, the class path from the JSON `'id'` field is checked against an
++allowlist. If the class is not in the allowlist, deserialization raises a `ValueError`.
++
++## Security model
++
++The `allowed_objects` parameter controls which classes can be deserialized:
++
++- **`'core'` (default)**: Allow classes defined in the serialization mappings for
++    langchain_core.
++- **`'all'`**: Allow classes defined in the serialization mappings. This
++    includes core LangChain types (messages, prompts, documents, etc.) and trusted
++    partner integrations. See `langchain_core.load.mapping` for the full list.
++- **Explicit list of classes**: Only those specific classes are allowed.
++
++For simple data types like messages and documents, the default allowlist is safe to use.
++These classes do not perform side effects during initialization.
++
++!!! note "Side effects in allowed classes"
++
++    Deserialization calls `__init__` on allowed classes. If those classes perform side
++    effects during initialization (network calls, file operations, etc.), those side
++    effects will occur. The allowlist prevents instantiation of classes outside the
++    allowlist, but does not sandbox the allowed classes themselves.
++
++Import paths are also validated against trusted namespaces before any module is
++imported.
++
++### Injection protection (escape-based)
++
++During serialization, plain dicts that contain an `'lc'` key are escaped by wrapping
++them: `{"__lc_escaped__": {...}}`. During deserialization, escaped dicts are unwrapped
++and returned as plain dicts, NOT instantiated as LC objects.
++
++This is an allowlist approach: only dicts explicitly produced by
++`Serializable.to_json()` (which are NOT escaped) are treated as LC objects;
++everything else is user data.
++
++Even if an attacker's payload includes `__lc_escaped__` wrappers, it will be unwrapped
++to plain dicts and NOT instantiated as malicious objects.
++
++## Examples
++
++```python
++from langchain_core.load import load
++from langchain_core.prompts import ChatPromptTemplate
++from langchain_core.messages import AIMessage, HumanMessage
++
++# Use default allowlist (classes from mappings) - recommended
++obj = load(data)
++
++# Allow only specific classes (most restrictive)
++obj = load(
++    data,
++    allowed_objects=[
++        ChatPromptTemplate,
++        AIMessage,
++        HumanMessage,
++    ],
++)
++```
+ """
+ 
+ import importlib
+ import json
+ import os
+-from typing import Any
++from collections.abc import Callable, Iterable
++from typing import Any, Literal, cast
+ 
+ from langchain_core._api import beta
++from langchain_core.load._validation import _is_escaped_dict, _unescape_value
+ from langchain_core.load.mapping import (
+     _JS_SERIALIZABLE_MAPPING,
+     _OG_SERIALIZABLE_MAPPING,
+@@ -49,34 +116,209 @@
+     **_JS_SERIALIZABLE_MAPPING,
+ }
+ 
++# Cache for the default allowed class paths computed from mappings
++# Maps mode ("all" or "core") to the cached set of paths
++_default_class_paths_cache: dict[str, set[tuple[str, ...]]] = {}
++
++
++def _get_default_allowed_class_paths(
++    allowed_object_mode: Literal["all", "core"],
++) -> set[tuple[str, ...]]:
++    """Get the default allowed class paths from the serialization mappings.
++
++    This uses the mappings as the source of truth for what classes are allowed
++    by default. Both the legacy paths (keys) and current paths (values) are included.
++
++    Args:
++        allowed_object_mode: either `'all'` or `'core'`.
++
++    Returns:
++        Set of class path tuples that are allowed by default.
++    """
++    if allowed_object_mode in _default_class_paths_cache:
++        return _default_class_paths_cache[allowed_object_mode]
++
++    allowed_paths: set[tuple[str, ...]] = set()
++    for key, value in ALL_SERIALIZABLE_MAPPINGS.items():
++        if allowed_object_mode == "core" and value[0] != "langchain_core":
++            continue
++        allowed_paths.add(key)
++        allowed_paths.add(value)
++
++    _default_class_paths_cache[allowed_object_mode] = allowed_paths
++    return _default_class_paths_cache[allowed_object_mode]
++
++
++def _block_jinja2_templates(
++    class_path: tuple[str, ...],
++    kwargs: dict[str, Any],
++) -> None:
++    """Block jinja2 templates during deserialization for security.
++
++    Jinja2 templates can execute arbitrary code, so they are blocked by default when
++    deserializing objects with `template_format='jinja2'`.
++
++    Note:
++        We intentionally do NOT check the `class_path` here to keep this simple and
++        future-proof. If any new class is added that accepts `template_format='jinja2'`,
++        it will be automatically blocked without needing to update this function.
++
++    Args:
++        class_path: The class path tuple being deserialized (unused).
++        kwargs: The kwargs dict for the class constructor.
++
++    Raises:
++        ValueError: If `template_format` is `'jinja2'`.
++    """
++    _ = class_path  # Unused - see docstring for rationale. Kept to satisfy signature.
++    if kwargs.get("template_format") == "jinja2":
++        msg = (
++            "Jinja2 templates are not allowed during deserialization for security "
++            "reasons. Use 'f-string' template format instead, or explicitly allow "
++            "jinja2 by providing a custom init_validator."
++        )
++        raise ValueError(msg)
++
++
++def default_init_validator(
++    class_path: tuple[str, ...],
++    kwargs: dict[str, Any],
++) -> None:
++    """Default init validator that blocks jinja2 templates.
++
++    This is the default validator used by `load()` and `loads()` when no custom
++    validator is provided.
++
++    Args:
++        class_path: The class path tuple being deserialized.
++        kwargs: The kwargs dict for the class constructor.
++
++    Raises:
++        ValueError: If template_format is `'jinja2'`.
++    """
++    _block_jinja2_templates(class_path, kwargs)
++
++
++AllowedObject = type[Serializable]
++"""Type alias for classes that can be included in the `allowed_objects` parameter.
++
++Must be a `Serializable` subclass (the class itself, not an instance).
++"""
++
++InitValidator = Callable[[tuple[str, ...], dict[str, Any]], None]
++"""Type alias for a callable that validates kwargs during deserialization.
++
++The callable receives:
++
++- `class_path`: A tuple of strings identifying the class being instantiated
++    (e.g., `('langchain', 'schema', 'messages', 'AIMessage')`).
++- `kwargs`: The kwargs dict that will be passed to the constructor.
++
++The validator should raise an exception if the object should not be deserialized.
++"""
++
++
++def _compute_allowed_class_paths(
++    allowed_objects: Iterable[AllowedObject],
++    import_mappings: dict[tuple[str, ...], tuple[str, ...]],
++) -> set[tuple[str, ...]]:
++    """Return allowed class paths from an explicit list of classes.
++
++    A class path is a tuple of strings identifying a serializable class, derived from
++    `Serializable.lc_id()`. For example: `('langchain_core', 'messages', 'AIMessage')`.
++
++    Args:
++        allowed_objects: Iterable of `Serializable` subclasses to allow.
++        import_mappings: Mapping of legacy class paths to current class paths.
++
++    Returns:
++        Set of allowed class paths.
++
++    Example:
++        ```python
++        # Allow a specific class
++        _compute_allowed_class_paths([MyPrompt], {}) ->
++            {("langchain_core", "prompts", "MyPrompt")}
++
++        # Include legacy paths that map to the same class
++        import_mappings = {("old", "Prompt"): ("langchain_core", "prompts", "MyPrompt")}
++        _compute_allowed_class_paths([MyPrompt], import_mappings) ->
++            {("langchain_core", "prompts", "MyPrompt"), ("old", "Prompt")}
++        ```
++    """
++    allowed_objects_list = list(allowed_objects)
++
++    allowed_class_paths: set[tuple[str, ...]] = set()
++    for allowed_obj in allowed_objects_list:
++        if not isinstance(allowed_obj, type) or not issubclass(
++            allowed_obj, Serializable
++        ):
++            msg = "allowed_objects must contain Serializable subclasses."
++            raise TypeError(msg)
++
++        class_path = tuple(allowed_obj.lc_id())
++        allowed_class_paths.add(class_path)
++        # Add legacy paths that map to the same class.
++        for mapping_key, mapping_value in import_mappings.items():
++            if tuple(mapping_value) == class_path:
++                allowed_class_paths.add(mapping_key)
++    return allowed_class_paths
++
+ 
+ class Reviver:
+-    """Reviver for JSON objects."""
++    """Reviver for JSON objects.
++
++    Used as the `object_hook` for `json.loads` to reconstruct LangChain objects from
++    their serialized JSON representation.
++
++    Only classes in the allowlist can be instantiated.
++    """
+ 
+     def __init__(
+         self,
++        allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+         secrets_map: dict[str, str] | None = None,
+         valid_namespaces: list[str] | None = None,
+-        secrets_from_env: bool = True,  # noqa: FBT001,FBT002
++        secrets_from_env: bool = False,  # noqa: FBT001,FBT002
+         additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]]
+         | None = None,
+         *,
+         ignore_unserializable_fields: bool = False,
++        init_validator: InitValidator | None = default_init_validator,
+     ) -> None:
+         """Initialize the reviver.
+ 
+         Args:
++            allowed_objects: Allowlist of classes that can be deserialized.
++                - `'core'` (default): Allow classes defined in the serialization
++                    mappings for `langchain_core`.
++                - `'all'`: Allow classes defined in the serialization mappings.
++
++                    This includes core LangChain types (messages, prompts, documents,
++                    etc.) and trusted partner integrations. See
++                    `langchain_core.load.mapping` for the full list.
++                - Explicit list of classes: Only those specific classes are allowed.
+             secrets_map: A map of secrets to load.
+-
+                 If a secret is not found in the map, it will be loaded from the
+                 environment if `secrets_from_env` is `True`.
+-            valid_namespaces: A list of additional namespaces (modules)
+-                to allow to be deserialized.
++            valid_namespaces: Additional namespaces (modules) to allow during
++                deserialization, beyond the default trusted namespaces.
+             secrets_from_env: Whether to load secrets from the environment.
+-            additional_import_mappings: A dictionary of additional namespace mappings
++            additional_import_mappings: A dictionary of additional namespace mappings.
+ 
+                 You can use this to override default mappings or add new mappings.
++
++                When `allowed_objects` is `None` (using defaults), paths from these
++                mappings are also added to the allowed class paths.
+             ignore_unserializable_fields: Whether to ignore unserializable fields.
++            init_validator: Optional callable to validate kwargs before instantiation.
++
++                If provided, this function is called with `(class_path, kwargs)` where
++                `class_path` is the class path tuple and `kwargs` is the kwargs dict.
++                The validator should raise an exception if the object should not be
++                deserialized, otherwise return `None`.
++
++                Defaults to `default_init_validator` which blocks jinja2 templates.
+         """
+         self.secrets_from_env = secrets_from_env
+         self.secrets_map = secrets_map or {}
+@@ -95,7 +337,26 @@ def __init__(
+             if self.additional_import_mappings
+             else ALL_SERIALIZABLE_MAPPINGS
+         )
++        # Compute allowed class paths:
++        # - "all" -> use default paths from mappings (+ additional_import_mappings)
++        # - Explicit list -> compute from those classes
++        if allowed_objects in ("all", "core"):
++            self.allowed_class_paths: set[tuple[str, ...]] | None = (
++                _get_default_allowed_class_paths(
++                    cast("Literal['all', 'core']", allowed_objects)
++                ).copy()
++            )
++            # Add paths from additional_import_mappings to the defaults
++            if self.additional_import_mappings:
++                for key, value in self.additional_import_mappings.items():
++                    self.allowed_class_paths.add(key)
++                    self.allowed_class_paths.add(value)
++        else:
++            self.allowed_class_paths = _compute_allowed_class_paths(
++                cast("Iterable[AllowedObject]", allowed_objects), self.import_mappings
++            )
+         self.ignore_unserializable_fields = ignore_unserializable_fields
++        self.init_validator = init_validator
+ 
+     def __call__(self, value: dict[str, Any]) -> Any:
+         """Revive the value.
+@@ -146,6 +407,20 @@ def __call__(self, value: dict[str, Any]) -> Any:
+             [*namespace, name] = value["id"]
+             mapping_key = tuple(value["id"])
+ 
++            if (
++                self.allowed_class_paths is not None
++                and mapping_key not in self.allowed_class_paths
++            ):
++                msg = (
++                    f"Deserialization of {mapping_key!r} is not allowed. "
++                    "The default (allowed_objects='core') only permits core "
++                    "langchain-core classes. To allow trusted partner integrations, "
++                    "use allowed_objects='all'. Alternatively, pass an explicit list "
++                    "of allowed classes via allowed_objects=[...]. "
++                    "See langchain_core.load.mapping for the full allowlist."
++                )
++                raise ValueError(msg)
++
+             if (
+                 namespace[0] not in self.valid_namespaces
+                 # The root namespace ["langchain"] is not a valid identifier.
+@@ -153,13 +428,11 @@ def __call__(self, value: dict[str, Any]) -> Any:
+             ):
+                 msg = f"Invalid namespace: {value}"
+                 raise ValueError(msg)
+-            # Has explicit import path.
++            # Determine explicit import path
+             if mapping_key in self.import_mappings:
+                 import_path = self.import_mappings[mapping_key]
+                 # Split into module and name
+                 import_dir, name = import_path[:-1], import_path[-1]
+-                # Import module
+-                mod = importlib.import_module(".".join(import_dir))
+             elif namespace[0] in DISALLOW_LOAD_FROM_PATH:
+                 msg = (
+                     "Trying to deserialize something that cannot "
+@@ -167,9 +440,16 @@ def __call__(self, value: dict[str, Any]) -> Any:
+                     f"{mapping_key}."
+                 )
+                 raise ValueError(msg)
+-            # Otherwise, treat namespace as path.
+             else:
+-                mod = importlib.import_module(".".join(namespace))
++                # Otherwise, treat namespace as path.
++                import_dir = namespace
++
++            # Validate import path is in trusted namespaces before importing
++            if import_dir[0] not in self.valid_namespaces:
++                msg = f"Invalid namespace: {value}"
++                raise ValueError(msg)
++
++            mod = importlib.import_module(".".join(import_dir))
+ 
+             cls = getattr(mod, name)
+ 
+@@ -181,6 +461,10 @@ def __call__(self, value: dict[str, Any]) -> Any:
+             # We don't need to recurse on kwargs
+             # as json.loads will do that for us.
+             kwargs = value.get("kwargs", {})
++
++            if self.init_validator is not None:
++                self.init_validator(mapping_key, kwargs)
++
+             return cls(**kwargs)
+ 
+         return value
+@@ -190,46 +474,74 @@ def __call__(self, value: dict[str, Any]) -> Any:
+ def loads(
+     text: str,
+     *,
++    allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+     secrets_map: dict[str, str] | None = None,
+     valid_namespaces: list[str] | None = None,
+-    secrets_from_env: bool = True,
++    secrets_from_env: bool = False,
+     additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]] | None = None,
+     ignore_unserializable_fields: bool = False,
++    init_validator: InitValidator | None = default_init_validator,
+ ) -> Any:
+     """Revive a LangChain class from a JSON string.
+ 
+-    !!! warning
+-        This function is vulnerable to remote code execution. Never use with untrusted
+-        input.
+-
+     Equivalent to `load(json.loads(text))`.
+ 
++    Only classes in the allowlist can be instantiated. The default allowlist includes
++    core LangChain types (messages, prompts, documents, etc.). See
++    `langchain_core.load.mapping` for the full list.
++
+     Args:
+         text: The string to load.
++        allowed_objects: Allowlist of classes that can be deserialized.
++
++            - `'core'` (default): Allow classes defined in the serialization mappings
++                for langchain_core.
++            - `'all'`: Allow classes defined in the serialization mappings.
++
++                This includes core LangChain types (messages, prompts, documents, etc.)
++                and trusted partner integrations. See `langchain_core.load.mapping` for
++                the full list.
++            - Explicit list of classes: Only those specific classes are allowed.
++            - `[]`: Disallow all deserialization (will raise on any object).
+         secrets_map: A map of secrets to load.
+ 
+             If a secret is not found in the map, it will be loaded from the environment
+             if `secrets_from_env` is `True`.
+-        valid_namespaces: A list of additional namespaces (modules)
+-            to allow to be deserialized.
++        valid_namespaces: Additional namespaces (modules) to allow during
++            deserialization, beyond the default trusted namespaces.
+         secrets_from_env: Whether to load secrets from the environment.
+-        additional_import_mappings: A dictionary of additional namespace mappings
++        additional_import_mappings: A dictionary of additional namespace mappings.
+ 
+             You can use this to override default mappings or add new mappings.
++
++            When `allowed_objects` is `None` (using defaults), paths from these
++            mappings are also added to the allowed class paths.
+         ignore_unserializable_fields: Whether to ignore unserializable fields.
++        init_validator: Optional callable to validate kwargs before instantiation.
++
++            If provided, this function is called with `(class_path, kwargs)` where
++            `class_path` is the class path tuple and `kwargs` is the kwargs dict.
++            The validator should raise an exception if the object should not be
++            deserialized, otherwise return `None`. Defaults to
++            `default_init_validator` which blocks jinja2 templates.
+ 
+     Returns:
+         Revived LangChain objects.
++
++    Raises:
++        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
+     """
+-    return json.loads(
+-        text,
+-        object_hook=Reviver(
+-            secrets_map,
+-            valid_namespaces,
+-            secrets_from_env,
+-            additional_import_mappings,
+-            ignore_unserializable_fields=ignore_unserializable_fields,
+-        ),
++    # Parse JSON and delegate to load() for proper escape handling
++    raw_obj = json.loads(text)
++    return load(
++        raw_obj,
++        allowed_objects=allowed_objects,
++        secrets_map=secrets_map,
++        valid_namespaces=valid_namespaces,
++        secrets_from_env=secrets_from_env,
++        additional_import_mappings=additional_import_mappings,
++        ignore_unserializable_fields=ignore_unserializable_fields,
++        init_validator=init_validator,
+     )
+ 
+ 
+@@ -237,49 +549,105 @@ def loads(
+ def load(
+     obj: Any,
+     *,
++    allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+     secrets_map: dict[str, str] | None = None,
+     valid_namespaces: list[str] | None = None,
+-    secrets_from_env: bool = True,
++    secrets_from_env: bool = False,
+     additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]] | None = None,
+     ignore_unserializable_fields: bool = False,
++    init_validator: InitValidator | None = default_init_validator,
+ ) -> Any:
+     """Revive a LangChain class from a JSON object.
+ 
+-    !!! warning
+-        This function is vulnerable to remote code execution. Never use with untrusted
+-        input.
++    Use this if you already have a parsed JSON object, eg. from `json.load` or
++    `orjson.loads`.
+ 
+-    Use this if you already have a parsed JSON object,
+-    eg. from `json.load` or `orjson.loads`.
++    Only classes in the allowlist can be instantiated. The default allowlist includes
++    core LangChain types (messages, prompts, documents, etc.). See
++    `langchain_core.load.mapping` for the full list.
+ 
+     Args:
+         obj: The object to load.
++        allowed_objects: Allowlist of classes that can be deserialized.
++
++            - `'core'` (default): Allow classes defined in the serialization mappings
++                for langchain_core.
++            - `'all'`: Allow classes defined in the serialization mappings.
++
++                This includes core LangChain types (messages, prompts, documents, etc.)
++                and trusted partner integrations. See `langchain_core.load.mapping` for
++                the full list.
++            - Explicit list of classes: Only those specific classes are allowed.
++            - `[]`: Disallow all deserialization (will raise on any object).
+         secrets_map: A map of secrets to load.
+ 
+             If a secret is not found in the map, it will be loaded from the environment
+             if `secrets_from_env` is `True`.
+-        valid_namespaces: A list of additional namespaces (modules)
+-            to allow to be deserialized.
++        valid_namespaces: Additional namespaces (modules) to allow during
++            deserialization, beyond the default trusted namespaces.
+         secrets_from_env: Whether to load secrets from the environment.
+-        additional_import_mappings: A dictionary of additional namespace mappings
++        additional_import_mappings: A dictionary of additional namespace mappings.
+ 
+             You can use this to override default mappings or add new mappings.
++
++            When `allowed_objects` is `None` (using defaults), paths from these
++            mappings are also added to the allowed class paths.
+         ignore_unserializable_fields: Whether to ignore unserializable fields.
++        init_validator: Optional callable to validate kwargs before instantiation.
++
++            If provided, this function is called with `(class_path, kwargs)` where
++            `class_path` is the class path tuple and `kwargs` is the kwargs dict.
++            The validator should raise an exception if the object should not be
++            deserialized, otherwise return `None`. Defaults to
++            `default_init_validator` which blocks jinja2 templates.
+ 
+     Returns:
+         Revived LangChain objects.
++
++    Raises:
++        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
++
++    Example:
++        ```python
++        from langchain_core.load import load, dumpd
++        from langchain_core.messages import AIMessage
++
++        msg = AIMessage(content="Hello")
++        data = dumpd(msg)
++
++        # Deserialize using default allowlist
++        loaded = load(data)
++
++        # Or with explicit allowlist
++        loaded = load(data, allowed_objects=[AIMessage])
++
++        # Or extend defaults with additional mappings
++        loaded = load(
++            data,
++            additional_import_mappings={
++                ("my_pkg", "MyClass"): ("my_pkg", "module", "MyClass"),
++            },
++        )
++        ```
+     """
+     reviver = Reviver(
++        allowed_objects,
+         secrets_map,
+         valid_namespaces,
+         secrets_from_env,
+         additional_import_mappings,
+         ignore_unserializable_fields=ignore_unserializable_fields,
++        init_validator=init_validator,
+     )
+ 
+     def _load(obj: Any) -> Any:
+         if isinstance(obj, dict):
+-            # Need to revive leaf nodes before reviving this node
++            # Check for escaped dict FIRST (before recursing).
++            # Escaped dicts are user data that should NOT be processed as LC objects.
++            if _is_escaped_dict(obj):
++                return _unescape_value(obj)
++
++            # Not escaped - recurse into children then apply reviver
+             loaded_obj = {k: _load(v) for k, v in obj.items()}
+             return reviver(loaded_obj)
+         if isinstance(obj, list):
+diff --git a/libs/core/langchain_core/load/mapping.py b/libs/core/langchain_core/load/mapping.py
+--- a/libs/core/langchain_core/load/mapping.py
++++ b/libs/core/langchain_core/load/mapping.py
+@@ -1,21 +1,19 @@
+ """Serialization mapping.
+ 
+-This file contains a mapping between the lc_namespace path for a given
+-subclass that implements from Serializable to the namespace
++This file contains a mapping between the `lc_namespace` path for a given
++subclass that implements from `Serializable` to the namespace
+ where that class is actually located.
+ 
+ This mapping helps maintain the ability to serialize and deserialize
+ well-known LangChain objects even if they are moved around in the codebase
+ across different LangChain versions.
+ 
+-For example,
++For example, the code for the `AIMessage` class is located in
++`langchain_core.messages.ai.AIMessage`. This message is associated with the
++`lc_namespace` of `["langchain", "schema", "messages", "AIMessage"]`,
++because this code was originally in `langchain.schema.messages.AIMessage`.
+ 
+-The code for AIMessage class is located in langchain_core.messages.ai.AIMessage,
+-This message is associated with the lc_namespace
+-["langchain", "schema", "messages", "AIMessage"],
+-because this code was originally in langchain.schema.messages.AIMessage.
+-
+-The mapping allows us to deserialize an AIMessage created with an older
++The mapping allows us to deserialize an `AIMessage` created with an older
+ version of LangChain where the code was in a different location.
+ """
+ 
+@@ -275,6 +273,11 @@
+         "chat_models",
+         "ChatGroq",
+     ),
++    ("langchain_xai", "chat_models", "ChatXAI"): (
++        "langchain_xai",
++        "chat_models",
++        "ChatXAI",
++    ),
+     ("langchain", "chat_models", "fireworks", "ChatFireworks"): (
+         "langchain_fireworks",
+         "chat_models",
+@@ -529,16 +532,6 @@
+         "structured",
+         "StructuredPrompt",
+     ),
+-    ("langchain_sambanova", "chat_models", "ChatSambaNovaCloud"): (
+-        "langchain_sambanova",
+-        "chat_models",
+-        "ChatSambaNovaCloud",
+-    ),
+-    ("langchain_sambanova", "chat_models", "ChatSambaStudio"): (
+-        "langchain_sambanova",
+-        "chat_models",
+-        "ChatSambaStudio",
+-    ),
+     ("langchain_core", "prompts", "message", "_DictMessagePromptTemplate"): (
+         "langchain_core",
+         "prompts",
+diff --git a/libs/core/langchain_core/runnables/history.py b/libs/core/langchain_core/runnables/history.py
+--- a/libs/core/langchain_core/runnables/history.py
++++ b/libs/core/langchain_core/runnables/history.py
+@@ -539,7 +539,7 @@ def _exit_history(self, run: Run, config: RunnableConfig) -> None:
+         hist: BaseChatMessageHistory = config["configurable"]["message_history"]
+ 
+         # Get the input messages
+-        inputs = load(run.inputs)
++        inputs = load(run.inputs, allowed_objects="all")
+         input_messages = self._get_input_messages(inputs)
+         # If historic messages were prepended to the input messages, remove them to
+         # avoid adding duplicate messages to history.
+@@ -548,7 +548,7 @@ def _exit_history(self, run: Run, config: RunnableConfig) -> None:
+             input_messages = input_messages[len(historic_messages) :]
+ 
+         # Get the output messages
+-        output_val = load(run.outputs)
++        output_val = load(run.outputs, allowed_objects="all")
+         output_messages = self._get_output_messages(output_val)
+         hist.add_messages(input_messages + output_messages)
+ 
+@@ -556,7 +556,7 @@ async def _aexit_history(self, run: Run, config: RunnableConfig) -> None:
+         hist: BaseChatMessageHistory = config["configurable"]["message_history"]
+ 
+         # Get the input messages
+-        inputs = load(run.inputs)
++        inputs = load(run.inputs, allowed_objects="all")
+         input_messages = self._get_input_messages(inputs)
+         # If historic messages were prepended to the input messages, remove them to
+         # avoid adding duplicate messages to history.
+@@ -565,7 +565,7 @@ async def _aexit_history(self, run: Run, config: RunnableConfig) -> None:
+             input_messages = input_messages[len(historic_messages) :]
+ 
+         # Get the output messages
+-        output_val = load(run.outputs)
++        output_val = load(run.outputs, allowed_objects="all")
+         output_messages = self._get_output_messages(output_val)
+         await hist.aadd_messages(input_messages + output_messages)
+ 
+diff --git a/libs/core/langchain_core/tracers/log_stream.py b/libs/core/langchain_core/tracers/log_stream.py
+--- a/libs/core/langchain_core/tracers/log_stream.py
++++ b/libs/core/langchain_core/tracers/log_stream.py
+@@ -563,7 +563,7 @@ def _get_standardized_inputs(
+         )
+         raise NotImplementedError(msg)
+ 
+-    inputs = load(run.inputs)
++    inputs = load(run.inputs, allowed_objects="all")
+ 
+     if run.run_type in {"retriever", "llm", "chat_model"}:
+         return inputs
+@@ -595,7 +595,7 @@ def _get_standardized_outputs(
+     Returns:
+         An output if returned, otherwise a None
+     """
+-    outputs = load(run.outputs)
++    outputs = load(run.outputs, allowed_objects="all")
+     if schema_format == "original":
+         if run.run_type == "prompt" and "output" in outputs:
+             # These were previously dumped before the tracer.
+diff --git a/libs/core/langchain_core/vectorstores/in_memory.py b/libs/core/langchain_core/vectorstores/in_memory.py
+--- a/libs/core/langchain_core/vectorstores/in_memory.py
++++ b/libs/core/langchain_core/vectorstores/in_memory.py
+@@ -528,7 +528,7 @@ def load(
+         """
+         path_: Path = Path(path)
+         with path_.open("r", encoding="utf-8") as f:
+-            store = load(json.load(f))
++            store = load(json.load(f), allowed_objects=[Document])
+         vectorstore = cls(embedding=embedding, **kwargs)
+         vectorstore.store = store
+         return vectorstore
+diff --git a/libs/langchain/langchain_classic/hub.py b/libs/langchain/langchain_classic/hub.py
+--- a/libs/langchain/langchain_classic/hub.py
++++ b/libs/langchain/langchain_classic/hub.py
+@@ -4,7 +4,7 @@
+ 
+ import json
+ from collections.abc import Sequence
+-from typing import Any
++from typing import Any, Literal
+ 
+ from langchain_core.load.dump import dumps
+ from langchain_core.load.load import loads
+@@ -139,7 +139,8 @@ def pull(
+     if hasattr(client, "pull_repo"):
+         # >= 0.1.15
+         res_dict = client.pull_repo(owner_repo_commit)
+-        obj = loads(json.dumps(res_dict["manifest"]))
++        allowed_objects: Literal["all", "core"] = "all" if include_model else "core"
++        obj = loads(json.dumps(res_dict["manifest"]), allowed_objects=allowed_objects)
+         if isinstance(obj, BasePromptTemplate):
+             if obj.metadata is None:
+                 obj.metadata = {}
+diff --git a/libs/standard-tests/langchain_tests/unit_tests/chat_models.py b/libs/standard-tests/langchain_tests/unit_tests/chat_models.py
+--- a/libs/standard-tests/langchain_tests/unit_tests/chat_models.py
++++ b/libs/standard-tests/langchain_tests/unit_tests/chat_models.py
+@@ -1126,7 +1126,10 @@ def test_serdes(self, model: BaseChatModel, snapshot: SnapshotAssertion) -> None
+                 assert (
+                     model.dict()
+                     == load(
+-                        dumpd(model), valid_namespaces=model.get_lc_namespace()[:1]
++                        dumpd(model),
++                        valid_namespaces=model.get_lc_namespace()[:1],
++                        allowed_objects="all",
++                        secrets_from_env=True,
+                     ).dict()
+                 )
+ 
+
+===== libs/core/langchain_core/load/__init__.py:1-33 =====
+"""**Load** module helps with serialization and deserialization."""
+
+from typing import TYPE_CHECKING
+
+from langchain_core._import_utils import import_attr
+
+if TYPE_CHECKING:
+    from langchain_core.load.dump import dumpd, dumps
+    from langchain_core.load.load import InitValidator, loads
+    from langchain_core.load.serializable import Serializable
+
+# Unfortunately, we have to eagerly import load from langchain_core/load/load.py
+# eagerly to avoid a namespace conflict. We want users to still be able to use
+# `from langchain_core.load import load` to get the load function, but
+# the `from langchain_core.load.load import load` absolute import should also work.
+from langchain_core.load.load import load
+
+__all__ = (
+    "InitValidator",
+    "Serializable",
+    "dumpd",
+    "dumps",
+    "load",
+    "loads",
+)
+
+_dynamic_imports = {
+    "dumpd": "dump",
+    "dumps": "dump",
+    "InitValidator": "load",
+    "loads": "load",
+    "Serializable": "serializable",
+}
+
+===== libs/core/langchain_core/load/_validation.py:1-176 =====
+"""Validation utilities for LangChain serialization.
+
+Provides escape-based protection against injection attacks in serialized objects. The
+approach uses an allowlist design: only dicts explicitly produced by
+`Serializable.to_json()` are treated as LC objects during deserialization.
+
+## How escaping works
+
+During serialization, plain dicts (user data) that contain an `'lc'` key are wrapped:
+
+```python
+{"lc": 1, ...}  # user data that looks like LC object
+# becomes:
+{"__lc_escaped__": {"lc": 1, ...}}
+```
+
+During deserialization, escaped dicts are unwrapped and returned as plain dicts,
+NOT instantiated as LC objects.
+"""
+
+from typing import Any
+
+_LC_ESCAPED_KEY = "__lc_escaped__"
+"""Sentinel key used to mark escaped user dicts during serialization.
+
+When a plain dict contains 'lc' key (which could be confused with LC objects),
+we wrap it as {"__lc_escaped__": {...original...}}.
+"""
+
+
+def _needs_escaping(obj: dict[str, Any]) -> bool:
+    """Check if a dict needs escaping to prevent confusion with LC objects.
+
+    A dict needs escaping if:
+
+    1. It has an `'lc'` key (could be confused with LC serialization format)
+    2. It has only the escape key (would be mistaken for an escaped dict)
+    """
+    return "lc" in obj or (len(obj) == 1 and _LC_ESCAPED_KEY in obj)
+
+
+def _escape_dict(obj: dict[str, Any]) -> dict[str, Any]:
+    """Wrap a dict in the escape marker.
+
+    Example:
+        ```python
+        {"key": "value"}  # becomes {"__lc_escaped__": {"key": "value"}}
+        ```
+    """
+    return {_LC_ESCAPED_KEY: obj}
+
+
+def _is_escaped_dict(obj: dict[str, Any]) -> bool:
+    """Check if a dict is an escaped user dict.
+
+    Example:
+        ```python
+        {"__lc_escaped__": {...}}  # is an escaped dict
+        ```
+    """
+    return len(obj) == 1 and _LC_ESCAPED_KEY in obj
+
+
+def _serialize_value(obj: Any) -> Any:
+    """Serialize a value with escaping of user dicts.
+
+    Called recursively on kwarg values to escape any plain dicts that could be confused
+    with LC objects.
+
+    Args:
+        obj: The value to serialize.
+
+    Returns:
+        The serialized value with user dicts escaped as needed.
+    """
+    from langchain_core.load.serializable import (  # noqa: PLC0415
+        Serializable,
+        to_json_not_implemented,
+    )
+
+    if isinstance(obj, Serializable):
+        # This is an LC object - serialize it properly (not escaped)
+        return _serialize_lc_object(obj)
+    if isinstance(obj, dict):
+        if not all(isinstance(k, (str, int, float, bool, type(None))) for k in obj):
+            # if keys are not json serializable
+            return to_json_not_implemented(obj)
+        # Check if dict needs escaping BEFORE recursing into values.
+        # If it needs escaping, wrap it as-is - the contents are user data that
+        # will be returned as-is during deserialization (no instantiation).
+        # This prevents re-escaping of already-escaped nested content.
+        if _needs_escaping(obj):
+            return _escape_dict(obj)
+        # Safe dict (no 'lc' key) - recurse into values
+        return {k: _serialize_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_serialize_value(item) for item in obj]
+    if isinstance(obj, (str, int, float, bool, type(None))):
+        return obj
+
+    # Non-JSON-serializable object (datetime, custom objects, etc.)
+    return to_json_not_implemented(obj)
+
+
+def _is_lc_secret(obj: Any) -> bool:
+    """Check if an object is a LangChain secret marker."""
+    expected_num_keys = 3
+    return (
+        isinstance(obj, dict)
+        and obj.get("lc") == 1
+        and obj.get("type") == "secret"
+        and "id" in obj
+        and len(obj) == expected_num_keys
+    )
+
+
+def _serialize_lc_object(obj: Any) -> dict[str, Any]:
+    """Serialize a `Serializable` object with escaping of user data in kwargs.
+
+    Args:
+        obj: The `Serializable` object to serialize.
+
+    Returns:
+        The serialized dict with user data in kwargs escaped as needed.
+
+    Note:
+        Kwargs values are processed with `_serialize_value` to escape user data (like
+        metadata) that contains `'lc'` keys. Secret fields (from `lc_secrets`) are
+        skipped because `to_json()` replaces their values with secret markers.
+    """
+    from langchain_core.load.serializable import Serializable  # noqa: PLC0415
+
+    if not isinstance(obj, Serializable):
+        msg = f"Expected Serializable, got {type(obj)}"
+        raise TypeError(msg)
+
+    serialized: dict[str, Any] = dict(obj.to_json())
+
+    # Process kwargs to escape user data that could be confused with LC objects
+    # Skip secret fields - to_json() already converted them to secret markers
+    if serialized.get("type") == "constructor" and "kwargs" in serialized:
+        serialized["kwargs"] = {
+            k: v if _is_lc_secret(v) else _serialize_value(v)
+            for k, v in serialized["kwargs"].items()
+        }
+
+    return serialized
+
+
+def _unescape_value(obj: Any) -> Any:
+    """Unescape a value, processing escape markers in dict values and lists.
+
+    When an escaped dict is encountered (`{"__lc_escaped__": ...}`), it's
+    unwrapped and the contents are returned AS-IS (no further processing).
+    The contents represent user data that should not be modified.
+
+    For regular dicts and lists, we recurse to find any nested escape markers.
+
+    Args:
+        obj: The value to unescape.
+
+    Returns:
+        The unescaped value.
+    """
+    if isinstance(obj, dict):
+        if _is_escaped_dict(obj):
+            # Unwrap and return the user data as-is (no further unescaping).
+            # The contents are user data that may contain more escape keys,
+            # but those are part of the user's actual data.
+            return obj[_LC_ESCAPED_KEY]
+
+        # Regular dict - recurse into values to find nested escape markers
+        return {k: _unescape_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_unescape_value(item) for item in obj]
+    return obj
+
+===== libs/core/langchain_core/load/dump.py:1-26 =====
+"""Serialize LangChain objects to JSON.
+
+Provides `dumps` (to JSON string) and `dumpd` (to dict) for serializing
+`Serializable` objects.
+
+## Escaping
+
+During serialization, plain dicts (user data) that contain an `'lc'` key are escaped
+by wrapping them: `{"__lc_escaped__": {...original...}}`. This prevents injection
+attacks where malicious data could trick the deserializer into instantiating
+arbitrary classes. The escape marker is removed during deserialization.
+
+This is an allowlist approach: only dicts explicitly produced by
+`Serializable.to_json()` are treated as LC objects; everything else is escaped if it
+could be confused with the LC format.
+"""
+
+import json
+from typing import Any
+
+from pydantic import BaseModel
+
+from langchain_core.load._validation import _serialize_value
+from langchain_core.load.serializable import Serializable, to_json_not_implemented
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration
+
+===== libs/core/langchain_core/load/dump.py:41-67 =====
+
+
+def _dump_pydantic_models(obj: Any) -> Any:
+    """Convert nested Pydantic models to dicts for JSON serialization.
+
+    Handles the special case where a `ChatGeneration` contains an `AIMessage`
+    with a parsed Pydantic model in `additional_kwargs["parsed"]`. Since
+    Pydantic models aren't directly JSON serializable, this converts them to
+    dicts.
+
+    Args:
+        obj: The object to process.
+
+    Returns:
+        A copy of the object with nested Pydantic models converted to dicts, or
+            the original object unchanged if no conversion was needed.
+    """
+    if (
+        isinstance(obj, ChatGeneration)
+        and isinstance(obj.message, AIMessage)
+        and (parsed := obj.message.additional_kwargs.get("parsed"))
+        and isinstance(parsed, BaseModel)
+    ):
+        obj_copy = obj.model_copy(deep=True)
+        obj_copy.message.additional_kwargs["parsed"] = parsed.model_dump()
+        return obj_copy
+    return obj
+
+===== libs/core/langchain_core/load/dump.py:70-120 =====
+def dumps(obj: Any, *, pretty: bool = False, **kwargs: Any) -> str:
+    """Return a JSON string representation of an object.
+
+    Note:
+        Plain dicts containing an `'lc'` key are automatically escaped to prevent
+        confusion with LC serialization format. The escape marker is removed during
+        deserialization.
+
+    Args:
+        obj: The object to dump.
+        pretty: Whether to pretty print the json.
+
+            If `True`, the json will be indented by either 2 spaces or the amount
+            provided in the `indent` kwarg.
+        **kwargs: Additional arguments to pass to `json.dumps`
+
+    Returns:
+        A JSON string representation of the object.
+
+    Raises:
+        ValueError: If `default` is passed as a kwarg.
+    """
+    if "default" in kwargs:
+        msg = "`default` should not be passed to dumps"
+        raise ValueError(msg)
+
+    obj = _dump_pydantic_models(obj)
+    serialized = _serialize_value(obj)
+
+    if pretty:
+        indent = kwargs.pop("indent", 2)
+        return json.dumps(serialized, indent=indent, **kwargs)
+    return json.dumps(serialized, **kwargs)
+
+
+def dumpd(obj: Any) -> Any:
+    """Return a dict representation of an object.
+
+    Note:
+        Plain dicts containing an `'lc'` key are automatically escaped to prevent
+        confusion with LC serialization format. The escape marker is removed during
+        deserialization.
+
+    Args:
+        obj: The object to dump.
+
+    Returns:
+        Dictionary that can be serialized to json using `json.dumps`.
+    """
+    obj = _dump_pydantic_models(obj)
+    return _serialize_value(obj)
+
+===== libs/core/langchain_core/load/load.py:1-657 =====
+"""Load LangChain objects from JSON strings or objects.
+
+## How it works
+
+Each `Serializable` LangChain object has a unique identifier (its "class path"), which
+is a list of strings representing the module path and class name. For example:
+
+- `AIMessage` -> `["langchain_core", "messages", "ai", "AIMessage"]`
+- `ChatPromptTemplate` -> `["langchain_core", "prompts", "chat", "ChatPromptTemplate"]`
+
+When deserializing, the class path from the JSON `'id'` field is checked against an
+allowlist. If the class is not in the allowlist, deserialization raises a `ValueError`.
+
+## Security model
+
+The `allowed_objects` parameter controls which classes can be deserialized:
+
+- **`'core'` (default)**: Allow classes defined in the serialization mappings for
+    langchain_core.
+- **`'all'`**: Allow classes defined in the serialization mappings. This
+    includes core LangChain types (messages, prompts, documents, etc.) and trusted
+    partner integrations. See `langchain_core.load.mapping` for the full list.
+- **Explicit list of classes**: Only those specific classes are allowed.
+
+For simple data types like messages and documents, the default allowlist is safe to use.
+These classes do not perform side effects during initialization.
+
+!!! note "Side effects in allowed classes"
+
+    Deserialization calls `__init__` on allowed classes. If those classes perform side
+    effects during initialization (network calls, file operations, etc.), those side
+    effects will occur. The allowlist prevents instantiation of classes outside the
+    allowlist, but does not sandbox the allowed classes themselves.
+
+Import paths are also validated against trusted namespaces before any module is
+imported.
+
+### Injection protection (escape-based)
+
+During serialization, plain dicts that contain an `'lc'` key are escaped by wrapping
+them: `{"__lc_escaped__": {...}}`. During deserialization, escaped dicts are unwrapped
+and returned as plain dicts, NOT instantiated as LC objects.
+
+This is an allowlist approach: only dicts explicitly produced by
+`Serializable.to_json()` (which are NOT escaped) are treated as LC objects;
+everything else is user data.
+
+Even if an attacker's payload includes `__lc_escaped__` wrappers, it will be unwrapped
+to plain dicts and NOT instantiated as malicious objects.
+
+## Examples
+
+```python
+from langchain_core.load import load
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import AIMessage, HumanMessage
+
+# Use default allowlist (classes from mappings) - recommended
+obj = load(data)
+
+# Allow only specific classes (most restrictive)
+obj = load(
+    data,
+    allowed_objects=[
+        ChatPromptTemplate,
+        AIMessage,
+        HumanMessage,
+    ],
+)
+```
+"""
+
+import importlib
+import json
+import os
+from collections.abc import Callable, Iterable
+from typing import Any, Literal, cast
+
+from langchain_core._api import beta
+from langchain_core.load._validation import _is_escaped_dict, _unescape_value
+from langchain_core.load.mapping import (
+    _JS_SERIALIZABLE_MAPPING,
+    _OG_SERIALIZABLE_MAPPING,
+    OLD_CORE_NAMESPACES_MAPPING,
+    SERIALIZABLE_MAPPING,
+)
+from langchain_core.load.serializable import Serializable
+
+DEFAULT_NAMESPACES = [
+    "langchain",
+    "langchain_core",
+    "langchain_community",
+    "langchain_anthropic",
+    "langchain_groq",
+    "langchain_google_genai",
+    "langchain_aws",
+    "langchain_openai",
+    "langchain_google_vertexai",
+    "langchain_mistralai",
+    "langchain_fireworks",
+    "langchain_xai",
+    "langchain_sambanova",
+    "langchain_perplexity",
+]
+# Namespaces for which only deserializing via the SERIALIZABLE_MAPPING is allowed.
+# Load by path is not allowed.
+DISALLOW_LOAD_FROM_PATH = [
+    "langchain_community",
+    "langchain",
+]
+
+ALL_SERIALIZABLE_MAPPINGS = {
+    **SERIALIZABLE_MAPPING,
+    **OLD_CORE_NAMESPACES_MAPPING,
+    **_OG_SERIALIZABLE_MAPPING,
+    **_JS_SERIALIZABLE_MAPPING,
+}
+
+# Cache for the default allowed class paths computed from mappings
+# Maps mode ("all" or "core") to the cached set of paths
+_default_class_paths_cache: dict[str, set[tuple[str, ...]]] = {}
+
+
+def _get_default_allowed_class_paths(
+    allowed_object_mode: Literal["all", "core"],
+) -> set[tuple[str, ...]]:
+    """Get the default allowed class paths from the serialization mappings.
+
+    This uses the mappings as the source of truth for what classes are allowed
+    by default. Both the legacy paths (keys) and current paths (values) are included.
+
+    Args:
+        allowed_object_mode: either `'all'` or `'core'`.
+
+    Returns:
+        Set of class path tuples that are allowed by default.
+    """
+    if allowed_object_mode in _default_class_paths_cache:
+        return _default_class_paths_cache[allowed_object_mode]
+
+    allowed_paths: set[tuple[str, ...]] = set()
+    for key, value in ALL_SERIALIZABLE_MAPPINGS.items():
+        if allowed_object_mode == "core" and value[0] != "langchain_core":
+            continue
+        allowed_paths.add(key)
+        allowed_paths.add(value)
+
+    _default_class_paths_cache[allowed_object_mode] = allowed_paths
+    return _default_class_paths_cache[allowed_object_mode]
+
+
+def _block_jinja2_templates(
+    class_path: tuple[str, ...],
+    kwargs: dict[str, Any],
+) -> None:
+    """Block jinja2 templates during deserialization for security.
+
+    Jinja2 templates can execute arbitrary code, so they are blocked by default when
+    deserializing objects with `template_format='jinja2'`.
+
+    Note:
+        We intentionally do NOT check the `class_path` here to keep this simple and
+        future-proof. If any new class is added that accepts `template_format='jinja2'`,
+        it will be automatically blocked without needing to update this function.
+
+    Args:
+        class_path: The class path tuple being deserialized (unused).
+        kwargs: The kwargs dict for the class constructor.
+
+    Raises:
+        ValueError: If `template_format` is `'jinja2'`.
+    """
+    _ = class_path  # Unused - see docstring for rationale. Kept to satisfy signature.
+    if kwargs.get("template_format") == "jinja2":
+        msg = (
+            "Jinja2 templates are not allowed during deserialization for security "
+            "reasons. Use 'f-string' template format instead, or explicitly allow "
+            "jinja2 by providing a custom init_validator."
+        )
+        raise ValueError(msg)
+
+
+def default_init_validator(
+    class_path: tuple[str, ...],
+    kwargs: dict[str, Any],
+) -> None:
+    """Default init validator that blocks jinja2 templates.
+
+    This is the default validator used by `load()` and `loads()` when no custom
+    validator is provided.
+
+    Args:
+        class_path: The class path tuple being deserialized.
+        kwargs: The kwargs dict for the class constructor.
+
+    Raises:
+        ValueError: If template_format is `'jinja2'`.
+    """
+    _block_jinja2_templates(class_path, kwargs)
+
+
+AllowedObject = type[Serializable]
+"""Type alias for classes that can be included in the `allowed_objects` parameter.
+
+Must be a `Serializable` subclass (the class itself, not an instance).
+"""
+
+InitValidator = Callable[[tuple[str, ...], dict[str, Any]], None]
+"""Type alias for a callable that validates kwargs during deserialization.
+
+The callable receives:
+
+- `class_path`: A tuple of strings identifying the class being instantiated
+    (e.g., `('langchain', 'schema', 'messages', 'AIMessage')`).
+- `kwargs`: The kwargs dict that will be passed to the constructor.
+
+The validator should raise an exception if the object should not be deserialized.
+"""
+
+
+def _compute_allowed_class_paths(
+    allowed_objects: Iterable[AllowedObject],
+    import_mappings: dict[tuple[str, ...], tuple[str, ...]],
+) -> set[tuple[str, ...]]:
+    """Return allowed class paths from an explicit list of classes.
+
+    A class path is a tuple of strings identifying a serializable class, derived from
+    `Serializable.lc_id()`. For example: `('langchain_core', 'messages', 'AIMessage')`.
+
+    Args:
+        allowed_objects: Iterable of `Serializable` subclasses to allow.
+        import_mappings: Mapping of legacy class paths to current class paths.
+
+    Returns:
+        Set of allowed class paths.
+
+    Example:
+        ```python
+        # Allow a specific class
+        _compute_allowed_class_paths([MyPrompt], {}) ->
+            {("langchain_core", "prompts", "MyPrompt")}
+
+        # Include legacy paths that map to the same class
+        import_mappings = {("old", "Prompt"): ("langchain_core", "prompts", "MyPrompt")}
+        _compute_allowed_class_paths([MyPrompt], import_mappings) ->
+            {("langchain_core", "prompts", "MyPrompt"), ("old", "Prompt")}
+        ```
+    """
+    allowed_objects_list = list(allowed_objects)
+
+    allowed_class_paths: set[tuple[str, ...]] = set()
+    for allowed_obj in allowed_objects_list:
+        if not isinstance(allowed_obj, type) or not issubclass(
+            allowed_obj, Serializable
+        ):
+            msg = "allowed_objects must contain Serializable subclasses."
+            raise TypeError(msg)
+
+        class_path = tuple(allowed_obj.lc_id())
+        allowed_class_paths.add(class_path)
+        # Add legacy paths that map to the same class.
+        for mapping_key, mapping_value in import_mappings.items():
+            if tuple(mapping_value) == class_path:
+                allowed_class_paths.add(mapping_key)
+    return allowed_class_paths
+
+
+class Reviver:
+    """Reviver for JSON objects.
+
+    Used as the `object_hook` for `json.loads` to reconstruct LangChain objects from
+    their serialized JSON representation.
+
+    Only classes in the allowlist can be instantiated.
+    """
+
+    def __init__(
+        self,
+        allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+        secrets_map: dict[str, str] | None = None,
+        valid_namespaces: list[str] | None = None,
+        secrets_from_env: bool = False,  # noqa: FBT001,FBT002
+        additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]]
+        | None = None,
+        *,
+        ignore_unserializable_fields: bool = False,
+        init_validator: InitValidator | None = default_init_validator,
+    ) -> None:
+        """Initialize the reviver.
+
+        Args:
+            allowed_objects: Allowlist of classes that can be deserialized.
+                - `'core'` (default): Allow classes defined in the serialization
+                    mappings for `langchain_core`.
+                - `'all'`: Allow classes defined in the serialization mappings.
+
+                    This includes core LangChain types (messages, prompts, documents,
+                    etc.) and trusted partner integrations. See
+                    `langchain_core.load.mapping` for the full list.
+                - Explicit list of classes: Only those specific classes are allowed.
+            secrets_map: A map of secrets to load.
+                If a secret is not found in the map, it will be loaded from the
+                environment if `secrets_from_env` is `True`.
+            valid_namespaces: Additional namespaces (modules) to allow during
+                deserialization, beyond the default trusted namespaces.
+            secrets_from_env: Whether to load secrets from the environment.
+            additional_import_mappings: A dictionary of additional namespace mappings.
+
+                You can use this to override default mappings or add new mappings.
+
+                When `allowed_objects` is `None` (using defaults), paths from these
+                mappings are also added to the allowed class paths.
+            ignore_unserializable_fields: Whether to ignore unserializable fields.
+            init_validator: Optional callable to validate kwargs before instantiation.
+
+                If provided, this function is called with `(class_path, kwargs)` where
+                `class_path` is the class path tuple and `kwargs` is the kwargs dict.
+                The validator should raise an exception if the object should not be
+                deserialized, otherwise return `None`.
+
+                Defaults to `default_init_validator` which blocks jinja2 templates.
+        """
+        self.secrets_from_env = secrets_from_env
+        self.secrets_map = secrets_map or {}
+        # By default, only support langchain, but user can pass in additional namespaces
+        self.valid_namespaces = (
+            [*DEFAULT_NAMESPACES, *valid_namespaces]
+            if valid_namespaces
+            else DEFAULT_NAMESPACES
+        )
+        self.additional_import_mappings = additional_import_mappings or {}
+        self.import_mappings = (
+            {
+                **ALL_SERIALIZABLE_MAPPINGS,
+                **self.additional_import_mappings,
+            }
+            if self.additional_import_mappings
+            else ALL_SERIALIZABLE_MAPPINGS
+        )
+        # Compute allowed class paths:
+        # - "all" -> use default paths from mappings (+ additional_import_mappings)
+        # - Explicit list -> compute from those classes
+        if allowed_objects in ("all", "core"):
+            self.allowed_class_paths: set[tuple[str, ...]] | None = (
+                _get_default_allowed_class_paths(
+                    cast("Literal['all', 'core']", allowed_objects)
+                ).copy()
+            )
+            # Add paths from additional_import_mappings to the defaults
+            if self.additional_import_mappings:
+                for key, value in self.additional_import_mappings.items():
+                    self.allowed_class_paths.add(key)
+                    self.allowed_class_paths.add(value)
+        else:
+            self.allowed_class_paths = _compute_allowed_class_paths(
+                cast("Iterable[AllowedObject]", allowed_objects), self.import_mappings
+            )
+        self.ignore_unserializable_fields = ignore_unserializable_fields
+        self.init_validator = init_validator
+
+    def __call__(self, value: dict[str, Any]) -> Any:
+        """Revive the value.
+
+        Args:
+            value: The value to revive.
+
+        Returns:
+            The revived value.
+
+        Raises:
+            ValueError: If the namespace is invalid.
+            ValueError: If trying to deserialize something that cannot
+                be deserialized in the current version of langchain-core.
+            NotImplementedError: If the object is not implemented and
+                `ignore_unserializable_fields` is False.
+        """
+        if (
+            value.get("lc") == 1
+            and value.get("type") == "secret"
+            and value.get("id") is not None
+        ):
+            [key] = value["id"]
+            if key in self.secrets_map:
+                return self.secrets_map[key]
+            if self.secrets_from_env and key in os.environ and os.environ[key]:
+                return os.environ[key]
+            return None
+
+        if (
+            value.get("lc") == 1
+            and value.get("type") == "not_implemented"
+            and value.get("id") is not None
+        ):
+            if self.ignore_unserializable_fields:
+                return None
+            msg = (
+                "Trying to load an object that doesn't implement "
+                f"serialization: {value}"
+            )
+            raise NotImplementedError(msg)
+
+        if (
+            value.get("lc") == 1
+            and value.get("type") == "constructor"
+            and value.get("id") is not None
+        ):
+            [*namespace, name] = value["id"]
+            mapping_key = tuple(value["id"])
+
+            if (
+                self.allowed_class_paths is not None
+                and mapping_key not in self.allowed_class_paths
+            ):
+                msg = (
+                    f"Deserialization of {mapping_key!r} is not allowed. "
+                    "The default (allowed_objects='core') only permits core "
+                    "langchain-core classes. To allow trusted partner integrations, "
+                    "use allowed_objects='all'. Alternatively, pass an explicit list "
+                    "of allowed classes via allowed_objects=[...]. "
+                    "See langchain_core.load.mapping for the full allowlist."
+                )
+                raise ValueError(msg)
+
+            if (
+                namespace[0] not in self.valid_namespaces
+                # The root namespace ["langchain"] is not a valid identifier.
+                or namespace == ["langchain"]
+            ):
+                msg = f"Invalid namespace: {value}"
+                raise ValueError(msg)
+            # Determine explicit import path
+            if mapping_key in self.import_mappings:
+                import_path = self.import_mappings[mapping_key]
+                # Split into module and name
+                import_dir, name = import_path[:-1], import_path[-1]
+            elif namespace[0] in DISALLOW_LOAD_FROM_PATH:
+                msg = (
+                    "Trying to deserialize something that cannot "
+                    "be deserialized in current version of langchain-core: "
+                    f"{mapping_key}."
+                )
+                raise ValueError(msg)
+            else:
+                # Otherwise, treat namespace as path.
+                import_dir = namespace
+
+            # Validate import path is in trusted namespaces before importing
+            if import_dir[0] not in self.valid_namespaces:
+                msg = f"Invalid namespace: {value}"
+                raise ValueError(msg)
+
+            mod = importlib.import_module(".".join(import_dir))
+
+            cls = getattr(mod, name)
+
+            # The class must be a subclass of Serializable.
+            if not issubclass(cls, Serializable):
+                msg = f"Invalid namespace: {value}"
+                raise ValueError(msg)
+
+            # We don't need to recurse on kwargs
+            # as json.loads will do that for us.
+            kwargs = value.get("kwargs", {})
+
+            if self.init_validator is not None:
+                self.init_validator(mapping_key, kwargs)
+
+            return cls(**kwargs)
+
+        return value
+
+
+@beta()
+def loads(
+    text: str,
+    *,
+    allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+    secrets_map: dict[str, str] | None = None,
+    valid_namespaces: list[str] | None = None,
+    secrets_from_env: bool = False,
+    additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]] | None = None,
+    ignore_unserializable_fields: bool = False,
+    init_validator: InitValidator | None = default_init_validator,
+) -> Any:
+    """Revive a LangChain class from a JSON string.
+
+    Equivalent to `load(json.loads(text))`.
+
+    Only classes in the allowlist can be instantiated. The default allowlist includes
+    core LangChain types (messages, prompts, documents, etc.). See
+    `langchain_core.load.mapping` for the full list.
+
+    Args:
+        text: The string to load.
+        allowed_objects: Allowlist of classes that can be deserialized.
+
+            - `'core'` (default): Allow classes defined in the serialization mappings
+                for langchain_core.
+            - `'all'`: Allow classes defined in the serialization mappings.
+
+                This includes core LangChain types (messages, prompts, documents, etc.)
+                and trusted partner integrations. See `langchain_core.load.mapping` for
+                the full list.
+            - Explicit list of classes: Only those specific classes are allowed.
+            - `[]`: Disallow all deserialization (will raise on any object).
+        secrets_map: A map of secrets to load.
+
+            If a secret is not found in the map, it will be loaded from the environment
+            if `secrets_from_env` is `True`.
+        valid_namespaces: Additional namespaces (modules) to allow during
+            deserialization, beyond the default trusted namespaces.
+        secrets_from_env: Whether to load secrets from the environment.
+        additional_import_mappings: A dictionary of additional namespace mappings.
+
+            You can use this to override default mappings or add new mappings.
+
+            When `allowed_objects` is `None` (using defaults), paths from these
+            mappings are also added to the allowed class paths.
+        ignore_unserializable_fields: Whether to ignore unserializable fields.
+        init_validator: Optional callable to validate kwargs before instantiation.
+
+            If provided, this function is called with `(class_path, kwargs)` where
+            `class_path` is the class path tuple and `kwargs` is the kwargs dict.
+            The validator should raise an exception if the object should not be
+            deserialized, otherwise return `None`. Defaults to
+            `default_init_validator` which blocks jinja2 templates.
+
+    Returns:
+        Revived LangChain objects.
+
+    Raises:
+        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
+    """
+    # Parse JSON and delegate to load() for proper escape handling
+    raw_obj = json.loads(text)
+    return load(
+        raw_obj,
+        allowed_objects=allowed_objects,
+        secrets_map=secrets_map,
+        valid_namespaces=valid_namespaces,
+        secrets_from_env=secrets_from_env,
+        additional_import_mappings=additional_import_mappings,
+        ignore_unserializable_fields=ignore_unserializable_fields,
+        init_validator=init_validator,
+    )
+
+
+@beta()
+def load(
+    obj: Any,
+    *,
+    allowed_objects: Iterable[AllowedObject] | Literal["all", "core"] = "core",
+    secrets_map: dict[str, str] | None = None,
+    valid_namespaces: list[str] | None = None,
+    secrets_from_env: bool = False,
+    additional_import_mappings: dict[tuple[str, ...], tuple[str, ...]] | None = None,
+    ignore_unserializable_fields: bool = False,
+    init_validator: InitValidator | None = default_init_validator,
+) -> Any:
+    """Revive a LangChain class from a JSON object.
+
+    Use this if you already have a parsed JSON object, eg. from `json.load` or
+    `orjson.loads`.
+
+    Only classes in the allowlist can be instantiated. The default allowlist includes
+    core LangChain types (messages, prompts, documents, etc.). See
+    `langchain_core.load.mapping` for the full list.
+
+    Args:
+        obj: The object to load.
+        allowed_objects: Allowlist of classes that can be deserialized.
+
+            - `'core'` (default): Allow classes defined in the serialization mappings
+                for langchain_core.
+            - `'all'`: Allow classes defined in the serialization mappings.
+
+                This includes core LangChain types (messages, prompts, documents, etc.)
+                and trusted partner integrations. See `langchain_core.load.mapping` for
+                the full list.
+            - Explicit list of classes: Only those specific classes are allowed.
+            - `[]`: Disallow all deserialization (will raise on any object).
+        secrets_map: A map of secrets to load.
+
+            If a secret is not found in the map, it will be loaded from the environment
+            if `secrets_from_env` is `True`.
+        valid_namespaces: Additional namespaces (modules) to allow during
+            deserialization, beyond the default trusted namespaces.
+        secrets_from_env: Whether to load secrets from the environment.
+        additional_import_mappings: A dictionary of additional namespace mappings.
+
+            You can use this to override default mappings or add new mappings.
+
+            When `allowed_objects` is `None` (using defaults), paths from these
+            mappings are also added to the allowed class paths.
+        ignore_unserializable_fields: Whether to ignore unserializable fields.
+        init_validator: Optional callable to validate kwargs before instantiation.
+
+            If provided, this function is called with `(class_path, kwargs)` where
+            `class_path` is the class path tuple and `kwargs` is the kwargs dict.
+            The validator should raise an exception if the object should not be
+            deserialized, otherwise return `None`. Defaults to
+            `default_init_validator` which blocks jinja2 templates.
+
+    Returns:
+        Revived LangChain objects.
+
+    Raises:
+        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
+
+    Example:
+        ```python
+        from langchain_core.load import load, dumpd
+        from langchain_core.messages import AIMessage
+
+        msg = AIMessage(content="Hello")
+        data = dumpd(msg)
+
+        # Deserialize using default allowlist
+        loaded = load(data)
+
+        # Or with explicit allowlist
+        loaded = load(data, allowed_objects=[AIMessage])
+
+        # Or extend defaults with additional mappings
+        loaded = load(
+            data,
+            additional_import_mappings={
+                ("my_pkg", "MyClass"): ("my_pkg", "module", "MyClass"),
+            },
+        )
+        ```
+    """
+    reviver = Reviver(
+        allowed_objects,
+        secrets_map,
+        valid_namespaces,
+        secrets_from_env,
+        additional_import_mappings,
+        ignore_unserializable_fields=ignore_unserializable_fields,
+        init_validator=init_validator,
+    )
+
+    def _load(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            # Check for escaped dict FIRST (before recursing).
+            # Escaped dicts are user data that should NOT be processed as LC objects.
+            if _is_escaped_dict(obj):
+                return _unescape_value(obj)
+
+            # Not escaped - recurse into children then apply reviver
+            loaded_obj = {k: _load(v) for k, v in obj.items()}
+            return reviver(loaded_obj)
+        if isinstance(obj, list):
+            return [_load(o) for o in obj]
+        return obj
+
+    return _load(obj)
+
+===== libs/core/langchain_core/load/mapping.py:1-26 =====
+"""Serialization mapping.
+
+This file contains a mapping between the `lc_namespace` path for a given
+subclass that implements from `Serializable` to the namespace
+where that class is actually located.
+
+This mapping helps maintain the ability to serialize and deserialize
+well-known LangChain objects even if they are moved around in the codebase
+across different LangChain versions.
+
+For example, the code for the `AIMessage` class is located in
+`langchain_core.messages.ai.AIMessage`. This message is associated with the
+`lc_namespace` of `["langchain", "schema", "messages", "AIMessage"]`,
+because this code was originally in `langchain.schema.messages.AIMessage`.
+
+The mapping allows us to deserialize an `AIMessage` created with an older
+version of LangChain where the code was in a different location.
+"""
+
+# First value is the value that it is serialized as
+# Second value is the path to load it from
+SERIALIZABLE_MAPPING: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("langchain", "schema", "messages", "AIMessage"): (
+        "langchain_core",
+        "messages",
+        "ai",
+
+===== libs/core/langchain_core/load/mapping.py:60-80 =====
+        "langchain_core",
+        "messages",
+        "human",
+        "HumanMessage",
+    ),
+    ("langchain", "schema", "messages", "SystemMessage"): (
+        "langchain_core",
+        "messages",
+        "system",
+        "SystemMessage",
+    ),
+    ("langchain", "schema", "messages", "ToolMessage"): (
+        "langchain_core",
+        "messages",
+        "tool",
+        "ToolMessage",
+    ),
+    ("langchain", "schema", "messages", "RemoveMessage"): (
+        "langchain_core",
+        "messages",
+        "modifier",
+
+===== libs/core/langchain_core/load/mapping.py:266-290 =====
+    ("langchain", "chat_models", "anthropic", "ChatAnthropic"): (
+        "langchain_anthropic",
+        "chat_models",
+        "ChatAnthropic",
+    ),
+    ("langchain_groq", "chat_models", "ChatGroq"): (
+        "langchain_groq",
+        "chat_models",
+        "ChatGroq",
+    ),
+    ("langchain_xai", "chat_models", "ChatXAI"): (
+        "langchain_xai",
+        "chat_models",
+        "ChatXAI",
+    ),
+    ("langchain", "chat_models", "fireworks", "ChatFireworks"): (
+        "langchain_fireworks",
+        "chat_models",
+        "ChatFireworks",
+    ),
+    ("langchain", "chat_models", "google_palm", "ChatGooglePalm"): (
+        "langchain",
+        "chat_models",
+        "google_palm",
+        "ChatGooglePalm",
+
+===== libs/core/langchain_core/load/mapping.py:525-544 =====
+        "runnables",
+        "retry",
+        "RunnableRetry",
+    ),
+    ("langchain_core", "prompts", "structured", "StructuredPrompt"): (
+        "langchain_core",
+        "prompts",
+        "structured",
+        "StructuredPrompt",
+    ),
+    ("langchain_core", "prompts", "message", "_DictMessagePromptTemplate"): (
+        "langchain_core",
+        "prompts",
+        "dict",
+        "DictPromptTemplate",
+    ),
+}
+
+# Needed for backwards compatibility for old versions of LangChain where things
+# Were in different place
+
+===== libs/core/langchain_core/load/serializable.py:88-270 =====
+class Serializable(BaseModel, ABC):
+    """Serializable base class.
+
+    This class is used to serialize objects to JSON.
+
+    It relies on the following methods and properties:
+
+    - `is_lc_serializable`: Is this class serializable?
+        By design, even if a class inherits from `Serializable`, it is not serializable
+        by default. This is to prevent accidental serialization of objects that should
+        not be serialized.
+    - `get_lc_namespace`: Get the namespace of the LangChain object.
+
+        During deserialization, this namespace is used to identify
+        the correct class to instantiate.
+
+        Please see the `Reviver` class in `langchain_core.load.load` for more details.
+        During deserialization an additional mapping is handle classes that have moved
+        or been renamed across package versions.
+
+    - `lc_secrets`: A map of constructor argument names to secret ids.
+    - `lc_attributes`: List of additional attribute names that should be included
+        as part of the serialized representation.
+    """
+
+    # Remove default BaseModel init docstring.
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """"""  # noqa: D419  # Intentional blank docstring
+        super().__init__(*args, **kwargs)
+
+    @classmethod
+    def is_lc_serializable(cls) -> bool:
+        """Is this class serializable?
+
+        By design, even if a class inherits from `Serializable`, it is not serializable
+        by default. This is to prevent accidental serialization of objects that should
+        not be serialized.
+
+        Returns:
+            Whether the class is serializable. Default is `False`.
+        """
+        return False
+
+    @classmethod
+    def get_lc_namespace(cls) -> list[str]:
+        """Get the namespace of the LangChain object.
+
+        For example, if the class is `langchain.llms.openai.OpenAI`, then the
+        namespace is `["langchain", "llms", "openai"]`
+
+        Returns:
+            The namespace.
+        """
+        return cls.__module__.split(".")
+
+    @property
+    def lc_secrets(self) -> dict[str, str]:
+        """A map of constructor argument names to secret ids.
+
+        For example, `{"openai_api_key": "OPENAI_API_KEY"}`
+        """
+        return {}
+
+    @property
+    def lc_attributes(self) -> dict:
+        """List of attribute names that should be included in the serialized kwargs.
+
+        These attributes must be accepted by the constructor.
+
+        Default is an empty dictionary.
+        """
+        return {}
+
+    @classmethod
+    def lc_id(cls) -> list[str]:
+        """Return a unique identifier for this class for serialization purposes.
+
+        The unique identifier is a list of strings that describes the path
+        to the object.
+
+        For example, for the class `langchain.llms.openai.OpenAI`, the id is
+        `["langchain", "llms", "openai", "OpenAI"]`.
+        """
+        # Pydantic generics change the class name. So we need to do the following
+        if (
+            "origin" in cls.__pydantic_generic_metadata__
+            and cls.__pydantic_generic_metadata__["origin"] is not None
+        ):
+            original_name = cls.__pydantic_generic_metadata__["origin"].__name__
+        else:
+            original_name = cls.__name__
+        return [*cls.get_lc_namespace(), original_name]
+
+    model_config = ConfigDict(
+        extra="ignore",
+    )
+
+    @override
+    def __repr_args__(self) -> Any:
+        return [
+            (k, v)
+            for k, v in super().__repr_args__()
+            if (k not in type(self).model_fields or try_neq_default(v, k, self))
+        ]
+
+    def to_json(self) -> SerializedConstructor | SerializedNotImplemented:
+        """Serialize the object to JSON.
+
+        Raises:
+            ValueError: If the class has deprecated attributes.
+
+        Returns:
+            A JSON serializable object or a `SerializedNotImplemented` object.
+        """
+        if not self.is_lc_serializable():
+            return self.to_json_not_implemented()
+
+        model_fields = type(self).model_fields
+        secrets = {}
+        # Get latest values for kwargs if there is an attribute with same name
+        lc_kwargs = {}
+        for k, v in self:
+            if not _is_field_useful(self, k, v):
+                continue
+            # Do nothing if the field is excluded
+            if k in model_fields and model_fields[k].exclude:
+                continue
+
+            lc_kwargs[k] = getattr(self, k, v)
+
+        # Merge the lc_secrets and lc_attributes from every class in the MRO
+        for cls in [None, *self.__class__.mro()]:
+            # Once we get to Serializable, we're done
+            if cls is Serializable:
+                break
+
+            if cls:
+                deprecated_attributes = [
+                    "lc_namespace",
+                    "lc_serializable",
+                ]
+
+                for attr in deprecated_attributes:
+                    if hasattr(cls, attr):
+                        msg = (
+                            f"Class {self.__class__} has a deprecated "
+                            f"attribute {attr}. Please use the corresponding "
+                            f"classmethod instead."
+                        )
+                        raise ValueError(msg)
+
+            # Get a reference to self bound to each class in the MRO
+            this = cast("Serializable", self if cls is None else super(cls, self))
+
+            secrets.update(this.lc_secrets)
+            # Now also add the aliases for the secrets
+            # This ensures known secret aliases are hidden.
+            # Note: this does NOT hide any other extra kwargs
+            # that are not present in the fields.
+            for key in list(secrets):
+                value = secrets[key]
+                if (key in model_fields) and (
+                    alias := model_fields[key].alias
+                ) is not None:
+                    secrets[alias] = value
+            lc_kwargs.update(this.lc_attributes)
+
+        # include all secrets, even if not specified in kwargs
+        # as these secrets may be passed as an environment variable instead
+        for key in secrets:
+            secret_value = getattr(self, key, None) or lc_kwargs.get(key)
+            if secret_value is not None:
+                lc_kwargs.update({key: secret_value})
+
+        return {
+            "lc": 1,
+            "type": "constructor",
+            "id": self.lc_id(),
+            "kwargs": lc_kwargs
+            if not secrets
+            else _replace_secrets(lc_kwargs, secrets),
+        }
+
+
+===== libs/core/langchain_core/load/serializable.py:280-322 =====
+def _is_field_useful(inst: Serializable, key: str, value: Any) -> bool:
+    """Check if a field is useful as a constructor argument.
+
+    Args:
+        inst: The instance.
+        key: The key.
+        value: The value.
+
+    Returns:
+        Whether the field is useful. If the field is required, it is useful.
+        If the field is not required, it is useful if the value is not `None`.
+        If the field is not required and the value is `None`, it is useful if the
+        default value is different from the value.
+    """
+    field = type(inst).model_fields.get(key)
+    if not field:
+        return False
+
+    if field.is_required():
+        return True
+
+    # Handle edge case: a value cannot be converted to a boolean (e.g. a
+    # Pandas DataFrame).
+    try:
+        value_is_truthy = bool(value)
+    except Exception as _:
+        value_is_truthy = False
+
+    if value_is_truthy:
+        return True
+
+    # Value is still falsy here!
+    if field.default_factory is dict and isinstance(value, dict):
+        return False
+
+    # Value is still falsy here!
+    if field.default_factory is list and isinstance(value, list):
+        return False
+
+    value_neq_default = _try_neq_default(value, field)
+
+    # If value is falsy and does not match the default
+    return value_is_truthy or value_neq_default
+
+===== libs/core/langchain_core/messages/base.py:93-145 =====
+class BaseMessage(Serializable):
+    """Base abstract message class.
+
+    Messages are the inputs and outputs of a chat model.
+
+    Examples include [`HumanMessage`][langchain.messages.HumanMessage],
+    [`AIMessage`][langchain.messages.AIMessage], and
+    [`SystemMessage`][langchain.messages.SystemMessage].
+    """
+
+    content: str | list[str | dict]
+    """The contents of the message."""
+
+    additional_kwargs: dict = Field(default_factory=dict)
+    """Reserved for additional payload data associated with the message.
+
+    For example, for a message from an AI, this could include tool calls as
+    encoded by the model provider.
+
+    """
+
+    response_metadata: dict = Field(default_factory=dict)
+    """Examples: response headers, logprobs, token counts, model name."""
+
+    type: str
+    """The type of the message. Must be a string that is unique to the message type.
+
+    The purpose of this field is to allow for easy identification of the message type
+    when deserializing messages.
+
+    """
+
+    name: str | None = None
+    """An optional name for the message.
+
+    This can be used to provide a human-readable name for the message.
+
+    Usage of this field is optional, and whether it's used or not is up to the
+    model implementation.
+
+    """
+
+    id: str | None = Field(default=None, coerce_numbers_to_str=True)
+    """An optional unique identifier for the message.
+
+    This should ideally be provided by the provider/model which created the message.
+
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+===== libs/core/langchain_core/messages/base.py:180-200 =====
+
+    @classmethod
+    def is_lc_serializable(cls) -> bool:
+        """`BaseMessage` is serializable.
+
+        Returns:
+            True
+        """
+        return True
+
+    @classmethod
+    def get_lc_namespace(cls) -> list[str]:
+        """Get the namespace of the LangChain object.
+
+        Returns:
+            `["langchain", "schema", "messages"]`
+        """
+        return ["langchain", "schema", "messages"]
+
+    @property
+    def content_blocks(self) -> list[types.ContentBlock]:
+
+===== libs/core/langchain_core/messages/tool.py:26-134 =====
+class ToolMessage(BaseMessage, ToolOutputMixin):
+    """Message for passing the result of executing a tool back to a model.
+
+    `ToolMessage` objects contain the result of a tool invocation. Typically, the result
+    is encoded inside the `content` field.
+
+    `tool_call_id` is used to associate the tool call request with the tool call
+    response. Useful in situations where a chat model is able to request multiple tool
+    calls in parallel.
+
+    Example:
+        A `ToolMessage` representing a result of `42` from a tool call with id
+
+        ```python
+        from langchain_core.messages import ToolMessage
+
+        ToolMessage(content="42", tool_call_id="call_Jja7J89XsjrOLA5r!MEOW!SL")
+        ```
+
+    Example:
+        A `ToolMessage` where only part of the tool output is sent to the model
+        and the full output is passed in to artifact.
+
+        ```python
+        from langchain_core.messages import ToolMessage
+
+        tool_output = {
+            "stdout": "From the graph we can see that the correlation between "
+            "x and y is ...",
+            "stderr": None,
+            "artifacts": {"type": "image", "base64_data": "/9j/4gIcSU..."},
+        }
+
+        ToolMessage(
+            content=tool_output["stdout"],
+            artifact=tool_output,
+            tool_call_id="call_Jja7J89XsjrOLA5r!MEOW!SL",
+        )
+        ```
+    """
+
+    tool_call_id: str
+    """Tool call that this message is responding to."""
+
+    type: Literal["tool"] = "tool"
+    """The type of the message (used for serialization)."""
+
+    artifact: Any = None
+    """Artifact of the Tool execution which is not meant to be sent to the model.
+
+    Should only be specified if it is different from the message content, e.g. if only
+    a subset of the full tool output is being passed as message content but the full
+    output is needed in other parts of the code.
+
+    """
+
+    status: Literal["success", "error"] = "success"
+    """Status of the tool invocation."""
+
+    additional_kwargs: dict = Field(default_factory=dict, repr=False)
+    """Currently inherited from `BaseMessage`, but not used."""
+    response_metadata: dict = Field(default_factory=dict, repr=False)
+    """Currently inherited from `BaseMessage`, but not used."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_args(cls, values: dict) -> dict:
+        """Coerce the model arguments to the correct types.
+
+        Args:
+            values: The model arguments.
+
+        """
+        content = values["content"]
+        if isinstance(content, tuple):
+            content = list(content)
+
+        if not isinstance(content, (str, list)):
+            try:
+                values["content"] = str(content)
+            except ValueError as e:
+                msg = (
+                    "ToolMessage content should be a string or a list of string/dicts. "
+                    f"Received:\n\n{content=}\n\n which could not be coerced into a "
+                    "string."
+                )
+                raise ValueError(msg) from e
+        elif isinstance(content, list):
+            values["content"] = []
+            for i, x in enumerate(content):
+                if not isinstance(x, (str, dict)):
+                    try:
+                        values["content"].append(str(x))
+                    except ValueError as e:
+                        msg = (
+                            "ToolMessage content should be a string or a list of "
+                            "string/dicts. Received a list but "
+                            f"element ToolMessage.content[{i}] is not a dict and could "
+                            f"not be coerced to a string.:\n\n{x}"
+                        )
+                        raise ValueError(msg) from e
+                else:
+                    values["content"].append(x)
+
+        tool_call_id = values["tool_call_id"]
+        if isinstance(tool_call_id, (UUID, int, float)):
+            values["tool_call_id"] = str(tool_call_id)
+        return values
+
+
+===== libs/core/langchain_core/runnables/history.py:538-571 =====
+    def _exit_history(self, run: Run, config: RunnableConfig) -> None:
+        hist: BaseChatMessageHistory = config["configurable"]["message_history"]
+
+        # Get the input messages
+        inputs = load(run.inputs, allowed_objects="all")
+        input_messages = self._get_input_messages(inputs)
+        # If historic messages were prepended to the input messages, remove them to
+        # avoid adding duplicate messages to history.
+        if not self.history_messages_key:
+            historic_messages = config["configurable"]["message_history"].messages
+            input_messages = input_messages[len(historic_messages) :]
+
+        # Get the output messages
+        output_val = load(run.outputs, allowed_objects="all")
+        output_messages = self._get_output_messages(output_val)
+        hist.add_messages(input_messages + output_messages)
+
+    async def _aexit_history(self, run: Run, config: RunnableConfig) -> None:
+        hist: BaseChatMessageHistory = config["configurable"]["message_history"]
+
+        # Get the input messages
+        inputs = load(run.inputs, allowed_objects="all")
+        input_messages = self._get_input_messages(inputs)
+        # If historic messages were prepended to the input messages, remove them to
+        # avoid adding duplicate messages to history.
+        if not self.history_messages_key:
+            historic_messages = await hist.aget_messages()
+            input_messages = input_messages[len(historic_messages) :]
+
+        # Get the output messages
+        output_val = load(run.outputs, allowed_objects="all")
+        output_messages = self._get_output_messages(output_val)
+        await hist.aadd_messages(input_messages + output_messages)
+
+
+===== libs/core/langchain_core/tracers/log_stream.py:542-581 =====
+def _get_standardized_inputs(
+    run: Run, schema_format: Literal["original", "streaming_events"]
+) -> dict[str, Any] | None:
+    """Extract standardized inputs from a run.
+
+    Standardizes the inputs based on the type of the runnable used.
+
+    Args:
+        run: Run object
+        schema_format: The schema format to use.
+
+    Returns:
+        Valid inputs are only dict. By conventions, inputs always represented
+        invocation using named arguments.
+        None means that the input is not yet known!
+    """
+    if schema_format == "original":
+        msg = (
+            "Do not assign inputs with original schema drop the key for now."
+            "When inputs are added to astream_log they should be added with "
+            "standardized schema for streaming events."
+        )
+        raise NotImplementedError(msg)
+
+    inputs = load(run.inputs, allowed_objects="all")
+
+    if run.run_type in {"retriever", "llm", "chat_model"}:
+        return inputs
+
+    # new style chains
+    # These nest an additional 'input' key inside the 'inputs' to make sure
+    # the input is always a dict. We need to unpack and user the inner value.
+    inputs = inputs["input"]
+    # We should try to fix this in Runnables and callbacks/tracers
+    # Runnables should be using a None type here not a placeholder
+    # dict.
+    if inputs == {"input": ""}:  # Workaround for Runnables not using None
+        # The input is not known, so we don't assign data['input']
+        return None
+    return inputs
+
+===== libs/core/langchain_core/tracers/log_stream.py:584-616 =====
+def _get_standardized_outputs(
+    run: Run, schema_format: Literal["original", "streaming_events", "original+chat"]
+) -> Any | None:
+    """Extract standardized output from a run.
+
+    Standardizes the outputs based on the type of the runnable used.
+
+    Args:
+        run: the run object.
+        schema_format: The schema format to use.
+
+    Returns:
+        An output if returned, otherwise a None
+    """
+    outputs = load(run.outputs, allowed_objects="all")
+    if schema_format == "original":
+        if run.run_type == "prompt" and "output" in outputs:
+            # These were previously dumped before the tracer.
+            # Now we needn't do anything to them.
+            return outputs["output"]
+        # Return the old schema, without standardizing anything
+        return outputs
+
+    if run.run_type in {"retriever", "llm", "chat_model"}:
+        return outputs
+
+    if isinstance(outputs, dict):
+        return outputs.get("output", None)
+
+    return None
+
+
+@overload
+
+===== libs/core/langchain_core/vectorstores/in_memory.py:515-534 =====
+    @classmethod
+    def load(
+        cls, path: str, embedding: Embeddings, **kwargs: Any
+    ) -> InMemoryVectorStore:
+        """Load a vector store from a file.
+
+        Args:
+            path: The path to load the vector store from.
+            embedding: The embedding to use.
+            **kwargs: Additional arguments to pass to the constructor.
+
+        Returns:
+            A VectorStore object.
+        """
+        path_: Path = Path(path)
+        with path_.open("r", encoding="utf-8") as f:
+            store = load(json.load(f), allowed_objects=[Document])
+        vectorstore = cls(embedding=embedding, **kwargs)
+        vectorstore.store = store
+        return vectorstore
+
+===== libs/langchain/langchain_classic/hub.py:1-11 =====
+"""Interface with the [LangChain Hub](https://smith.langchain.com/hub)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from typing import Any, Literal
+
+from langchain_core.load.dump import dumps
+from langchain_core.load.load import loads
+from langchain_core.prompts import BasePromptTemplate
+
+===== libs/langchain/langchain_classic/hub.py:111-154 =====
+def pull(
+    owner_repo_commit: str,
+    *,
+    include_model: bool | None = None,
+    api_url: str | None = None,
+    api_key: str | None = None,
+) -> Any:
+    """Pull an object from the hub and returns it as a LangChain object.
+
+    Args:
+        owner_repo_commit: The full name of the prompt to pull from in the format of
+            `owner/prompt_name:commit_hash` or `owner/prompt_name`
+            or just `prompt_name` if it's your own prompt.
+        include_model: Whether to include the model configuration in the pulled prompt.
+        api_url: The URL of the LangChain Hub API. Defaults to the hosted API service
+            if you have an API key set, or a localhost instance if not.
+        api_key: The API key to use to authenticate with the LangChain Hub API.
+
+    Returns:
+        The pulled LangChain object.
+    """
+    client = _get_client(api_key=api_key, api_url=api_url)
+
+    # Then it's langsmith
+    if hasattr(client, "pull_prompt"):
+        return client.pull_prompt(owner_repo_commit, include_model=include_model)
+
+    # Then it's langchainhub
+    if hasattr(client, "pull_repo"):
+        # >= 0.1.15
+        res_dict = client.pull_repo(owner_repo_commit)
+        allowed_objects: Literal["all", "core"] = "all" if include_model else "core"
+        obj = loads(json.dumps(res_dict["manifest"]), allowed_objects=allowed_objects)
+        if isinstance(obj, BasePromptTemplate):
+            if obj.metadata is None:
+                obj.metadata = {}
+            obj.metadata["lc_hub_owner"] = res_dict["owner"]
+            obj.metadata["lc_hub_repo"] = res_dict["repo"]
+            obj.metadata["lc_hub_commit_hash"] = res_dict["commit_hash"]
+        return obj
+
+    # Then it's < 0.1.15 langchainhub
+    resp: str = client.pull(owner_repo_commit)
+    return loads(resp)
+
+===== libs/standard-tests/langchain_tests/unit_tests/chat_models.py:1108-1136 =====
+    def test_serdes(self, model: BaseChatModel, snapshot: SnapshotAssertion) -> None:
+        """Test serialization and deserialization of the model.
+
+        Test is skipped if the `is_lc_serializable` property on the chat model class
+        is not overwritten to return `True`.
+
+        ??? question "Troubleshooting"
+
+            If this test fails, check that the `init_from_env_params` property is
+            correctly set on the test class.
+        """
+        if not self.chat_model_class.is_lc_serializable():
+            pytest.skip("Model is not serializable.")
+        else:
+            env_params, _model_params, _expected_attrs = self.init_from_env_params
+            with mock.patch.dict(os.environ, env_params):
+                ser = dumpd(model)
+                assert ser == snapshot(name="serialized")
+                assert (
+                    model.dict()
+                    == load(
+                        dumpd(model),
+                        valid_namespaces=model.get_lc_namespace()[:1],
+                        allowed_objects="all",
+                        secrets_from_env=True,
+                    ).dict()
+                )
+
+    @pytest.mark.benchmark

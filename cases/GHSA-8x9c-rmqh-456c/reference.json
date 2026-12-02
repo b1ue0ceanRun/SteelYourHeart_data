@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-8x9c-rmqh-456c",
+  "summary": "The bypass report also covers the `in` / `not in` operators (InBinary/NotInBinary not implementing CoercesChildrenToStringInterface). The second patch shown here does not touch those nodes, so that gap is left out. Only the Traversable gaps that the patch closes are listed.",
+  "bypass_reasons": [
+    {
+      "check": "src/Extension/SandboxExtension.php, ensureToStringAllowed(): it recurses only into PHP arrays (through ensureToStringAllowedForArray). After the first patch, FilterExpression wraps the filter input and arguments in CheckToStringNode, which calls this method. A non-Stringable \\Traversable is returned unchanged and its elements are never checked.",
+      "bypass": "A sandboxed template passes a Traversable (an ArrayIterator, an IteratorAggregate or a generator from the context) that yields Stringable objects whose __toString is not allowed. It goes in as the input or argument of an allowed filter, e.g. `{{ items|join(',') }}` or `{{ 'x'|replace(map) }}`. The CheckToStringNode wrapper lets it through. CoreExtension::join()/replace() then build an array with self::toArray() and pass it to implode()/strtr(), which call __toString() on each element without the SecurityPolicy being checked.",
+      "fixed_by": "SandboxExtension::ensureToStringAllowed() now returns early when the source is not sandboxed. Otherwise, any \\Traversable is turned into an array with iterator_to_array() and checked with ensureToStringAllowedForArray(). For a non-Stringable Traversable, the checked array is returned in place of the original object, so the filter only ever receives checked contents."
+    },
+    {
+      "check": "src/Extension/SandboxExtension.php, ensureToStringAllowed(): when an object implements both \\Stringable and \\Traversable, only the container's own __toString is checked with checkMethodAllowed(). The elements yielded by getIterator() are never checked.",
+      "bypass": "The template uses a context object that is both Stringable (with __toString allowed, or a class the policy permits) and Traversable, and that yields Stringable objects whose __toString is not allowed. It is passed to `join` or `replace`. The container passes the __toString check. The filter then iterates over it with toArray(), and implode()/strtr() call the disallowed __toString() on each yielded element.",
+      "fixed_by": "In the follow-up hunk of the second patch, the Traversable branch runs after the Stringable check whether or not the object is Stringable. It builds an array from getIterator() and checks every element with ensureToStringAllowedForArray(). It still returns the original object when that object is Stringable, so `{{ obj }}` keeps working."
+    }
+  ]
+}

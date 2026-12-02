@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-9cr9-25q5-8prj",
+  "summary": "The first patch only contained the rules.* handlers. The second patch adds _resolve_cwd_yaml_path and applies it to workflow.show, workflow.validate and deploy.validate. Not fixed by the second patch, so not listed: schema enforcement in the dispatcher (server.py _handle_tools_call) and the other file sinks (audio.transcribe, files.create, ocr_extract).",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai/praisonai/mcp_server/adapters/cli_tools.py, register_cli_tools -> workflow_show: no path containment. The first patch added _resolve_rule_path only to rules.show/create/delete.",
+      "bypass": "An unauthenticated MCP tools/call to praisonai.workflow.show with an absolute file_path such as /etc/passwd, ~/.ssh/id_rsa or ~/.aws/credentials. This works over stdio, or over http-stream where api_key defaults to None. The handler calls open(file_path) and returns the full contents: arbitrary file read.",
+      "fixed_by": "The second patch adds the module-level _resolve_cwd_yaml_path in cli_tools.py. It rejects separators, NUL, a leading dot and non-.yaml/.yml names, and requires the resolved path to stay under Path.cwd(). workflow_show now resolves file_path through it and returns an error on ValueError."
+    },
+    {
+      "check": "src/praisonai/praisonai/mcp_server/adapters/cli_tools.py, register_cli_tools -> workflow_validate: opens the given file_path with no validation.",
+      "bypass": "tools/call praisonai.workflow.validate with any absolute path, e.g. /etc/hosts. yaml.safe_load parse errors are returned to the caller and reveal that the file exists, its path, and content fragments.",
+      "fixed_by": "workflow_validate now calls _resolve_cwd_yaml_path(file_path) before open(), so only bare .yaml/.yml filenames inside the CWD are accepted."
+    },
+    {
+      "check": "src/praisonai/praisonai/mcp_server/adapters/cli_tools.py, register_cli_tools -> deploy_validate: opens the given config_path (default 'deploy.yaml') with no validation.",
+      "bypass": "tools/call praisonai.deploy.validate with config_path set to any host file, e.g. ~/.ssh/known_hosts. YAML error messages leak content and absolute paths.",
+      "fixed_by": "deploy_validate now resolves config_path through _resolve_cwd_yaml_path before open(), which rejects absolute paths, traversal and non-YAML names."
+    }
+  ]
+}

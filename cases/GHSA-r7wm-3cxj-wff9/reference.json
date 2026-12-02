@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-r7wm-3cxj-wff9",
+  "summary": "The first patch checks integer length only when the integer part ends: at a terminator, at '.' or 'e/E', or at EOF. It does not check when the parser runs out of input partway through the integer digits (state MINOR_NUMBER_INTEGER_DIGITS) and returns NOT_AVAILABLE. The second patch adds the check (_setIntLength) at each of those exits. Writing _intLength early is harmless because it is set again when the integer actually ends.",
+  "bypass_reasons": [
+    {
+      "check": "NonBlockingUtf8JsonParserBase._finishNumberIntegralPart: when `_inputPtr >= _inputEnd` it sets MINOR_NUMBER_INTEGER_DIGITS and returns _updateTokenToNA() without calling _setIntLength/validateIntegerLength. This is the path that runs again for every new chunk (_finishToken -> _finishNumberIntegralPart).",
+      "bypass": "Send '{\"v\":1' and then keep feeding chunks of digits only, never a terminator, '.', 'e' or end of input. Each chunk resumes in _finishNumberIntegralPart, grows the buffer through _textBuffer.expandCurrentSegment() and returns NOT_AVAILABLE without a check. The number grows far past maxNumberLength (up to the 20 MiB maxStringLength) and is only rejected when the number finally ends. In the reported test, 50,000 digits were buffered for 6.5 s with the limit set to 1000.",
+      "fixed_by": "The second patch adds `_setIntLength(outPtr + negMod)` in _finishNumberIntegralPart just before the out-of-input `return _updateTokenToNA()`. Now every chunk boundary checks the length so far and throws StreamConstraintsException once it is over the limit."
+    },
+    {
+      "check": "NonBlockingUtf8JsonParserBase._startPositiveNumber(int), _startNegativeNumber() and _startPositiveNumber() (leading '+'): inside the digit loop, when `++_inputPtr >= _inputEnd` the method returns NOT_AVAILABLE in MINOR_NUMBER_INTEGER_DIGITS without checking the length.",
+      "bypass": "The first chunk can be one large run of digits (positive, '-'-prefixed, or '+'-prefixed if leading plus is allowed) with no terminator. It is fully copied into the TextBuffer, growing it past maxNumberLength, and the method returns NOT_AVAILABLE without any check, so the number gets past the limit before any continuation runs.",
+      "fixed_by": "The second patch adds `_setIntLength(outPtr)` in _startPositiveNumber(int) and `_setIntLength(outPtr-1)` in _startNegativeNumber and _startPositiveNumber(), each right before `return _updateTokenToNA()` at the out-of-input exit of the digit loop."
+    }
+  ]
+}

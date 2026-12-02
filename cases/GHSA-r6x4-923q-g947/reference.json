@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-r6x4-923q-g947",
+  "summary": "The first patch only treats the key as a JWK if it starts with ASCII \"{\" after ASCII whitespace is stripped (key_bytes.lstrip().startswith(b\"{\")). But Python's json.loads on bytes detects BOMs and UTF-16/32 encodings, so it would parse more JWK forms than that check lets through. The second patch's first hunk strips a UTF-8 BOM before the \"{\" check. Its second hunk removes the prefix check entirely, calls json.loads directly, and handles RecursionError conservatively. The RecursionError handling is hardening, not a bypass: under the first patch, a deeply nested JWK raises an uncaught RecursionError, so the token is rejected rather than accepted.",
+  "bypass_reasons": [
+    {
+      "check": "jwt/algorithms.py, HMACAlgorithm.prepare_key: JWK detection is gated on key_bytes.lstrip().startswith(b\"{\"), and lstrip() removes only ASCII whitespace.",
+      "bypass": "A raw public RSA JWK key (bytes) that starts with a UTF-8 BOM (\\xef\\xbb\\xbf{\"kty\":\"RSA\",...}) fails the startswith(b\"{\") test, so the kty check is skipped. The JWK bytes are then returned as the HMAC secret. If the verifier allows algorithms=[\"HS256\",\"RS256\"], an attacker can sign an HS256 token with the public JWK bytes and the token verifies. This allows forged claims and impersonation.",
+      "fixed_by": "jwt/algorithms.py, HMACAlgorithm.prepare_key: the first hunk strips a leading UTF-8 BOM (and any whitespace after it) before the \"{\" check. The second hunk removes the byte-prefix gate and always runs json.loads(key_bytes), which handles the BOM itself (utf-8-sig), so a JWK with kty is rejected with InvalidKeyError."
+    },
+    {
+      "check": "jwt/algorithms.py, HMACAlgorithm.prepare_key: the ASCII \"{\" prefix gate assumes UTF-8/ASCII input. json.loads, however, also accepts UTF-16/UTF-32 bytes, with or without a BOM.",
+      "bypass": "A raw JWK key passed as bytes in UTF-16-BE or UTF-32-BE (\\x00{...), with a UTF-16/32 BOM (\\xff\\xfe{\\x00...), or in UTF-16-LE with leading whitespace (\" \\x00{\\x00\") does not start with ASCII \"{\" after lstrip(). The kty check is skipped, so the public JWK bytes are accepted as the HS256 secret on a verifier that allows mixed algorithm families. This is the same token-forgery path.",
+      "fixed_by": "jwt/algorithms.py, HMACAlgorithm.prepare_key (second hunk): the startswith gate is dropped and json.loads(key_bytes) runs on every key. json.loads detects the encoding and parses any UTF-8/16/32 form, so a dict containing kty is rejected. In the RecursionError fallback, the key is decoded with json.detect_encoding before the \"{\" check, which is also encoding-aware."
+    }
+  ]
+}

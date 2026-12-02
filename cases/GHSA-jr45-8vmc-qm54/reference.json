@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-jr45-8vmc-qm54",
+  "summary": "The first patch only trims field names after parsing. It never trims whitespace before or after the '=' in parseCacheControlHeader. As a result, a qualified no-cache/private directive is either dropped or stored with literal quotes. The response is then cached in shared mode even though the request carried Authorization.",
+  "bypass_reasons": [
+    {
+      "check": "lib/util/cache.js, parseCacheControlHeader: the key is built with directive.substring(0, keyValueDelimiter).trimStart(), so trailing whitespace before '=' stays in the key",
+      "bypass": "Upstream sends e.g. `public, max-age=60, no-cache =\"authorization\"` (or `private =\"authorization\"`). The key becomes 'no-cache ' / 'private ', which matches no switch case and is dropped as an unknown directive. canCacheResponse sees public/max-age and no qualified no-cache/private containing 'authorization', so the authenticated response is stored in the shared cache and later served to other callers, including unauthenticated ones.",
+      "fixed_by": "lib/util/cache.js parseCacheControlHeader now uses key = trimOWS(rawKey), stripping space/tab on both sides, so the 'private'/'no-cache' case is reached. getMalformedRestrictiveDirectiveName also maps keys like 'no-cache<non-token>' to the unqualified restrictive directive (true)."
+    },
+    {
+      "check": "lib/util/cache.js, parseCacheControlHeader: the value after '=' is not trimmed before checking value[0] === '\"', so a quoted list preceded by whitespace goes to the unquoted branch, where value.trim() keeps the quote characters",
+      "bypass": "Upstream sends e.g. `public, max-age=60, no-cache= \"authorization\"` (or `private= \"authorization\"`). value[0] is a space, so the parser treats it as an unquoted field name and stores '\"authorization\"' with literal quotes. canCacheResponse's includes('authorization') check fails, so the response to the authenticated request is cached and served cross-user.",
+      "fixed_by": "lib/util/cache.js parseCacheControlHeader now sets value = trimOWSStart(rawValue), so the quoted-list branch is taken and the quotes are stripped via findUnescapedQuote. Each field name must also pass isValidHTTPToken; otherwise the directive becomes unqualified (output[key] = true), which blocks caching."
+    }
+  ]
+}

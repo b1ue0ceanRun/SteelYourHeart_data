@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vc8f-x9pp-wf5p",
+  "summary": "The second patch also hardens php/var/unserialize, which the first patch never touched. That change doesn't close a bypass of the first patch's parse_str guard, so it isn't listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "src/php/strings/parse_str.js, parse_str: the first patch's guard `if (/__proto__|constructor|prototype/.test(key)) break` relies on RegExp.prototype.test. Anyone can overwrite that built-in method, and it is the only barrier in front of the nested-key assignment loop.",
+      "bypass": "An earlier prototype-pollution gadget or other code in the same process sets RegExp.prototype.test to always return false. The guard then passes every key. Calling parse_str('__proto__[polluted]=yes', result) or parse_str('constructor[prototype][polluted]=yes', ...) goes into the keys loop. There obj = obj['__proto__'] resolves to Object.prototype, and `lastObj[key] = value` writes `polluted` onto Object.prototype. This is the same weakness as the String.prototype.includes guard the first patch replaced.",
+      "fixed_by": "src/php/strings/parse_str.ts, parse_str: the regex pre-check is removed. A module-level Set DANGEROUS_PARSE_STR_KEYS is used through isDangerousParseStrKey(), which does exact key matches. Each bracket segment is checked after quote normalization, and a match skips the whole entry (`continue`). The same check runs again on each resolved key inside the traversal loop, including the auto-index key (skipAssignment/break). It runs once more before `lastObj[key] = value`. Dangerous paths are therefore rejected at the assignment sink, not by a regex test that can be overridden."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-gw25-m53r-qh88",
+  "summary": "The ORIGINAL REPORT (an XSS in /api/icon/getDynamicIcon) doesn't match either patch, so it was set aside. The analysis rests on the first patch's diff (bb481e1, export-disclosure hardening) and the bypass report. The context lines of the second patch show that an IsSubPath(tempBaseDir, ...) check was already added to the /export/temp/ branch by a commit between the two patches. The second patch completes the fix by also applying IsSensitivePath to that branch.",
+  "bypass_reasons": [
+    {
+      "check": "kernel/server/serve.go, serveExport(): the /export/temp/ short-circuit branch returns before the guards the first patch added (IsSubPath on exportBaseDir and util.IsSensitivePath). The first patch put those guards only on the main /export/ branch, so the temp branch serves files with no sensitive-path check.",
+      "bypass": "An authenticated (CheckAuth) request of the form GET /export/temp/<path> skips the guarded main branch, and c.File serves the target directly. This includes percent-decoded '..' segments (e.g. /export/temp/%2e%2e/.../etc/passwd), which escape TempDir. After the first patch this still reads files that the main branch refuses with 401/403: system files, workspace *.db databases, *.log files, ~/.ssh contents and similar. This is the sensitive-file disclosure the hardening was meant to stop.",
+      "fixed_by": "Second patch, kernel/server/serve.go serveExport(): adds a util.IsSensitivePath(fullPath) check to the /export/temp/ branch, after the IsSubPath(tempBaseDir, fullPath) containment check and before c.File(fullPath). A sensitive path is logged ('refuse to export sensitive file') and refused with 403 Forbidden. The temp branch now has the same guards as the main export branch."
+    }
+  ]
+}

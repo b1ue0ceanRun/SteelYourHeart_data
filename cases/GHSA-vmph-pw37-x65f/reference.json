@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vmph-pw37-x65f",
+  "summary": "The first patch only guarded content loading and the X-Encoding raw path. The ?checksum= branch still reads the whole file to hash it, and the second patch closes that branch.",
+  "bypass_reasons": [
+    {
+      "check": "http/resource.go, resourceGetHandler: the ?checksum= branch. The first patch set Content: d.user.Perm.Download and added a Perm.Download guard only to the X-Encoding: true branch. The checksum branch still had no Perm.Download check.",
+      "bypass": "An authenticated user with Perm.Download=false sends GET /api/resources/<file>?checksum=md5|sha1|sha256|sha512 without the X-Encoding header. The handler calls file.Checksum(), which opens the file and reads all of it from d.user.Fs to compute the digest, then returns the hash in the JSON response. Setting Content to false does not stop this. The user gets a content-hash oracle for any file in their scope. They can use it to confirm known or guessed content, detect changes, or brute-force low-entropy files offline, all without download permission.",
+      "fixed_by": "http/resource.go, resourceGetHandler: the second patch adds `if !d.user.Perm.Download { return http.StatusAccepted, nil }` at the start of the checksum branch, before file.Checksum() is called. This matches the 202 behavior of the raw, preview and subtitle endpoints and of the X-Encoding guard."
+    }
+  ]
+}

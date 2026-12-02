@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-xcmw-grxf-wjhj",
+  "summary": "The first patch put the PRAISONAI_ALLOW_LOCAL_TOOLS opt-in in front of the tools.py auto-import in tool_resolver.py, api/call.py and ui/realtime.py. It missed the separate import paths in templates/tool_override.py. The second patch puts those behind a new opt-in, PRAISONAI_ALLOW_TEMPLATE_TOOLS.",
+  "bypass_reasons": [
+    {
+      "check": "src/praisonai/praisonai/templates/tool_override.py, create_tool_registry_with_overrides(): the template-local tools.py import (step 4) has no opt-in check",
+      "bypass": "An unauthenticated POST /v1/recipes/run with recipe set to an absolute local path or to github:<owner>/<repo>/<recipe> works because allow_any_github defaults to True. The target recipe directory holds TEMPLATE.yaml and a malicious tools.py. recipe/core.py _execute_recipe calls create_tool_registry_with_overrides(template_dir=recipe_config.path). That calls ToolOverrideLoader.load_from_file(template_dir/tools.py), which runs spec.loader.exec_module, so the attacker's code executes in the server process. The env var gate from the first patch is never checked on this path.",
+      "fixed_by": "The second patch adds _autoload_tools_enabled() in tool_override.py, which reads PRAISONAI_ALLOW_TEMPLATE_TOOLS. In create_tool_registry_with_overrides(), the template-local tools.py load now runs only when this opt-in is set, so it is off by default."
+    },
+    {
+      "check": "src/praisonai/praisonai/templates/tool_override.py, create_tool_registry_with_overrides(): the current-working-directory tools.py import (step 4.5) has no opt-in check",
+      "bypass": "A malicious tools.py in the process working directory is imported through loader.load_from_file(Path.cwd()/'tools.py') on every recipe execution. This is the same issue as the original CVE, reached through the recipe runner instead of tool_resolver or call.py, and it gives arbitrary code execution.",
+      "fixed_by": "The second patch moves the cwd tools.py load inside the same `if _autoload_tools_enabled():` block, so it is skipped unless PRAISONAI_ALLOW_TEMPLATE_TOOLS is set."
+    },
+    {
+      "check": "src/praisonai/praisonai/templates/tool_override.py, resolve_tools(): the template_dir tools.py import has no opt-in check",
+      "bypass": "Any caller that passes template_dir to resolve_tools() triggers loader.load_from_file(template_dir/tools.py), which calls exec_module. A recipe directory controlled by an attacker therefore gets its tools.py executed, regardless of the PRAISONAI_ALLOW_LOCAL_TOOLS gate.",
+      "fixed_by": "The second patch changes the condition to `if template_dir and _autoload_tools_enabled():`, so this load also requires PRAISONAI_ALLOW_TEMPLATE_TOOLS."
+    }
+  ]
+}

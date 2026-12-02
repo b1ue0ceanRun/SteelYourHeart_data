@@ -1,0 +1,52 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/backend/open_webui/routers/terminals.py b/backend/open_webui/routers/terminals.py
+--- a/backend/open_webui/routers/terminals.py
++++ b/backend/open_webui/routers/terminals.py
+@@ -35,7 +35,14 @@ def _sanitize_proxy_path(path: str) -> str | None:
+     Trailing slashes are preserved — many upstream frameworks treat
+     ``/path`` and ``/path/`` differently.
+     """
+-    decoded = unquote(path)
++    # Decode until stable: a single unquote pass leaves %252e%252e as %2e%2e,
++    # which the upstream then re-decodes into '..', bypassing the check below.
++    decoded = path
++    for _ in range(8):
++        once = unquote(decoded)
++        if once == decoded:
++            break
++        decoded = once
+     had_trailing_slash = decoded.endswith('/')
+     normalized = posixpath.normpath(decoded)
+     # Remove any leading slashes that would reset the base
+
+===== backend/open_webui/routers/terminals.py:31-59 =====
+def _sanitize_proxy_path(path: str) -> str | None:
+    """Sanitize a proxy path to prevent directory traversal / SSRF.
+
+    Returns the cleaned path, or None if the path is invalid.
+    Trailing slashes are preserved — many upstream frameworks treat
+    ``/path`` and ``/path/`` differently.
+    """
+    # Decode until stable: a single unquote pass leaves %252e%252e as %2e%2e,
+    # which the upstream then re-decodes into '..', bypassing the check below.
+    decoded = path
+    for _ in range(8):
+        once = unquote(decoded)
+        if once == decoded:
+            break
+        decoded = once
+    had_trailing_slash = decoded.endswith('/')
+    normalized = posixpath.normpath(decoded)
+    # Remove any leading slashes that would reset the base
+    cleaned = normalized.lstrip('/')
+    # Reject if normpath resolved to parent traversal or current-dir only
+    if cleaned.startswith('..') or cleaned == '.':
+        return None
+    # Restore trailing slash if the original path had one
+    if had_trailing_slash and cleaned and not cleaned.endswith('/'):
+        cleaned += '/'
+    return cleaned
+
+
+@router.get('/')

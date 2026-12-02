@@ -1,0 +1,1303 @@
+The following is a fix for a header injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable header injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/pkg/config/dynamic/middlewares.go b/pkg/config/dynamic/middlewares.go
+--- a/pkg/config/dynamic/middlewares.go
++++ b/pkg/config/dynamic/middlewares.go
+@@ -207,7 +207,7 @@ type ForwardAuth struct {
+ 	// TLS defines the configuration used to secure the connection to the authentication server.
+ 	TLS *types.ClientTLS `json:"tls,omitempty" toml:"tls,omitempty" yaml:"tls,omitempty" export:"true"`
+ 	// TrustForwardHeader defines whether to trust (ie: forward) all X-Forwarded-* headers.
+-	TrustForwardHeader bool `json:"trustForwardHeader,omitempty" toml:"trustForwardHeader,omitempty" yaml:"trustForwardHeader,omitempty" export:"true"`
++	TrustForwardHeader *bool `json:"trustForwardHeader,omitempty" toml:"trustForwardHeader,omitempty" yaml:"trustForwardHeader,omitempty" export:"true"`
+ 	// AuthResponseHeaders defines the list of headers to copy from the authentication server response and set on forwarded request, replacing any existing conflicting headers.
+ 	AuthResponseHeaders []string `json:"authResponseHeaders,omitempty" toml:"authResponseHeaders,omitempty" yaml:"authResponseHeaders,omitempty" export:"true"`
+ 	// AuthResponseHeadersRegex defines the regex to match headers to copy from the authentication server response and set on forwarded request, after stripping all headers that match the regex.
+diff --git a/pkg/config/dynamic/zz_generated.deepcopy.go b/pkg/config/dynamic/zz_generated.deepcopy.go
+--- a/pkg/config/dynamic/zz_generated.deepcopy.go
++++ b/pkg/config/dynamic/zz_generated.deepcopy.go
+@@ -314,6 +314,11 @@ func (in *ForwardAuth) DeepCopyInto(out *ForwardAuth) {
+ 		*out = new(types.ClientTLS)
+ 		**out = **in
+ 	}
++	if in.TrustForwardHeader != nil {
++		in, out := &in.TrustForwardHeader, &out.TrustForwardHeader
++		*out = new(bool)
++		**out = **in
++	}
+ 	if in.AuthResponseHeaders != nil {
+ 		in, out := &in.AuthResponseHeaders, &out.AuthResponseHeaders
+ 		*out = make([]string, len(*in))
+diff --git a/pkg/middlewares/accesslog/logger.go b/pkg/middlewares/accesslog/logger.go
+--- a/pkg/middlewares/accesslog/logger.go
++++ b/pkg/middlewares/accesslog/logger.go
+@@ -397,8 +397,8 @@ func (h *Handler) keepAccessLog(statusCode, retryAttempts int, duration time.Dur
+ 	return false
+ }
+ 
+-var requestCounter uint64 // Request ID
++var requestCounter atomic.Uint64 // Request ID
+ 
+ func nextRequestCount() uint64 {
+-	return atomic.AddUint64(&requestCounter, 1)
++	return requestCounter.Add(1)
+ }
+diff --git a/pkg/middlewares/auth/forward.go b/pkg/middlewares/auth/forward.go
+--- a/pkg/middlewares/auth/forward.go
++++ b/pkg/middlewares/auth/forward.go
+@@ -5,9 +5,11 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"maps"
+ 	"net"
+ 	"net/http"
+ 	"regexp"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -15,16 +17,15 @@
+ 	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+ 	"github.com/traefik/traefik/v2/pkg/log"
+ 	"github.com/traefik/traefik/v2/pkg/middlewares"
++	"github.com/traefik/traefik/v2/pkg/middlewares/forwardedheaders"
+ 	"github.com/traefik/traefik/v2/pkg/tracing"
+ 	"github.com/vulcand/oxy/v2/forward"
+ 	"github.com/vulcand/oxy/v2/utils"
+ )
+ 
+-const (
+-	xForwardedURI     = "X-Forwarded-Uri"
+-	xForwardedMethod  = "X-Forwarded-Method"
+-	forwardedTypeName = "ForwardedAuthType"
+-)
++const forwardedTypeName = "ForwardedAuthType"
++
++var errResponseBodyTooLarge = errors.New("response body too large")
+ 
+ // hopHeaders Hop-by-hop headers to be removed in the authentication request.
+ // http://www.w3.org/Protocols/rfc2616/rfc2616-sec13.html
+@@ -45,7 +46,7 @@ type forwardAuth struct {
+ 	next                     http.Handler
+ 	name                     string
+ 	client                   http.Client
+-	trustForwardHeader       bool
++	trustForwardHeader       *bool
+ 	authRequestHeaders       []string
+ 	maxResponseBodySize      int64
+ }
+@@ -98,6 +99,12 @@ func NewForward(ctx context.Context, next http.Handler, config dynamic.ForwardAu
+ 		fa.authResponseHeadersRegex = re
+ 	}
+ 
++	if config.TrustForwardHeader == nil {
++		logger.Warn("TrustForwardHeader is not set: this creates an inconsistent security behavior where some X-Forwarded headers (e.g. X-Forwarded-For, X-Forwarded-Proto) are removed but others (e.g. X-Forwarded-Prefix) are forwarded untouched. Set it to false to remove all X-Forwarded headers, or true to trust them all.")
++	} else if *config.TrustForwardHeader && len(fa.authRequestHeaders) > 0 {
++		fa.authRequestHeaders = append(fa.authRequestHeaders, slices.Collect(maps.Keys(forwardedheaders.XHeadersSet))...)
++	}
++
+ 	return fa, nil
+ }
+ 
+@@ -122,7 +129,11 @@ func (fa *forwardAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+ 	// forwardReq.
+ 	tracing.InjectRequestHeaders(req)
+ 
+-	writeHeader(req, forwardReq, fa.trustForwardHeader, fa.authRequestHeaders)
++	if fa.trustForwardHeader != nil {
++		writeHeader(req, forwardReq, *fa.trustForwardHeader, fa.authRequestHeaders)
++	} else {
++		oldWriteHeader(req, forwardReq, fa.authRequestHeaders)
++	}
+ 
+ 	forwardResponse, forwardErr := fa.client.Do(forwardReq)
+ 	if forwardErr != nil {
+@@ -209,8 +220,6 @@ func (fa *forwardAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+ 	fa.next.ServeHTTP(rw, req)
+ }
+ 
+-var errResponseBodyTooLarge = errors.New("response body too large")
+-
+ func (fa *forwardAuth) readResponseBodyBytes(res *http.Response) ([]byte, error) {
+ 	if fa.maxResponseBodySize < 0 {
+ 		return io.ReadAll(res.Body)
+@@ -236,62 +245,68 @@ func writeHeader(req, forwardReq *http.Request, trustForwardHeader bool, allowed
+ 	RemoveConnectionHeaders(forwardReq)
+ 	utils.RemoveHeaders(forwardReq.Header, hopHeaders...)
+ 
++	if !trustForwardHeader {
++		forwardedheaders.DeleteXForwardedHeaders(forwardReq.Header)
++	}
++
+ 	forwardReq.Header = filterForwardRequestHeaders(forwardReq.Header, allowedHeaders)
+ 
+ 	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+-		if trustForwardHeader {
+-			if prior, ok := req.Header[forward.XForwardedFor]; ok {
+-				clientIP = strings.Join(prior, ", ") + ", " + clientIP
+-			}
++		if prior, ok := forwardReq.Header[forwardedheaders.XForwardedFor]; ok {
++			clientIP = strings.Join(prior, ", ") + ", " + clientIP
+ 		}
+-		forwardReq.Header.Set(forward.XForwardedFor, clientIP)
++		forwardReq.Header.Set(forwardedheaders.XForwardedFor, clientIP)
+ 	}
+ 
+-	xMethod := req.Header.Get(xForwardedMethod)
+-	switch {
+-	case xMethod != "" && trustForwardHeader:
+-		forwardReq.Header.Set(xForwardedMethod, xMethod)
+-	case req.Method != "":
+-		forwardReq.Header.Set(xForwardedMethod, req.Method)
+-	default:
+-		forwardReq.Header.Del(xForwardedMethod)
++	if _, ok := forwardReq.Header[forwardedheaders.XForwardedMethod]; !ok {
++		forwardReq.Header.Set(forwardedheaders.XForwardedMethod, req.Method)
+ 	}
+ 
+-	xfp := req.Header.Get(forward.XForwardedProto)
+-	switch {
+-	case xfp != "" && trustForwardHeader:
+-		forwardReq.Header.Set(forward.XForwardedProto, xfp)
+-	case req.TLS != nil:
+-		forwardReq.Header.Set(forward.XForwardedProto, "https")
+-	default:
+-		forwardReq.Header.Set(forward.XForwardedProto, "http")
++	if _, ok := forwardReq.Header[forwardedheaders.XForwardedProto]; !ok {
++		forwardReq.Header.Set(forwardedheaders.XForwardedProto, "http")
++		if req.TLS != nil {
++			forwardReq.Header.Set(forwardedheaders.XForwardedProto, "https")
++		}
+ 	}
+ 
+-	if xfp := req.Header.Get(forward.XForwardedPort); xfp != "" && trustForwardHeader {
+-		forwardReq.Header.Set(forward.XForwardedPort, xfp)
++	if _, ok := forwardReq.Header[forwardedheaders.XForwardedPort]; !ok {
++		forwardReq.Header.Set(forwardedheaders.XForwardedPort, forwardedPort(req))
+ 	}
+ 
+-	xfh := req.Header.Get(forward.XForwardedHost)
+-	switch {
+-	case xfh != "" && trustForwardHeader:
+-		forwardReq.Header.Set(forward.XForwardedHost, xfh)
+-	case req.Host != "":
+-		forwardReq.Header.Set(forward.XForwardedHost, req.Host)
+-	default:
+-		forwardReq.Header.Del(forward.XForwardedHost)
++	if _, ok := forwardReq.Header[forwardedheaders.XForwardedHost]; !ok {
++		forwardReq.Header.Set(forwardedheaders.XForwardedHost, req.Host)
+ 	}
+ 
+-	xfURI := req.Header.Get(xForwardedURI)
+-	switch {
+-	case xfURI != "" && trustForwardHeader:
+-		forwardReq.Header.Set(xForwardedURI, xfURI)
+-	case req.URL.RequestURI() != "":
+-		forwardReq.Header.Set(xForwardedURI, req.URL.RequestURI())
+-	default:
+-		forwardReq.Header.Del(xForwardedURI)
++	if _, ok := forwardReq.Header[forwardedheaders.XForwardedURI]; !ok {
++		forwardReq.Header.Set(forwardedheaders.XForwardedURI, req.URL.RequestURI())
+ 	}
+ }
+ 
++// oldWriteHeader is the legacy implementation of writeHeader, which is used when TrustForwardHeader is not set (old false behavior).
++// It is kept to avoid breaking existing configurations that rely on the previous behavior.
++func oldWriteHeader(req, forwardReq *http.Request, allowedHeaders []string) {
++	utils.CopyHeaders(forwardReq.Header, req.Header)
++
++	RemoveConnectionHeaders(forwardReq)
++	utils.RemoveHeaders(forwardReq.Header, hopHeaders...)
++
++	forwardReq.Header = filterForwardRequestHeaders(forwardReq.Header, allowedHeaders)
++
++	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
++		forwardReq.Header.Set(forwardedheaders.XForwardedFor, clientIP)
++	}
++
++	proto := "http"
++	if req.TLS != nil {
++		proto = "https"
++	}
++	forwardReq.Header.Set(forwardedheaders.XForwardedProto, proto)
++
++	forwardReq.Header.Set(forwardedheaders.XForwardedMethod, req.Method)
++	forwardReq.Header.Set(forwardedheaders.XForwardedHost, req.Host)
++	forwardReq.Header.Set(forwardedheaders.XForwardedURI, req.URL.RequestURI())
++}
++
+ func filterForwardRequestHeaders(forwardRequestHeaders http.Header, allowedHeaders []string) http.Header {
+ 	if len(allowedHeaders) == 0 {
+ 		return forwardRequestHeaders
+@@ -299,11 +314,30 @@ func filterForwardRequestHeaders(forwardRequestHeaders http.Header, allowedHeade
+ 
+ 	filteredHeaders := http.Header{}
+ 	for _, headerName := range allowedHeaders {
+-		values := forwardRequestHeaders.Values(headerName)
+-		if len(values) > 0 {
+-			filteredHeaders[http.CanonicalHeaderKey(headerName)] = append([]string(nil), values...)
++		if values := forwardRequestHeaders.Values(headerName); len(values) > 0 {
++			filteredHeaders[http.CanonicalHeaderKey(headerName)] = values
+ 		}
+ 	}
+ 
+ 	return filteredHeaders
+ }
++
++func forwardedPort(req *http.Request) string {
++	if req == nil {
++		return ""
++	}
++
++	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
++		return port
++	}
++
++	if req.Header.Get(forwardedheaders.XForwardedProto) == "https" || req.Header.Get(forwardedheaders.XForwardedProto) == "wss" {
++		return "443"
++	}
++
++	if req.TLS != nil {
++		return "443"
++	}
++
++	return "80"
++}
+diff --git a/pkg/middlewares/forwardedheaders/forwarded_header.go b/pkg/middlewares/forwardedheaders/forwarded_header.go
+--- a/pkg/middlewares/forwardedheaders/forwarded_header.go
++++ b/pkg/middlewares/forwardedheaders/forwarded_header.go
+@@ -13,14 +13,14 @@
+ )
+ 
+ const (
+-	xForwardedProto             = "X-Forwarded-Proto"
+-	xForwardedFor               = "X-Forwarded-For"
+-	xForwardedHost              = "X-Forwarded-Host"
+-	xForwardedPort              = "X-Forwarded-Port"
++	XForwardedProto             = "X-Forwarded-Proto"
++	XForwardedFor               = "X-Forwarded-For"
++	XForwardedHost              = "X-Forwarded-Host"
++	XForwardedPort              = "X-Forwarded-Port"
+ 	xForwardedServer            = "X-Forwarded-Server"
+-	xForwardedURI               = "X-Forwarded-Uri"
+-	xForwardedMethod            = "X-Forwarded-Method"
+-	xForwardedPrefix            = "X-Forwarded-Prefix"
++	XForwardedURI               = "X-Forwarded-Uri"
++	XForwardedMethod            = "X-Forwarded-Method"
++	XForwardedPrefix            = "X-Forwarded-Prefix"
+ 	xForwardedTLSClientCert     = "X-Forwarded-Tls-Client-Cert"
+ 	xForwardedTLSClientCertInfo = "X-Forwarded-Tls-Client-Cert-Info"
+ 	xRealIP                     = "X-Real-Ip"
+@@ -28,18 +28,18 @@
+ 	upgrade                     = "Upgrade"
+ )
+ 
+-// xHeadersSet contains the canonical X-headers managed by Traefik. Used by
++// XHeadersSet contains the canonical X-headers managed by Traefik. Used by
+ // isManagedXHeader to detect both the canonical form and underscore variants
+ // that Go's HTTP server preserves (e.g. X_Forwarded_Proto).
+-var xHeadersSet = map[string]struct{}{
+-	xForwardedProto:             {},
+-	xForwardedFor:               {},
+-	xForwardedHost:              {},
+-	xForwardedPort:              {},
++var XHeadersSet = map[string]struct{}{
++	XForwardedProto:             {},
++	XForwardedFor:               {},
++	XForwardedHost:              {},
++	XForwardedPort:              {},
+ 	xForwardedServer:            {},
+-	xForwardedURI:               {},
+-	xForwardedMethod:            {},
+-	xForwardedPrefix:            {},
++	XForwardedURI:               {},
++	XForwardedMethod:            {},
++	XForwardedPrefix:            {},
+ 	xForwardedTLSClientCert:     {},
+ 	xForwardedTLSClientCertInfo: {},
+ 	xRealIP:                     {},
+@@ -53,14 +53,14 @@ func isManagedXHeader(key string) bool {
+ 	if len(key) == 0 || key[0] != 'X' {
+ 		return false
+ 	}
+-	if _, ok := xHeadersSet[key]; ok {
++	if _, ok := XHeadersSet[key]; ok {
+ 		return true
+ 	}
+ 	if strings.IndexByte(key, '_') < 0 {
+ 		return false
+ 	}
+ 	canonical := http.CanonicalHeaderKey(strings.ReplaceAll(key, "_", "-"))
+-	_, ok := xHeadersSet[canonical]
++	_, ok := XHeadersSet[canonical]
+ 	return ok
+ }
+ 
+@@ -108,65 +108,10 @@ func NewXForwarded(insecure bool, trustedIPs []string, connectionHeaders []strin
+ 	}, nil
+ }
+ 
+-// removeIPv6Zone removes the zone if the given IP is an ipv6 address and it has {zone} information in it,
+-// like "[fe80::d806:a55d:eb1b:49cc%vEthernet (vmxnet3 Ethernet Adapter - Virtual Switch)]:64692".
+-func removeIPv6Zone(clientIP string) string {
+-	if before, _, found := strings.Cut(clientIP, "%"); found {
+-		return before
+-	}
+-	return clientIP
+-}
+-
+-// isWebsocketRequest returns whether the specified HTTP request is a websocket handshake request.
+-func isWebsocketRequest(req *http.Request) bool {
+-	containsHeader := func(name, value string) bool {
+-		h := unsafeHeader(req.Header).Get(name)
+-		for {
+-			before, after, found := strings.Cut(h, ",")
+-			if strings.EqualFold(value, strings.TrimSpace(before)) {
+-				return true
+-			}
+-			if !found {
+-				return false
+-			}
+-			h = after
+-		}
+-	}
+-
+-	return containsHeader(connection, "upgrade") && containsHeader(upgrade, "websocket")
+-}
+-
+-func forwardedPort(req *http.Request) string {
+-	if req == nil {
+-		return ""
+-	}
+-
+-	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
+-		return port
+-	}
+-
+-	if unsafeHeader(req.Header).Get(xForwardedProto) == "https" || unsafeHeader(req.Header).Get(xForwardedProto) == "wss" {
+-		return "443"
+-	}
+-
+-	if req.TLS != nil {
+-		return "443"
+-	}
+-
+-	return "80"
+-}
+-
+ // ServeHTTP implements http.Handler.
+ func (x *XForwarded) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if !x.insecure && !x.isTrustedIP(r.RemoteAddr) {
+-		// Strip X-Forwarded headers and their underscore variants
+-		// (e.g. X_Forwarded_Proto), which Go's HTTP server preserves
+-		// alongside the canonical dash form.
+-		for key := range r.Header {
+-			if isManagedXHeader(key) {
+-				delete(r.Header, key)
+-			}
+-		}
++		DeleteXForwardedHeaders(r.Header)
+ 	}
+ 
+ 	x.rewrite(r)
+@@ -192,38 +137,38 @@ func (x *XForwarded) rewrite(outreq *http.Request) {
+ 		}
+ 	}
+ 
+-	xfProto := unsafeHeader(outreq.Header).Get(xForwardedProto)
++	xfProto := unsafeHeader(outreq.Header).Get(XForwardedProto)
+ 	if xfProto == "" {
+ 		// TODO: is this expected to set the X-Forwarded-Proto header value to
+ 		// ws(s) as the underlying request used to upgrade the connection is
+ 		// made over HTTP(S)?
+ 		if isWebsocketRequest(outreq) {
+ 			if outreq.TLS != nil {
+-				unsafeHeader(outreq.Header).Set(xForwardedProto, "wss")
++				unsafeHeader(outreq.Header).Set(XForwardedProto, "wss")
+ 			} else {
+-				unsafeHeader(outreq.Header).Set(xForwardedProto, "ws")
++				unsafeHeader(outreq.Header).Set(XForwardedProto, "ws")
+ 			}
+ 		} else {
+ 			if outreq.TLS != nil {
+-				unsafeHeader(outreq.Header).Set(xForwardedProto, "https")
++				unsafeHeader(outreq.Header).Set(XForwardedProto, "https")
+ 			} else {
+-				unsafeHeader(outreq.Header).Set(xForwardedProto, "http")
++				unsafeHeader(outreq.Header).Set(XForwardedProto, "http")
+ 			}
+ 		}
+ 	}
+ 
+-	if xfPort := unsafeHeader(outreq.Header).Get(xForwardedPort); xfPort == "" {
+-		unsafeHeader(outreq.Header).Set(xForwardedPort, forwardedPort(outreq))
++	if xfPort := unsafeHeader(outreq.Header).Get(XForwardedPort); xfPort == "" {
++		unsafeHeader(outreq.Header).Set(XForwardedPort, forwardedPort(outreq))
+ 	}
+ 
+-	if xfHost := unsafeHeader(outreq.Header).Get(xForwardedHost); xfHost == "" && outreq.Host != "" {
+-		unsafeHeader(outreq.Header).Set(xForwardedHost, outreq.Host)
++	if xfHost := unsafeHeader(outreq.Header).Get(XForwardedHost); xfHost == "" && outreq.Host != "" {
++		unsafeHeader(outreq.Header).Set(XForwardedHost, outreq.Host)
+ 	}
+ 
+ 	// Per https://www.rfc-editor.org/rfc/rfc2616#section-4.2, the Forwarded IPs list is in
+ 	// the same order as the values in the X-Forwarded-For header(s).
+-	if xffs := unsafeHeader(outreq.Header).Values(xForwardedFor); len(xffs) > 0 {
+-		unsafeHeader(outreq.Header).Set(xForwardedFor, strings.Join(xffs, ", "))
++	if xffs := unsafeHeader(outreq.Header).Values(XForwardedFor); len(xffs) > 0 {
++		unsafeHeader(outreq.Header).Set(XForwardedFor, strings.Join(xffs, ", "))
+ 	}
+ 
+ 	if x.hostname != "" {
+@@ -274,6 +219,65 @@ func (x *XForwarded) removeConnectionHeaders(req *http.Request) {
+ 	unsafeHeader(req.Header).Del(connection)
+ }
+ 
++// DeleteXForwardedHeaders Strip X-Forwarded headers and their underscore variants
++// (e.g. X_Forwarded_Proto), which Go's HTTP server preserves
++// alongside the canonical dash form.
++func DeleteXForwardedHeaders(headers http.Header) {
++	for key := range headers {
++		if isManagedXHeader(key) {
++			delete(headers, key)
++		}
++	}
++}
++
++// removeIPv6Zone removes the zone if the given IP is an ipv6 address and it has {zone} information in it,
++// like "[fe80::d806:a55d:eb1b:49cc%vEthernet (vmxnet3 Ethernet Adapter - Virtual Switch)]:64692".
++func removeIPv6Zone(clientIP string) string {
++	if before, _, found := strings.Cut(clientIP, "%"); found {
++		return before
++	}
++	return clientIP
++}
++
++// isWebsocketRequest returns whether the specified HTTP request is a websocket handshake request.
++func isWebsocketRequest(req *http.Request) bool {
++	containsHeader := func(name, value string) bool {
++		h := unsafeHeader(req.Header).Get(name)
++		for {
++			before, after, found := strings.Cut(h, ",")
++			if strings.EqualFold(value, strings.TrimSpace(before)) {
++				return true
++			}
++			if !found {
++				return false
++			}
++			h = after
++		}
++	}
++
++	return containsHeader(connection, "upgrade") && containsHeader(upgrade, "websocket")
++}
++
++func forwardedPort(req *http.Request) string {
++	if req == nil {
++		return ""
++	}
++
++	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
++		return port
++	}
++
++	if unsafeHeader(req.Header).Get(XForwardedProto) == "https" || unsafeHeader(req.Header).Get(XForwardedProto) == "wss" {
++		return "443"
++	}
++
++	if req.TLS != nil {
++		return "443"
++	}
++
++	return "80"
++}
++
+ // unsafeHeader allows to manage Header values.
+ // Must be used only when the header name is already a canonical key.
+ type unsafeHeader map[string][]string
+diff --git a/pkg/provider/kubernetes/crd/traefikio/v1alpha1/middleware.go b/pkg/provider/kubernetes/crd/traefikio/v1alpha1/middleware.go
+--- a/pkg/provider/kubernetes/crd/traefikio/v1alpha1/middleware.go
++++ b/pkg/provider/kubernetes/crd/traefikio/v1alpha1/middleware.go
+@@ -144,7 +144,7 @@ type ForwardAuth struct {
+ 	// Address defines the authentication server address.
+ 	Address string `json:"address,omitempty"`
+ 	// TrustForwardHeader defines whether to trust (ie: forward) all X-Forwarded-* headers.
+-	TrustForwardHeader bool `json:"trustForwardHeader,omitempty"`
++	TrustForwardHeader *bool `json:"trustForwardHeader,omitempty"`
+ 	// AuthResponseHeaders defines the list of headers to copy from the authentication server response and set on forwarded request, replacing any existing conflicting headers.
+ 	AuthResponseHeaders []string `json:"authResponseHeaders,omitempty"`
+ 	// AuthResponseHeadersRegex defines the regex to match headers to copy from the authentication server response and set on forwarded request, after stripping all headers that match the regex.
+diff --git a/pkg/provider/kubernetes/crd/traefikio/v1alpha1/zz_generated.deepcopy.go b/pkg/provider/kubernetes/crd/traefikio/v1alpha1/zz_generated.deepcopy.go
+--- a/pkg/provider/kubernetes/crd/traefikio/v1alpha1/zz_generated.deepcopy.go
++++ b/pkg/provider/kubernetes/crd/traefikio/v1alpha1/zz_generated.deepcopy.go
+@@ -200,6 +200,11 @@ func (in *ErrorPage) DeepCopy() *ErrorPage {
+ // DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
+ func (in *ForwardAuth) DeepCopyInto(out *ForwardAuth) {
+ 	*out = *in
++	if in.TrustForwardHeader != nil {
++		in, out := &in.TrustForwardHeader, &out.TrustForwardHeader
++		*out = new(bool)
++		**out = **in
++	}
+ 	if in.AuthResponseHeaders != nil {
+ 		in, out := &in.AuthResponseHeaders, &out.AuthResponseHeaders
+ 		*out = make([]string, len(*in))
+
+===== pkg/config/dynamic/middlewares.go:201-227 =====
+// ForwardAuth holds the forward auth middleware configuration.
+// This middleware delegates the request authentication to a Service.
+// More info: https://doc.traefik.io/traefik/v2.11/middlewares/http/forwardauth/
+type ForwardAuth struct {
+	// Address defines the authentication server address.
+	Address string `json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty"`
+	// TLS defines the configuration used to secure the connection to the authentication server.
+	TLS *types.ClientTLS `json:"tls,omitempty" toml:"tls,omitempty" yaml:"tls,omitempty" export:"true"`
+	// TrustForwardHeader defines whether to trust (ie: forward) all X-Forwarded-* headers.
+	TrustForwardHeader *bool `json:"trustForwardHeader,omitempty" toml:"trustForwardHeader,omitempty" yaml:"trustForwardHeader,omitempty" export:"true"`
+	// AuthResponseHeaders defines the list of headers to copy from the authentication server response and set on forwarded request, replacing any existing conflicting headers.
+	AuthResponseHeaders []string `json:"authResponseHeaders,omitempty" toml:"authResponseHeaders,omitempty" yaml:"authResponseHeaders,omitempty" export:"true"`
+	// AuthResponseHeadersRegex defines the regex to match headers to copy from the authentication server response and set on forwarded request, after stripping all headers that match the regex.
+	// More info: https://doc.traefik.io/traefik/v2.11/middlewares/http/forwardauth/#authresponseheadersregex
+	AuthResponseHeadersRegex string `json:"authResponseHeadersRegex,omitempty" toml:"authResponseHeadersRegex,omitempty" yaml:"authResponseHeadersRegex,omitempty" export:"true"`
+	// AuthRequestHeaders defines the list of the headers to copy from the request to the authentication server.
+	// If not set or empty then all request headers are passed.
+	AuthRequestHeaders []string `json:"authRequestHeaders,omitempty" toml:"authRequestHeaders,omitempty" yaml:"authRequestHeaders,omitempty" export:"true"`
+	// MaxResponseBodySize defines the maximum body size in bytes allowed in the response from the authentication server.
+	MaxResponseBodySize *int64 `json:"maxResponseBodySize,omitempty" toml:"maxResponseBodySize,omitempty" yaml:"maxResponseBodySize,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// Headers holds the headers middleware configuration.
+// This middleware manages the requests and responses headers.
+// More info: https://doc.traefik.io/traefik/v2.11/middlewares/http/headers/#customrequestheaders
+
+===== pkg/config/dynamic/zz_generated.deepcopy.go:309-340 =====
+// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
+func (in *ForwardAuth) DeepCopyInto(out *ForwardAuth) {
+	*out = *in
+	if in.TLS != nil {
+		in, out := &in.TLS, &out.TLS
+		*out = new(types.ClientTLS)
+		**out = **in
+	}
+	if in.TrustForwardHeader != nil {
+		in, out := &in.TrustForwardHeader, &out.TrustForwardHeader
+		*out = new(bool)
+		**out = **in
+	}
+	if in.AuthResponseHeaders != nil {
+		in, out := &in.AuthResponseHeaders, &out.AuthResponseHeaders
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.AuthRequestHeaders != nil {
+		in, out := &in.AuthRequestHeaders, &out.AuthRequestHeaders
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.MaxResponseBodySize != nil {
+		in, out := &in.MaxResponseBodySize, &out.MaxResponseBodySize
+		*out = new(int64)
+		**out = **in
+	}
+	return
+}
+
+// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ForwardAuth.
+
+===== pkg/middlewares/accesslog/logger.go:374-404 =====
+func (h *Handler) keepAccessLog(statusCode, retryAttempts int, duration time.Duration) bool {
+	if h.config.Filters == nil {
+		// no filters were specified
+		return true
+	}
+
+	if len(h.httpCodeRanges) == 0 && !h.config.Filters.RetryAttempts && h.config.Filters.MinDuration == 0 {
+		// empty filters were specified, e.g. by passing --accessLog.filters only (without other filter options)
+		return true
+	}
+
+	if h.httpCodeRanges.Contains(statusCode) {
+		return true
+	}
+
+	if h.config.Filters.RetryAttempts && retryAttempts > 0 {
+		return true
+	}
+
+	if h.config.Filters.MinDuration > 0 && (ptypes.Duration(duration) > h.config.Filters.MinDuration) {
+		return true
+	}
+
+	return false
+}
+
+var requestCounter atomic.Uint64 // Request ID
+
+func nextRequestCount() uint64 {
+	return requestCounter.Add(1)
+}
+
+===== pkg/middlewares/auth/forward.go:1-40 =====
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/opentracing/opentracing-go/ext"
+	"github.com/traefik/traefik/v2/pkg/config/dynamic"
+	"github.com/traefik/traefik/v2/pkg/log"
+	"github.com/traefik/traefik/v2/pkg/middlewares"
+	"github.com/traefik/traefik/v2/pkg/middlewares/forwardedheaders"
+	"github.com/traefik/traefik/v2/pkg/tracing"
+	"github.com/vulcand/oxy/v2/forward"
+	"github.com/vulcand/oxy/v2/utils"
+)
+
+const forwardedTypeName = "ForwardedAuthType"
+
+var errResponseBodyTooLarge = errors.New("response body too large")
+
+// hopHeaders Hop-by-hop headers to be removed in the authentication request.
+// http://www.w3.org/Protocols/rfc2616/rfc2616-sec13.html
+// Proxy-Authorization header is forwarded to the authentication server (see https://tools.ietf.org/html/rfc7235#section-4.4).
+var hopHeaders = []string{
+	forward.Connection,
+	forward.KeepAlive,
+	forward.Te, // canonicalized version of "TE"
+	forward.Trailers,
+	forward.TransferEncoding,
+	forward.Upgrade,
+}
+
+===== pkg/middlewares/auth/forward.go:42-110 =====
+type forwardAuth struct {
+	address                  string
+	authResponseHeaders      []string
+	authResponseHeadersRegex *regexp.Regexp
+	next                     http.Handler
+	name                     string
+	client                   http.Client
+	trustForwardHeader       *bool
+	authRequestHeaders       []string
+	maxResponseBodySize      int64
+}
+
+// NewForward creates a forward auth middleware.
+func NewForward(ctx context.Context, next http.Handler, config dynamic.ForwardAuth, name string) (http.Handler, error) {
+	logger := log.FromContext(middlewares.GetLoggerCtx(ctx, name, forwardedTypeName))
+	logger.Debug("Creating middleware")
+
+	fa := &forwardAuth{
+		address:             config.Address,
+		authResponseHeaders: config.AuthResponseHeaders,
+		next:                next,
+		name:                name,
+		trustForwardHeader:  config.TrustForwardHeader,
+		authRequestHeaders:  config.AuthRequestHeaders,
+	}
+
+	if config.MaxResponseBodySize != nil {
+		fa.maxResponseBodySize = *config.MaxResponseBodySize
+	} else {
+		fa.maxResponseBodySize = -1
+		logger.Warn("ForwardAuth 'maxResponseBodySize' is not configured, allowing unlimited response body size which can lead to DoS attacks and memory exhaustion. Please set an appropriate limit.")
+	}
+
+	// Ensure our request client does not follow redirects
+	fa.client = http.Client{
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Timeout: 30 * time.Second,
+	}
+
+	if config.TLS != nil {
+		tlsConfig, err := config.TLS.CreateTLSConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create client TLS configuration: %w", err)
+		}
+
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = tlsConfig
+		fa.client.Transport = tr
+	}
+
+	if config.AuthResponseHeadersRegex != "" {
+		re, err := regexp.Compile(config.AuthResponseHeadersRegex)
+		if err != nil {
+			return nil, fmt.Errorf("error compiling regular expression %s: %w", config.AuthResponseHeadersRegex, err)
+		}
+		fa.authResponseHeadersRegex = re
+	}
+
+	if config.TrustForwardHeader == nil {
+		logger.Warn("TrustForwardHeader is not set: this creates an inconsistent security behavior where some X-Forwarded headers (e.g. X-Forwarded-For, X-Forwarded-Proto) are removed but others (e.g. X-Forwarded-Prefix) are forwarded untouched. Set it to false to remove all X-Forwarded headers, or true to trust them all.")
+	} else if *config.TrustForwardHeader && len(fa.authRequestHeaders) > 0 {
+		fa.authRequestHeaders = append(fa.authRequestHeaders, slices.Collect(maps.Keys(forwardedheaders.XHeadersSet))...)
+	}
+
+	return fa, nil
+}
+
+
+===== pkg/middlewares/auth/forward.go:115-225 =====
+func (fa *forwardAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	logger := log.FromContext(middlewares.GetLoggerCtx(req.Context(), fa.name, forwardedTypeName))
+
+	forwardReq, err := http.NewRequest(http.MethodGet, fa.address, nil)
+	tracing.LogRequest(tracing.GetSpan(req), forwardReq)
+	if err != nil {
+		logger.Debugf("Error calling %s. Cause %s", fa.address, err)
+		tracing.SetErrorWithEvent(req, "Error calling %s. Cause %s", fa.address, err)
+
+		rw.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	// Ensure tracing headers are in the request before we copy the headers to the
+	// forwardReq.
+	tracing.InjectRequestHeaders(req)
+
+	if fa.trustForwardHeader != nil {
+		writeHeader(req, forwardReq, *fa.trustForwardHeader, fa.authRequestHeaders)
+	} else {
+		oldWriteHeader(req, forwardReq, fa.authRequestHeaders)
+	}
+
+	forwardResponse, forwardErr := fa.client.Do(forwardReq)
+	if forwardErr != nil {
+		logger.Debugf("Error calling %s. Cause: %s", fa.address, forwardErr)
+		tracing.SetErrorWithEvent(req, "Error calling %s. Cause: %s", fa.address, forwardErr)
+
+		rw.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	defer forwardResponse.Body.Close()
+
+	body, readError := fa.readResponseBodyBytes(forwardResponse)
+	if readError != nil {
+		if errors.Is(readError, errResponseBodyTooLarge) {
+			logger.Debugf("Response body is too large, maxResponseBodySize: %d", fa.maxResponseBodySize)
+
+			tracing.SetErrorWithEvent(req, "Response body is too large, maxResponseBodySize: %d", fa.maxResponseBodySize)
+			rw.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		logger.Debugf("Error reading body %s", fa.address)
+		tracing.SetErrorWithEvent(req, "Error reading body %s. Cause: %s", fa.address, readError)
+
+		rw.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	// Pass the forward response's body and selected headers if it
+	// didn't return a response within the range of [200, 300).
+	if forwardResponse.StatusCode < http.StatusOK || forwardResponse.StatusCode >= http.StatusMultipleChoices {
+		logger.Debugf("Remote error %s. StatusCode: %d", fa.address, forwardResponse.StatusCode)
+
+		utils.CopyHeaders(rw.Header(), forwardResponse.Header)
+		utils.RemoveHeaders(rw.Header(), hopHeaders...)
+
+		// Grab the location header, if any.
+		redirectURL, err := forwardResponse.Location()
+
+		if err != nil {
+			if !errors.Is(err, http.ErrNoLocation) {
+				logger.Debugf("Error reading response location header %s. Cause: %s", fa.address, err)
+				tracing.SetErrorWithEvent(req, "Error reading response location header %s. Cause: %s", fa.address, err)
+
+				rw.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		} else if redirectURL.String() != "" {
+			// Set the location in our response if one was sent back.
+			rw.Header().Set("Location", redirectURL.String())
+		}
+
+		tracing.LogResponseCode(tracing.GetSpan(req), forwardResponse.StatusCode)
+		rw.WriteHeader(forwardResponse.StatusCode)
+
+		if _, err = rw.Write(body); err != nil {
+			logger.Error(err)
+		}
+		return
+	}
+
+	for _, headerName := range fa.authResponseHeaders {
+		headerKey := http.CanonicalHeaderKey(headerName)
+		req.Header.Del(headerKey)
+		if len(forwardResponse.Header[headerKey]) > 0 {
+			req.Header[headerKey] = append([]string(nil), forwardResponse.Header[headerKey]...)
+		}
+	}
+
+	if fa.authResponseHeadersRegex != nil {
+		for headerKey := range req.Header {
+			if fa.authResponseHeadersRegex.MatchString(headerKey) {
+				req.Header.Del(headerKey)
+			}
+		}
+
+		for headerKey, headerValues := range forwardResponse.Header {
+			if fa.authResponseHeadersRegex.MatchString(headerKey) {
+				req.Header[headerKey] = append([]string(nil), headerValues...)
+			}
+		}
+	}
+
+	req.RequestURI = req.URL.RequestURI()
+	fa.next.ServeHTTP(rw, req)
+}
+
+func (fa *forwardAuth) readResponseBodyBytes(res *http.Response) ([]byte, error) {
+	if fa.maxResponseBodySize < 0 {
+		return io.ReadAll(res.Body)
+
+===== pkg/middlewares/auth/forward.go:242-343 =====
+func writeHeader(req, forwardReq *http.Request, trustForwardHeader bool, allowedHeaders []string) {
+	utils.CopyHeaders(forwardReq.Header, req.Header)
+
+	RemoveConnectionHeaders(forwardReq)
+	utils.RemoveHeaders(forwardReq.Header, hopHeaders...)
+
+	if !trustForwardHeader {
+		forwardedheaders.DeleteXForwardedHeaders(forwardReq.Header)
+	}
+
+	forwardReq.Header = filterForwardRequestHeaders(forwardReq.Header, allowedHeaders)
+
+	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+		if prior, ok := forwardReq.Header[forwardedheaders.XForwardedFor]; ok {
+			clientIP = strings.Join(prior, ", ") + ", " + clientIP
+		}
+		forwardReq.Header.Set(forwardedheaders.XForwardedFor, clientIP)
+	}
+
+	if _, ok := forwardReq.Header[forwardedheaders.XForwardedMethod]; !ok {
+		forwardReq.Header.Set(forwardedheaders.XForwardedMethod, req.Method)
+	}
+
+	if _, ok := forwardReq.Header[forwardedheaders.XForwardedProto]; !ok {
+		forwardReq.Header.Set(forwardedheaders.XForwardedProto, "http")
+		if req.TLS != nil {
+			forwardReq.Header.Set(forwardedheaders.XForwardedProto, "https")
+		}
+	}
+
+	if _, ok := forwardReq.Header[forwardedheaders.XForwardedPort]; !ok {
+		forwardReq.Header.Set(forwardedheaders.XForwardedPort, forwardedPort(req))
+	}
+
+	if _, ok := forwardReq.Header[forwardedheaders.XForwardedHost]; !ok {
+		forwardReq.Header.Set(forwardedheaders.XForwardedHost, req.Host)
+	}
+
+	if _, ok := forwardReq.Header[forwardedheaders.XForwardedURI]; !ok {
+		forwardReq.Header.Set(forwardedheaders.XForwardedURI, req.URL.RequestURI())
+	}
+}
+
+// oldWriteHeader is the legacy implementation of writeHeader, which is used when TrustForwardHeader is not set (old false behavior).
+// It is kept to avoid breaking existing configurations that rely on the previous behavior.
+func oldWriteHeader(req, forwardReq *http.Request, allowedHeaders []string) {
+	utils.CopyHeaders(forwardReq.Header, req.Header)
+
+	RemoveConnectionHeaders(forwardReq)
+	utils.RemoveHeaders(forwardReq.Header, hopHeaders...)
+
+	forwardReq.Header = filterForwardRequestHeaders(forwardReq.Header, allowedHeaders)
+
+	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+		forwardReq.Header.Set(forwardedheaders.XForwardedFor, clientIP)
+	}
+
+	proto := "http"
+	if req.TLS != nil {
+		proto = "https"
+	}
+	forwardReq.Header.Set(forwardedheaders.XForwardedProto, proto)
+
+	forwardReq.Header.Set(forwardedheaders.XForwardedMethod, req.Method)
+	forwardReq.Header.Set(forwardedheaders.XForwardedHost, req.Host)
+	forwardReq.Header.Set(forwardedheaders.XForwardedURI, req.URL.RequestURI())
+}
+
+func filterForwardRequestHeaders(forwardRequestHeaders http.Header, allowedHeaders []string) http.Header {
+	if len(allowedHeaders) == 0 {
+		return forwardRequestHeaders
+	}
+
+	filteredHeaders := http.Header{}
+	for _, headerName := range allowedHeaders {
+		if values := forwardRequestHeaders.Values(headerName); len(values) > 0 {
+			filteredHeaders[http.CanonicalHeaderKey(headerName)] = values
+		}
+	}
+
+	return filteredHeaders
+}
+
+func forwardedPort(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+
+	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
+		return port
+	}
+
+	if req.Header.Get(forwardedheaders.XForwardedProto) == "https" || req.Header.Get(forwardedheaders.XForwardedProto) == "wss" {
+		return "443"
+	}
+
+	if req.TLS != nil {
+		return "443"
+	}
+
+	return "80"
+}
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:1-70 =====
+package forwardedheaders
+
+import (
+	"net"
+	"net/http"
+	"net/textproto"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/traefik/traefik/v2/pkg/ip"
+	"golang.org/x/net/http/httpguts"
+)
+
+const (
+	XForwardedProto             = "X-Forwarded-Proto"
+	XForwardedFor               = "X-Forwarded-For"
+	XForwardedHost              = "X-Forwarded-Host"
+	XForwardedPort              = "X-Forwarded-Port"
+	xForwardedServer            = "X-Forwarded-Server"
+	XForwardedURI               = "X-Forwarded-Uri"
+	XForwardedMethod            = "X-Forwarded-Method"
+	XForwardedPrefix            = "X-Forwarded-Prefix"
+	xForwardedTLSClientCert     = "X-Forwarded-Tls-Client-Cert"
+	xForwardedTLSClientCertInfo = "X-Forwarded-Tls-Client-Cert-Info"
+	xRealIP                     = "X-Real-Ip"
+	connection                  = "Connection"
+	upgrade                     = "Upgrade"
+)
+
+// XHeadersSet contains the canonical X-headers managed by Traefik. Used by
+// isManagedXHeader to detect both the canonical form and underscore variants
+// that Go's HTTP server preserves (e.g. X_Forwarded_Proto).
+var XHeadersSet = map[string]struct{}{
+	XForwardedProto:             {},
+	XForwardedFor:               {},
+	XForwardedHost:              {},
+	XForwardedPort:              {},
+	xForwardedServer:            {},
+	XForwardedURI:               {},
+	XForwardedMethod:            {},
+	XForwardedPrefix:            {},
+	xForwardedTLSClientCert:     {},
+	xForwardedTLSClientCertInfo: {},
+	xRealIP:                     {},
+}
+
+// isManagedXHeader reports whether key matches one of Traefik's X-headers,
+// treating '_' as '-'. Every managed header starts with 'X', so a byte check
+// skips most headers without any map work; the underscore branch is only
+// reached for the rare attacker-injected variants.
+func isManagedXHeader(key string) bool {
+	if len(key) == 0 || key[0] != 'X' {
+		return false
+	}
+	if _, ok := XHeadersSet[key]; ok {
+		return true
+	}
+	if strings.IndexByte(key, '_') < 0 {
+		return false
+	}
+	canonical := http.CanonicalHeaderKey(strings.ReplaceAll(key, "_", "-"))
+	_, ok := XHeadersSet[canonical]
+	return ok
+}
+
+// XForwarded is an HTTP handler wrapper that sets the X-Forwarded headers,
+// and other relevant headers for a reverse-proxy.
+// Unless insecure is set,
+// it first removes all the existing values for those headers if the remote address is not one of the trusted ones.
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:80-122 =====
+// NewXForwarded creates a new XForwarded.
+func NewXForwarded(insecure bool, trustedIPs []string, connectionHeaders []string, next http.Handler) (*XForwarded, error) {
+	var ipChecker *ip.Checker
+	if len(trustedIPs) > 0 {
+		var err error
+		ipChecker, err = ip.NewChecker(trustedIPs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "localhost"
+	}
+
+	canonicalConnectionHeaders := make([]string, len(connectionHeaders))
+	for i, header := range connectionHeaders {
+		canonicalConnectionHeaders[i] = http.CanonicalHeaderKey(header)
+	}
+
+	return &XForwarded{
+		insecure:          insecure,
+		trustedIPs:        trustedIPs,
+		connectionHeaders: canonicalConnectionHeaders,
+		ipChecker:         ipChecker,
+		next:              next,
+		hostname:          hostname,
+	}, nil
+}
+
+// ServeHTTP implements http.Handler.
+func (x *XForwarded) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !x.insecure && !x.isTrustedIP(r.RemoteAddr) {
+		DeleteXForwardedHeaders(r.Header)
+	}
+
+	x.rewrite(r)
+
+	x.removeConnectionHeaders(r)
+
+	x.next.ServeHTTP(w, r)
+}
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:131-177 =====
+func (x *XForwarded) rewrite(outreq *http.Request) {
+	if clientIP, _, err := net.SplitHostPort(outreq.RemoteAddr); err == nil {
+		clientIP = removeIPv6Zone(clientIP)
+
+		if unsafeHeader(outreq.Header).Get(xRealIP) == "" {
+			unsafeHeader(outreq.Header).Set(xRealIP, clientIP)
+		}
+	}
+
+	xfProto := unsafeHeader(outreq.Header).Get(XForwardedProto)
+	if xfProto == "" {
+		// TODO: is this expected to set the X-Forwarded-Proto header value to
+		// ws(s) as the underlying request used to upgrade the connection is
+		// made over HTTP(S)?
+		if isWebsocketRequest(outreq) {
+			if outreq.TLS != nil {
+				unsafeHeader(outreq.Header).Set(XForwardedProto, "wss")
+			} else {
+				unsafeHeader(outreq.Header).Set(XForwardedProto, "ws")
+			}
+		} else {
+			if outreq.TLS != nil {
+				unsafeHeader(outreq.Header).Set(XForwardedProto, "https")
+			} else {
+				unsafeHeader(outreq.Header).Set(XForwardedProto, "http")
+			}
+		}
+	}
+
+	if xfPort := unsafeHeader(outreq.Header).Get(XForwardedPort); xfPort == "" {
+		unsafeHeader(outreq.Header).Set(XForwardedPort, forwardedPort(outreq))
+	}
+
+	if xfHost := unsafeHeader(outreq.Header).Get(XForwardedHost); xfHost == "" && outreq.Host != "" {
+		unsafeHeader(outreq.Header).Set(XForwardedHost, outreq.Host)
+	}
+
+	// Per https://www.rfc-editor.org/rfc/rfc2616#section-4.2, the Forwarded IPs list is in
+	// the same order as the values in the X-Forwarded-For header(s).
+	if xffs := unsafeHeader(outreq.Header).Values(XForwardedFor); len(xffs) > 0 {
+		unsafeHeader(outreq.Header).Set(XForwardedFor, strings.Join(xffs, ", "))
+	}
+
+	if x.hostname != "" {
+		unsafeHeader(outreq.Header).Set(xForwardedServer, x.hostname)
+	}
+}
+
+===== pkg/middlewares/forwardedheaders/forwarded_header.go:179-283 =====
+func (x *XForwarded) removeConnectionHeaders(req *http.Request) {
+	var reqUpType string
+	if httpguts.HeaderValuesContainsToken(req.Header[connection], upgrade) {
+		reqUpType = unsafeHeader(req.Header).Get(upgrade)
+	}
+
+	var connectionHopByHopHeaders []string
+	for _, f := range req.Header[connection] {
+		for sf := range strings.SplitSeq(f, ",") {
+			if sf = textproto.TrimString(sf); sf != "" {
+				key := http.CanonicalHeaderKey(sf)
+				// Connection header cannot dictate to remove X- headers managed by Traefik,
+				// as per rfc7230 https://datatracker.ietf.org/doc/html/rfc7230#section-6.1,
+				// A proxy or gateway MUST ... and then remove the Connection header field itself
+				// (or replace it with the intermediary's own connection options for the forwarded message).
+				if isManagedXHeader(key) {
+					continue
+				}
+
+				// Keep headers allowed through the middleware chain.
+				if slices.Contains(x.connectionHeaders, key) {
+					connectionHopByHopHeaders = append(connectionHopByHopHeaders, key)
+					continue
+				}
+
+				// Apply Connection header option.
+				delete(req.Header, key)
+			}
+		}
+	}
+
+	if reqUpType != "" {
+		connectionHopByHopHeaders = append(connectionHopByHopHeaders, upgrade)
+		unsafeHeader(req.Header).Set(upgrade, reqUpType)
+	}
+	if len(connectionHopByHopHeaders) > 0 {
+		unsafeHeader(req.Header).Set(connection, strings.Join(connectionHopByHopHeaders, ","))
+		return
+	}
+
+	unsafeHeader(req.Header).Del(connection)
+}
+
+// DeleteXForwardedHeaders Strip X-Forwarded headers and their underscore variants
+// (e.g. X_Forwarded_Proto), which Go's HTTP server preserves
+// alongside the canonical dash form.
+func DeleteXForwardedHeaders(headers http.Header) {
+	for key := range headers {
+		if isManagedXHeader(key) {
+			delete(headers, key)
+		}
+	}
+}
+
+// removeIPv6Zone removes the zone if the given IP is an ipv6 address and it has {zone} information in it,
+// like "[fe80::d806:a55d:eb1b:49cc%vEthernet (vmxnet3 Ethernet Adapter - Virtual Switch)]:64692".
+func removeIPv6Zone(clientIP string) string {
+	if before, _, found := strings.Cut(clientIP, "%"); found {
+		return before
+	}
+	return clientIP
+}
+
+// isWebsocketRequest returns whether the specified HTTP request is a websocket handshake request.
+func isWebsocketRequest(req *http.Request) bool {
+	containsHeader := func(name, value string) bool {
+		h := unsafeHeader(req.Header).Get(name)
+		for {
+			before, after, found := strings.Cut(h, ",")
+			if strings.EqualFold(value, strings.TrimSpace(before)) {
+				return true
+			}
+			if !found {
+				return false
+			}
+			h = after
+		}
+	}
+
+	return containsHeader(connection, "upgrade") && containsHeader(upgrade, "websocket")
+}
+
+func forwardedPort(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+
+	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
+		return port
+	}
+
+	if unsafeHeader(req.Header).Get(XForwardedProto) == "https" || unsafeHeader(req.Header).Get(XForwardedProto) == "wss" {
+		return "443"
+	}
+
+	if req.TLS != nil {
+		return "443"
+	}
+
+	return "80"
+}
+
+// unsafeHeader allows to manage Header values.
+// Must be used only when the header name is already a canonical key.
+type unsafeHeader map[string][]string
+
+===== pkg/provider/kubernetes/crd/traefikio/v1alpha1/middleware.go:140-162 =====
+// ForwardAuth holds the forward auth middleware configuration.
+// This middleware delegates the request authentication to a Service.
+// More info: https://doc.traefik.io/traefik/v2.11/middlewares/http/forwardauth/
+type ForwardAuth struct {
+	// Address defines the authentication server address.
+	Address string `json:"address,omitempty"`
+	// TrustForwardHeader defines whether to trust (ie: forward) all X-Forwarded-* headers.
+	TrustForwardHeader *bool `json:"trustForwardHeader,omitempty"`
+	// AuthResponseHeaders defines the list of headers to copy from the authentication server response and set on forwarded request, replacing any existing conflicting headers.
+	AuthResponseHeaders []string `json:"authResponseHeaders,omitempty"`
+	// AuthResponseHeadersRegex defines the regex to match headers to copy from the authentication server response and set on forwarded request, after stripping all headers that match the regex.
+	// More info: https://doc.traefik.io/traefik/v2.11/middlewares/http/forwardauth/#authresponseheadersregex
+	AuthResponseHeadersRegex string `json:"authResponseHeadersRegex,omitempty"`
+	// AuthRequestHeaders defines the list of the headers to copy from the request to the authentication server.
+	// If not set or empty then all request headers are passed.
+	AuthRequestHeaders []string `json:"authRequestHeaders,omitempty"`
+	// TLS defines the configuration used to secure the connection to the authentication server.
+	TLS *ClientTLS `json:"tls,omitempty"`
+	// MaxResponseBodySize defines the maximum body size in bytes allowed in the response from the authentication server.
+	MaxResponseBodySize *int64 `json:"maxResponseBodySize,omitempty"`
+}
+
+// ClientTLS holds the client TLS configuration.
+
+===== pkg/provider/kubernetes/crd/traefikio/v1alpha1/zz_generated.deepcopy.go:200-231 =====
+// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
+func (in *ForwardAuth) DeepCopyInto(out *ForwardAuth) {
+	*out = *in
+	if in.TrustForwardHeader != nil {
+		in, out := &in.TrustForwardHeader, &out.TrustForwardHeader
+		*out = new(bool)
+		**out = **in
+	}
+	if in.AuthResponseHeaders != nil {
+		in, out := &in.AuthResponseHeaders, &out.AuthResponseHeaders
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.AuthRequestHeaders != nil {
+		in, out := &in.AuthRequestHeaders, &out.AuthRequestHeaders
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
+	if in.TLS != nil {
+		in, out := &in.TLS, &out.TLS
+		*out = new(ClientTLS)
+		**out = **in
+	}
+	if in.MaxResponseBodySize != nil {
+		in, out := &in.MaxResponseBodySize, &out.MaxResponseBodySize
+		*out = new(int64)
+		**out = **in
+	}
+	return
+}
+
+// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ForwardAuth.

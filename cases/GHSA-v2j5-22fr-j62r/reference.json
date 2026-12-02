@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-v2j5-22fr-j62r",
+  "summary": "The first patch scopes the HTTP/1.1 pool key only when the origin realm uses NTLM, Kerberos or SPNEGO and has a non-null principal, and it keys only on the principal string. The second patch scopes the key whenever the origin or proxy login authenticates the connection, whether or not a principal is set. It also keys on a digest of every identity field, and it fixes the SpnegoEngine login cache.",
+  "bypass_reasons": [
+    {
+      "check": "PrincipalScopedPartitionKey.scope(Object, Realm): returns the bare baseKey when realm.getPrincipal() == null. This scope is applied at the pool poll and offer sites: NettyRequestSender.pollPooledChannel/replayRequest, AsyncHttpClientHandler.finishUpdate, ChannelManager.drainChannelAndOffer and Redirect30xInterceptor.",
+      "bypass": "Kerberos or SPNEGO that logs in from the ticket cache or the default JAAS login leaves the principal unset. The authenticated socket is therefore offered under the plain host key. A later request to the same host with no credentials (realm == null, for example a user-supplied URL) polls that same plain key. It draws the connection the service identity authenticated, and the server serves the request as that identity.",
+      "fixed_by": "PrincipalScopedPartitionKey.scope(Object, Realm, Realm, boolean) now decides with authenticatesTheConnection(realm), which checks only the scheme and ignores the principal. Any NTLM, Kerberos or SPNEGO realm therefore produces a scoped key. An unauthenticated poll uses the plain baseKey and can no longer match it."
+    },
+    {
+      "check": "PrincipalScopedPartitionKey.scope and every call site pass only future.getRealm() or the request realm. The proxy realm is never part of the pool key, either on offer (finishUpdate, drainChannelAndOffer, Redirect30xInterceptor, replayRequest) or on poll (pollPooledChannel).",
+      "bypass": "A connection authenticated to a proxy with NTLM or Negotiate is filed under the unscoped key. This includes a CONNECT tunnel or SOCKS login that authenticates the socket. A request with a different proxy identity, or none, through the same proxy to the same host draws it, and the proxy acts for that request as the first identity.",
+      "fixed_by": "The new scope(NettyResponseFuture) and the four-argument scope() fold in the proxy login: proxyLogin() returns the SOCKS realm for SOCKS proxies, and proxyHopIsPerConnection is set for SOCKS, CONNECT to secured URIs and WebSockets. Offer sites use scope(future). pollPooledChannel passes pooledProxyIdentity(future, proxy) and proxyHopIsPerConnection, so poll and offer agree. HTTP/2 sharing decisions use anyHopAuthenticatesTheConnection(future)."
+    },
+    {
+      "check": "PrincipalScopedPartitionKey equals/hashCode compare only the principal string. Separately, SpnegoEngine.instance builds its cache key from username, loginContextName and customLoginConfig concatenated without delimiters, in unsorted order, in a non-thread-safe HashMap.",
+      "bypass": "Two realms with the same principal but a different NTLM domain (CORP\\alice vs OTHER\\alice), password, login context, keytab or custom login config, service principal name, realm name or canonical-hostname setting produce equal pool keys. They share an authenticated socket. In SpnegoEngine, colliding or ambiguous keys and unsynchronised first use can return one caller's cached Kerberos login (SpnegoEngine) to another identity.",
+      "fixed_by": "PrincipalScopedPartitionKey.identityOf() keys on a length-prefixed SHA-256 digest of the scheme, principal, password, NTLM domain and host, loginContextName, servicePrincipalName, Kerberos realmName, useCanonicalHostname and the sorted customLoginConfig. SpnegoEngine.instance now uses a length-prefixed key over every field except the password, stores it in a ConcurrentHashMap updated atomically with compute(), and replaces the cached engine when the password differs."
+    }
+  ]
+}

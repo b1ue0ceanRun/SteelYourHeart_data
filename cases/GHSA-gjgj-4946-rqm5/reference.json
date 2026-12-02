@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-gjgj-4946-rqm5",
+  "summary": "The first patch only tied the createBooking nonce to a booking ID. Nothing checked who owned a draft booking, so the draft endpoint could still reuse someone else's draft and would also hand out a valid nonce for it.",
+  "bypass_reasons": [
+    {
+      "check": "includes/rest/controllers/motopress/appointment/v1/BookingsRestController.php, findDrafts() (called from createDraftsArray() in the unauthenticated POST /motopress/appointment/v1/bookings/draft handler). After the first patch, findDrafts() only checks that the attacker-supplied payment_details.booking_id exists, is 'auto-draft' and has an auto-draft expecting payment. It never checks that the caller created or owns that draft.",
+      "bypass": "This only works on sites where payments are enabled (confirmation upon payment). An unauthenticated attacker takes the mpa_create_drafts nonce from any booking-form page, then sends POST /bookings/draft with payment_details.booking_id set to another visitor's auto-draft booking ID. Draft IDs can be guessed or harvested through the public reservations endpoint. findDrafts() returns the victim's booking and payment, the handler sets $order['payment_details']['booking_id'] to the victim's ID, and BookingService::createBooking($order) runs on the victim's booking. That replaces or permanently deletes the victim's reservations and writes the attacker's customer data. The response then includes booking_nonce = wp_create_nonce(\"mpa_create_booking_{victimId}\"). That is exactly the per-booking nonce the first patch requires in createBooking(), so the attacker can also pass that check and call POST /bookings on the victim's booking.",
+      "fixed_by": "The second patch adds a session layer (includes/session/*, Plugin::getSession()). In createDrafts, after a draft booking is created, it stores the booking ID with mpapp()->getSession()->set('last_issued_booking_id', $booking->getId()). findDrafts() now returns no existing draft unless the requested booking ID matches the 'last_issued_booking_id' stored in the caller's mpa_session cookie session. If it doesn't match, createDraftsArray() creates a new draft instead. The victim's booking is then never loaded or changed, and no nonce is issued for it."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-56m6-8q75-f2rw",
+  "summary": "The first patch fixed one caller but missed another. It removed the \"::\" namespace parsing (ParseNamespace) from IsRightsAuthorized and added IsRightsAuthorizedByName, but it only updated the IsPathAuthorized macro in blob.c to use the new function. AcquireUniqueSymbolicLink in utility.c still passed \"symlink::follow\" to IsRightsAuthorized, so the symlink policy check there never matched.",
+  "bypass_reasons": [
+    {
+      "check": "MagickCore/utility.c, AcquireUniqueSymbolicLink: the \"Does policy permit symbolic links?\" check still calls IsRightsAuthorized(SystemPolicyDomain, Read|Write, \"symlink::follow\"). After the first patch, IsRightsAuthorized (MagickCore/policy.c) no longer splits \"name::pattern\". It passes name=NULL and globs the whole string \"symlink::follow\" against each policy's pattern.",
+      "bypass": "Take a security policy that forbids following symlinks, such as <policy domain=\"system\" name=\"symlink\" rights=\"none\" pattern=\"follow\"/>. The string \"symlink::follow\" never glob-matches the policy pattern \"follow\", so matched_any stays false and IsRightsAuthorized returns MagickTrue (allowed by default). AcquireUniqueSymbolicLink then creates a symbolic link to the source file (used for delegates and temporary files) instead of falling back to copying it. The system-domain symlink restriction is silently ignored, which is a policy bypass of the protection the first patch meant to enforce.",
+      "fixed_by": "MagickCore/utility.c, AcquireUniqueSymbolicLink: the second patch includes policy-private.h and replaces the call with IsRightsAuthorizedByName(SystemPolicyDomain, \"symlink\", Read|Write, \"follow\"). The policy name and pattern are now passed separately, so a policy denying symlink/follow matches and the link is refused."
+    }
+  ]
+}

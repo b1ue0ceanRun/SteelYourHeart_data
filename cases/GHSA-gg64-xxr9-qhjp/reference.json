@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-gg64-xxr9-qhjp",
+  "summary": "The first patch only checked whether the final path part is a symlink, and in UpdateRepoFile only when creating a new file or renaming one. The second patch adds hasSymlinkInPath, which checks every part of the path on every update, delete and diff preview. It also fixes osutil.IsSymlink so it detects symlinks whose target doesn't exist.",
+  "bypass_reasons": [
+    {
+      "check": "internal/database/repo_editor.go, UpdateRepoFile: the symlink check only runs when opts.IsNewFile is set (new path) or when OldTreeName != NewTreeName (rename). Nothing is checked when an existing file is updated in place.",
+      "bypass": "The attacker pushes a symlink `link -> .git/config`, then calls the API `PUT /api/v1/repos/{owner}/{repo}/contents/link` (route/api/v1/repo/contents.go). This is an in-place update: IsNewFile is false and the old and new names are the same, so neither check runs. os.WriteFile follows the symlink and overwrites the local copy's .git/config, for example with core.sshCommand. The git push that follows runs that command, giving RCE.",
+      "fixed_by": "internal/database/repo_editor.go, UpdateRepoFile: before any file operation, it now always calls hasSymlinkInPath(localPath, opts.OldTreeName) || hasSymlinkInPath(localPath, opts.NewTreeName) and rejects the request if either is true, whatever the IsNewFile or rename state."
+    },
+    {
+      "check": "internal/database/repo_editor.go, UpdateRepoFile / DeleteRepoFile / GetDiffPreview: osutil.IsSymlink is only applied to the full joined path, which is the final part. Parent folders are not checked.",
+      "bypass": "The attacker pushes a symlinked folder (`dir -> .git`) and uses a tree path like `dir/config` or `dir/hooks/x`. The last part is not itself a symlink, so the check passes. os.Remove (delete), os.WriteFile (edit or new file) or the diff-preview write then follows the parent symlink. This deletes or overwrites files inside the local copy's .git folder, leading to RCE.",
+      "fixed_by": "The new hasSymlinkInPath(base, relPath) helper walks each part of the path and checks every prefix with osutil.IsSymlink. It is now called in UpdateRepoFile (old and new paths), DeleteRepoFile (TreePath, checked before branch checkout) and GetDiffPreview (treePath)."
+    },
+    {
+      "check": "internal/osutil/osutil.go, IsSymlink: it returned false whenever !IsExist(path). IsExist uses os.Stat, which follows symlinks, so a symlink whose target doesn't exist was never reported as a symlink.",
+      "bypass": "The attacker pushes a symlink to a file that doesn't exist yet inside .git, then creates it as a new file (IsNewFile). IsSymlink returns false and IsExist returns false, so both checks pass. os.WriteFile follows the link and creates the file inside the local copy's .git folder.",
+      "fixed_by": "internal/osutil/osutil.go, IsSymlink: the IsExist pre-check is removed, so os.Lstat detects symlinks whatever their target. hasSymlinkInPath relies on this."
+    }
+  ]
+}

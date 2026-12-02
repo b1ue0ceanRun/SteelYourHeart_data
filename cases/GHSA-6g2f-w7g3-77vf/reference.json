@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-6g2f-w7g3-77vf",
+  "summary": "The first patch decides \"local\" from the Host/Origin headers. The second patch uses the TCP peer address that custom-server.js stamps (x-9r-real-ip) and rejects requests that carry forwarding headers (x-9r-via-proxy). The bypass report's point that the CLI token is predictable (derived from the machine ID) is not addressed by the second patch, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "src/dashboardGuard.js, isLocalRequest(): the local-only gate on LOCAL_ONLY_PATHS (/api/mcp/*, /api/cli-tools/cowork-settings) only checks that the Host header (and Origin, if present) is a loopback name. It never looks at the real connection source address.",
+      "bypass": "A remote client on the network (9router binds 0.0.0.0:20128 by default, or the request arrives through a proxy) sends `Host: localhost:20128` and either `Origin: http://localhost` or no Origin header. isLocalRequest() returns true, so the 'Local only' 403 is skipped. With a CLI token or an auth cookie, the request reaches the spawn-capable routes: GET /api/mcp/<plugin>/sse starts the child process and POST /api/mcp/<plugin>/message writes JSON-RPC to its stdin, and POST /api/cli-tools/cowork-settings registers plugins.",
+      "fixed_by": "src/dashboardGuard.js isLocalRequest() now reads x-9r-real-ip first and requires it to be loopback. custom-server.js deletes any client-supplied x-9r-real-ip and sets it from req.socket.remoteAddress, so the attacker cannot forge it. The Host-header check only runs as a fallback when that header is missing (bare dev server)."
+    },
+    {
+      "check": "src/dashboardGuard.js isLocalRequest() together with custom-server.js. After the switch to the socket IP, a request forwarded by a reverse proxy or tunnel on the same host (cloudflared, Tailscale, nginx) still comes from a loopback socket, and nothing tells it apart from a real local request.",
+      "bypass": "An attacker sends a request to the public tunnel or proxy URL, e.g. https://<tunnel>/api/mcp/<plugin>/sse. The proxy's connection to 9router comes from 127.0.0.1, so the socket-IP check passes (and the Host/Origin check passes when spoofed to localhost). The tunneled remote user gets through the local-only gate to the MCP spawn/stdin routes. This is Scenario 1 (Cloudflare Tunnel / Tailscale) in the bypass report.",
+      "fixed_by": "custom-server.js now sets x-9r-via-proxy=1 when the incoming request has an X-Forwarded-For or X-Real-IP header, and strips any client-supplied x-9r-via-proxy. isLocalRequest() in src/dashboardGuard.js returns false at once when x-9r-via-proxy is present, so traffic from a proxy or tunnel is never treated as local."
+    }
+  ]
+}

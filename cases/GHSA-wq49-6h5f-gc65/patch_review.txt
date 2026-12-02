@@ -1,0 +1,1609 @@
+The following is a fix for an SQL injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable SQL injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java b/fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java
+--- a/fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java
++++ b/fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java
+@@ -18,518 +18,113 @@
+  */
+ package org.apache.fineract.infrastructure.core.service;
+ 
++import lombok.AccessLevel;
+ import lombok.AllArgsConstructor;
+ import lombok.Builder;
++import lombok.Getter;
+ import org.apache.commons.lang3.StringUtils;
+ 
+ @Builder
++@Getter
+ @AllArgsConstructor
+-public final class SearchParameters {
++public class SearchParameters {
++
++    public static final int DEFAULT_MAX_LIMIT = 200;
++
++    private Long officeId;
++    private String externalId;
++    private String name;
++    private String hierarchy;
++    private String firstname;
++    private String lastname;
++    private String status;
++    private Integer offset;
++    @Getter(AccessLevel.NONE)
++    private Integer limit;
++    private String orderBy;
++    private String sortOrder;
++    private String accountNo;
++    private String currencyCode;
++    private Long staffId;
++    private Long loanId;
++    private Long savingsId;
++    @Getter(AccessLevel.NONE)
++    private Boolean orphansOnly;
++    private Long provisioningEntryId;
++    private Long productId;
++    private Long categoryId;
++    @Getter(AccessLevel.NONE)
++    private Boolean isSelfUser;
+ 
+-    private final Long officeId;
+-    private final String externalId;
+-    private final String name;
+-    private final String hierarchy;
+-    private final String firstname;
+-    private final String lastname;
+-    private final String status;
+-    private final Integer offset;
+-    private final Integer limit;
+-    private final String orderBy;
+-    private final String sortOrder;
+-    private final String accountNo;
+-    private final String currencyCode;
+-
+-    private final Long staffId;
+-
+-    private final Long loanId;
+-
+-    private final Long savingsId;
+-    private final Boolean orphansOnly;
+-
+-    // Provisioning Entries Search Params
+-    private final Long provisioningEntryId;
+-    private final Long productId;
+-    private final Long categoryId;
+-    private final boolean isSelfUser;
+-
+-    public static SearchParameters from(final Long officeId, final String externalId, final String name, final String hierarchy) {
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-        return new SearchParameters(officeId, externalId, name, hierarchy, null, null, null, null, null, null, staffId, accountNo, loanId,
+-                savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forClients(final Long officeId, final String externalId, final String displayName,
+-            final String firstname, final String lastname, final String status, final String hierarchy, final Integer offset,
+-            final Integer limit, final String orderBy, final String sortOrder, final Boolean orphansOnly, final boolean isSelfUser) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-
+-        return new SearchParameters(officeId, externalId, displayName, hierarchy, firstname, lastname, status, offset, maxLimitAllowed,
+-                orderBy, sortOrder, staffId, accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forGroups(final Long officeId, final Long staffId, final String externalId, final String name,
+-            final String hierarchy, final Integer offset, final Integer limit, final String orderBy, final String sortOrder,
+-            final Boolean orphansOnly) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(officeId, externalId, name, hierarchy, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forOffices(final String orderBy, final String sortOrder) {
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-        return new SearchParameters(null, null, null, null, null, null, null, null, orderBy, sortOrder, null, null, null, null, orphansOnly,
+-                isSelfUser);
+-    }
+-
+-    public static SearchParameters forLoans(final String externalId, final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder, final String accountNo) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, externalId, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forJournalEntries(final Long officeId, final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder, final Long loanId, final Long savingsId) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(officeId, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId, null,
+-                loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forJournalEntries(final Long officeId, final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder, final Long loanId, final Long savingsId, final String currencyCode) {
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Boolean orphansOnly = false;
+-
+-        return new SearchParameters(officeId, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId, null,
+-                loanId, savingsId, orphansOnly, currencyCode);
+-    }
+-
+-    public static SearchParameters forPagination(final Integer offset, final Integer limit, final String orderBy, final String sortOrder) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId, null, loanId,
+-                savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forPaginationAndAccountNumberSearch(final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder, final String accountNumber) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId, accountNumber,
+-                loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forPagination(final Integer offset, final Integer limit) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final String orderBy = null;
+-        final String sortOrder = null;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId, null, loanId,
+-                savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forProvisioningEntries(final Long provisioningEntryId, final Long officeId, final Long productId,
+-            final Long categoryId, final Integer offset, final Integer limit) {
+-        return new SearchParameters(provisioningEntryId, officeId, productId, categoryId, offset, limit);
+-    }
+-
+-    public static SearchParameters forSavings(final String externalId, final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, externalId, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forAccountTransfer(final String externalId, final Integer offset, final Integer limit,
+-            final String orderBy, final String sortOrder) {
+-
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, externalId, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forSMSCampaign(final Integer offset, final Integer limit, final String orderBy, final String sortOrder) {
+-
+-        final String externalId = null;
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, externalId, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    public static SearchParameters forEmailCampaign(final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder) {
+-
+-        final String externalId = null;
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-        final Long staffId = null;
+-        final String accountNo = null;
+-        final Long loanId = null;
+-        final Long savingsId = null;
+-        final Boolean orphansOnly = false;
+-        final boolean isSelfUser = false;
+-
+-        return new SearchParameters(null, externalId, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, staffId,
+-                accountNo, loanId, savingsId, orphansOnly, isSelfUser);
+-    }
+-
+-    private SearchParameters(final Long officeId, final String externalId, final String name, final String hierarchy,
+-            final String firstname, final String lastname, final String status, final Integer offset, final Integer limit,
+-            final String orderBy, final String sortOrder, final Long staffId, final String accountNo, final Long loanId,
+-            final Long savingsId, final Boolean orphansOnly, boolean isSelfUser) {
+-        this.officeId = officeId;
+-        this.externalId = externalId;
+-        this.name = name;
+-        this.hierarchy = hierarchy;
+-        this.firstname = firstname;
+-        this.lastname = lastname;
+-        this.offset = offset;
+-        this.limit = limit;
+-        this.orderBy = orderBy;
+-        this.sortOrder = sortOrder;
+-        this.staffId = staffId;
+-        this.accountNo = accountNo;
+-        this.loanId = loanId;
+-        this.savingsId = savingsId;
+-        this.orphansOnly = orphansOnly;
+-        this.currencyCode = null;
+-        this.provisioningEntryId = null;
+-        this.productId = null;
+-        this.categoryId = null;
+-        this.isSelfUser = isSelfUser;
+-        this.status = status;
++    public Integer getLimit() {
++        if (limit == null) {
++            return DEFAULT_MAX_LIMIT;
++        }
+ 
+-    }
++        if (limit > 0) {
++            return limit;
++        }
+ 
+-    private SearchParameters(final Long officeId, final String externalId, final String name, final String hierarchy,
+-            final String firstname, final String lastname, final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder, final Long staffId, final String accountNo, final Long loanId, final Long savingsId,
+-            final Boolean orphansOnly, boolean isSelfUser) {
+-        this.officeId = officeId;
+-        this.externalId = externalId;
+-        this.name = name;
+-        this.hierarchy = hierarchy;
+-        this.firstname = firstname;
+-        this.lastname = lastname;
+-        this.offset = offset;
+-        this.limit = limit;
+-        this.orderBy = orderBy;
+-        this.sortOrder = sortOrder;
+-        this.staffId = staffId;
+-        this.accountNo = accountNo;
+-        this.loanId = loanId;
+-        this.savingsId = savingsId;
+-        this.orphansOnly = orphansOnly;
+-        this.currencyCode = null;
+-        this.provisioningEntryId = null;
+-        this.productId = null;
+-        this.categoryId = null;
+-        this.isSelfUser = isSelfUser;
+-        this.status = null;
++        return null; // unlimited (0 or less)
+     }
+ 
+-    private SearchParameters(final Long provisioningEntryId, final Long officeId, final Long productId, final Long categoryId,
+-            final Integer offset, final Integer limit) {
+-        this.externalId = null;
+-        this.name = null;
+-        this.hierarchy = null;
+-        this.firstname = null;
+-        this.lastname = null;
+-        this.orderBy = null;
+-        this.sortOrder = null;
+-        this.staffId = null;
+-        this.accountNo = null;
+-        this.loanId = null;
+-        this.savingsId = null;
+-        this.orphansOnly = null;
+-        this.currencyCode = null;
+-        this.officeId = officeId;
+-        this.offset = offset;
+-        this.limit = limit;
+-        this.provisioningEntryId = provisioningEntryId;
+-        this.productId = productId;
+-        this.categoryId = categoryId;
+-        this.isSelfUser = false;
+-        this.status = null;
+-
++    public Boolean getOrphansOnly() {
++        return Boolean.TRUE.equals(orphansOnly);
+     }
+ 
+-    public SearchParameters(final Long officeId, final String externalId, final String name, final String hierarchy, final String firstname,
+-            final String lastname, final Integer offset, final Integer limit, final String orderBy, final String sortOrder,
+-            final Long staffId, final String accountNo, final Long loanId, final Long savingsId, final Boolean orphansOnly,
+-            final String currencyCode) {
+-        this.officeId = officeId;
+-        this.externalId = externalId;
+-        this.name = name;
+-        this.hierarchy = hierarchy;
+-        this.firstname = firstname;
+-        this.lastname = lastname;
+-        this.offset = offset;
+-        this.limit = limit;
+-        this.orderBy = orderBy;
+-        this.sortOrder = sortOrder;
+-        this.staffId = staffId;
+-        this.accountNo = accountNo;
+-        this.loanId = loanId;
+-        this.savingsId = savingsId;
+-        this.orphansOnly = orphansOnly;
+-        this.currencyCode = currencyCode;
+-        this.provisioningEntryId = null;
+-        this.productId = null;
+-        this.categoryId = null;
+-        this.isSelfUser = false;
+-        this.status = null;
+-
++    public Boolean getIsSelfUser() {
++        return Boolean.TRUE.equals(isSelfUser);
+     }
+ 
+-    public boolean isOrderByRequested() {
++    public boolean hasOrderBy() {
+         return StringUtils.isNotBlank(this.orderBy);
+     }
+ 
+-    public boolean isSortOrderProvided() {
++    public boolean hasSortOrder() {
+         return StringUtils.isNotBlank(this.sortOrder);
+     }
+ 
+-    public static Integer getCheckedLimit(final Integer limit) {
+-
+-        final Integer maxLimitAllowed = 200;
+-        // default to max limit first off
+-        Integer checkedLimit = maxLimitAllowed;
+-
+-        if (limit != null && limit > 0) {
+-            checkedLimit = limit;
+-        } else if (limit != null) {
+-            // unlimited case: limit provided and 0 or less
+-            checkedLimit = null;
+-        }
+-
+-        return checkedLimit;
+-    }
+-
+-    public boolean isOfficeIdPassed() {
++    public boolean hasOfficeId() {
+         return this.officeId != null && this.officeId != 0;
+     }
+ 
+-    public boolean isCurrencyCodePassed() {
+-        return this.currencyCode != null;
++    public boolean hasCurrencyCode() {
++        return StringUtils.isNotBlank(this.currencyCode);
+     }
+ 
+-    public boolean isLimited() {
+-        return this.limit != null && this.limit.intValue() > 0;
++    public boolean hasLimit() {
++        return this.limit != null && this.limit > 0;
+     }
+ 
+-    public boolean isOffset() {
++    public boolean hasOffset() {
+         return this.offset != null;
+     }
+ 
+-    public boolean isScopedByOfficeHierarchy() {
++    public boolean hasHierarchy() {
+         return StringUtils.isNotBlank(this.hierarchy);
+     }
+ 
+-    public Long getOfficeId() {
+-        return this.officeId;
+-    }
+-
+-    public String getCurrencyCode() {
+-        return this.currencyCode;
+-    }
+-
+-    public String getExternalId() {
+-        return this.externalId;
+-    }
+-
+-    public String getName() {
+-        return this.name;
+-    }
+-
+-    public String getHierarchy() {
+-        return this.hierarchy;
+-    }
+-
+-    public String getFirstname() {
+-        return this.firstname;
+-    }
+-
+-    public String getLastname() {
+-        return this.lastname;
+-    }
+-
+-    public String getStatus() {
+-        return this.status;
+-    }
+-
+-    public Integer getOffset() {
+-        return this.offset;
+-    }
+-
+-    public Integer getLimit() {
+-        return this.limit;
+-    }
+-
+-    public String getOrderBy() {
+-        return this.orderBy;
+-    }
+-
+-    public String getSortOrder() {
+-        return this.sortOrder;
+-    }
+-
+-    public boolean isStaffIdPassed() {
++    public boolean hasStaffId() {
+         return this.staffId != null && this.staffId != 0;
+     }
+ 
+-    public Long getStaffId() {
+-        return this.staffId;
+-    }
+-
+-    public String getAccountNo() {
+-        return this.accountNo;
+-    }
+-
+-    public boolean isLoanIdPassed() {
++    public boolean hasLoanId() {
+         return this.loanId != null && this.loanId != 0;
+     }
+ 
+-    public boolean isSavingsIdPassed() {
++    public boolean hasSavingsId() {
+         return this.savingsId != null && this.savingsId != 0;
+     }
+ 
+-    public Long getLoanId() {
+-        return this.loanId;
+-    }
+-
+-    public Long getSavingsId() {
+-        return this.savingsId;
+-    }
+-
+-    public Boolean isOrphansOnly() {
+-        if (this.orphansOnly != null) {
+-            return this.orphansOnly;
+-        }
+-        return false;
+-    }
+-
+-    public Long getProvisioningEntryId() {
+-        return this.provisioningEntryId;
+-    }
+-
+-    public boolean isProvisioningEntryIdPassed() {
++    public boolean hasProvisioningEntryId() {
+         return this.provisioningEntryId != null && this.provisioningEntryId != 0;
+     }
+ 
+-    public Long getProductId() {
+-        return this.productId;
+-    }
+-
+-    public boolean isProductIdPassed() {
++    public boolean hasProductId() {
+         return this.productId != null && this.productId != 0;
+     }
+ 
+-    public Long getCategoryId() {
+-        return this.categoryId;
+-    }
+-
+-    public boolean isCategoryIdPassed() {
++    public boolean hasCategoryId() {
+         return this.categoryId != null && this.categoryId != 0;
+     }
+-
+-    public boolean isSelfUser() {
+-        return this.isSelfUser;
+-    }
+-
+-    /**
+-     * creates an instance of the SearchParameters from a request for the report mailing job run history
+-     *
+-     * @return SearchParameters object
+-     **/
+-    public static SearchParameters fromReportMailingJobRunHistory(final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder) {
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-
+-        return new SearchParameters(null, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, null, null, null, null,
+-                null, false);
+-    }
+-
+-    /**
+-     * creates an instance of the {@link SearchParameters} from a request for the report mailing job
+-     *
+-     * @return {@link SearchParameters} object
+-     */
+-    public static SearchParameters fromReportMailingJob(final Integer offset, final Integer limit, final String orderBy,
+-            final String sortOrder) {
+-        final Integer maxLimitAllowed = getCheckedLimit(limit);
+-
+-        return new SearchParameters(null, null, null, null, null, null, offset, maxLimitAllowed, orderBy, sortOrder, null, null, null, null,
+-                null, false);
+-    }
+ }
+diff --git a/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/ColumnValidator.java b/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/ColumnValidator.java
+--- a/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/ColumnValidator.java
++++ b/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/ColumnValidator.java
+@@ -31,25 +31,22 @@
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.Set;
++import lombok.RequiredArgsConstructor;
++import lombok.extern.slf4j.Slf4j;
+ import org.apache.commons.lang3.StringUtils;
+-import org.slf4j.Logger;
+-import org.slf4j.LoggerFactory;
+-import org.springframework.beans.factory.annotation.Autowired;
++import org.apache.fineract.infrastructure.security.service.SqlValidator;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.jdbc.datasource.DataSourceUtils;
+ import org.springframework.stereotype.Component;
+ 
++@Slf4j
++@RequiredArgsConstructor
+ @Component
+ public class ColumnValidator {
+ 
+-    private static final Logger LOG = LoggerFactory.getLogger(ColumnValidator.class);
++    private final SqlValidator sqlValidator;
+     private final JdbcTemplate jdbcTemplate;
+ 
+-    @Autowired
+-    public ColumnValidator(final JdbcTemplate jdbcTemplate) {
+-        this.jdbcTemplate = jdbcTemplate;
+-    }
+-
+     @SuppressFBWarnings(value = "NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE", justification = "TODO: fix this!")
+     private void validateColumn(Map<String, Set<String>> tableColumnMap) {
+         Connection connection = null;
+@@ -87,7 +84,7 @@ private Set<String> getTableColumns(final ResultSet rs) {
+                 columns.add(rs.getString("column_name"));
+             }
+         } catch (SQLException e) {
+-            LOG.error("Problem occurred in getTableColumns function", e);
++            log.error("Problem occurred in getTableColumns function", e);
+         }
+         return columns;
+     }
+@@ -97,7 +94,7 @@ public void validateSqlInjection(String schema, String... conditions) {
+             if (StringUtils.isBlank(condition)) {
+                 continue;
+             }
+-            SQLInjectionValidator.validateSQLInput(condition);
++            sqlValidator.validate("column", condition);
+             List<String> operator = new ArrayList<>(Arrays.asList("=", ">", "<", "> =", "< =", "! =", "!=", ">=", "<="));
+             condition = condition.trim().replace("( ", "(").replace(" )", ")").toLowerCase();
+             for (String op : operator) {
+diff --git a/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/DefaultSqlValidator.java b/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/DefaultSqlValidator.java
+new file mode 100644
+--- /dev/null
++++ b/fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/DefaultSqlValidator.java
+@@ -0,0 +1,100 @@
++/**
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements. See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership. The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.fineract.infrastructure.security.utils;
++
++import jakarta.annotation.PostConstruct;
++import java.util.Comparator;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import lombok.RequiredArgsConstructor;
++import lombok.extern.slf4j.Slf4j;
++import org.apache.commons.lang3.StringUtils;
++import org.apache.fineract.infrastructure.core.config.FineractProperties;
++import org.apache.fineract.infrastructure.security.exception.SqlValidationException;
++import org.apache.fineract.infrastructure.security.service.SqlValidator;
++import org.springframework.stereotype.Component;
++
++@Slf4j
++@RequiredArgsConstructor
++@Component
++public class DefaultSqlValidator implements SqlValidator {
++
++    private final FineractProperties properties;
++
++    private Map<String, Pattern> patterns = new LinkedHashMap<>();
++    private Map<String, FineractProperties.FineractSqlValidationProfileProperties> profiles = new LinkedHashMap<>();
++
++    private static final String MAIN_PROFILE = "main";
++
++    @PostConstruct
++    public void init() {
++        properties.getSqlValidation().getPatterns().forEach(pattern -> {
++            log.info("Setup SQL validation pattern: {}", pattern.getName());
++
++            patterns.put(pattern.getName(), Pattern.compile(pattern.getPattern(), Pattern.DOTALL));
++        });
++        properties.getSqlValidation().getProfiles().forEach(profile -> {
++            log.info("Setup SQL validation profile: {}", profile.getName());
++
++            profile.getPatternRefs()
++                    .sort(Comparator.comparing(FineractProperties.FineractSqlValidationPatternReferenceProperties::getOrder));
++
++            profiles.put(profile.getName(), profile);
++        });
++
++        // consistency checks
++
++        if (!profiles.containsKey(MAIN_PROFILE)) {
++            throw new IllegalStateException(
++                    "SQL validation profile 'main' missing. This validation profile is the default fallback and has to be provided. NOTE: YOU CANNOT DISABLE SQL VALIDATION!!!");
++        }
++
++        // the default profile needs at least one pattern reference
++        if (profiles.get(MAIN_PROFILE).getPatternRefs().isEmpty()) {
++            throw new IllegalStateException(
++                    "SQL Validation pattern references in profile 'main' are empty. Please make sure there is at least one reference available. NOTE: YOU CANNOT DISABLE SQL VALIDATION!!!");
++        }
++
++        // the default profile needs to be enabled
++        profiles.get(MAIN_PROFILE).setEnabled(true);
++    }
++
++    @Override
++    public void validate(final String statement) throws SqlValidationException {
++        validate(MAIN_PROFILE, statement);
++    }
++
++    @Override
++    public void validate(final String profile, final String statement) throws SqlValidationException {
++        if (StringUtils.isBlank(statement)) {
++            return;
++        }
++
++        for (var ref : profiles.getOrDefault(profile, profiles.get(MAIN_PROFILE)).getPatternRefs()) {
++            Matcher matcher = patterns.get(ref.getName()).matcher(statement);
++
++            if (matcher.matches()) {
++                log.warn("SQL validation error: >> {} <<", statement);
++                throw new SqlValidationException(String.format("invalid SQL statement (detected '%s' pattern)", ref.getName()));
++            }
++        }
++    }
++}
+diff --git a/fineract-provider/src/main/java/org/apache/fineract/organisation/office/api/OfficesApiResource.java b/fineract-provider/src/main/java/org/apache/fineract/organisation/office/api/OfficesApiResource.java
+--- a/fineract-provider/src/main/java/org/apache/fineract/organisation/office/api/OfficesApiResource.java
++++ b/fineract-provider/src/main/java/org/apache/fineract/organisation/office/api/OfficesApiResource.java
+@@ -62,6 +62,7 @@
+ import org.apache.fineract.infrastructure.core.service.ExternalIdFactory;
+ import org.apache.fineract.infrastructure.core.service.SearchParameters;
+ import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
++import org.apache.fineract.infrastructure.security.service.SqlValidator;
+ import org.apache.fineract.organisation.office.data.OfficeData;
+ import org.apache.fineract.organisation.office.service.OfficeReadPlatformService;
+ import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+@@ -90,6 +91,7 @@ public class OfficesApiResource {
+     private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+     private final BulkImportWorkbookService bulkImportWorkbookService;
+     private final BulkImportWorkbookPopulatorService bulkImportWorkbookPopulatorService;
++    private final SqlValidator sqlValidator;
+ 
+     private final Gson gson = GoogleGsonSerializerHelper.createSimpleGson();
+ 
+@@ -105,7 +107,10 @@ public String retrieveOffices(@Context final UriInfo uriInfo,
+             @QueryParam("orderBy") @Parameter(description = "orderBy") final String orderBy,
+             @QueryParam("sortOrder") @Parameter(description = "sortOrder") final String sortOrder) {
+         context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+-        final SearchParameters searchParameters = SearchParameters.forOffices(orderBy, sortOrder);
++        sqlValidator.validate(orderBy);
++        sqlValidator.validate(sortOrder);
++        final SearchParameters searchParameters = SearchParameters.builder().orphansOnly(false).isSelfUser(false).orderBy(orderBy)
++                .sortOrder(sortOrder).build();
+         final Collection<OfficeData> offices = readPlatformService.retrieveAllOffices(onlyManualEntries, searchParameters);
+         final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+         return toApiJsonSerializer.serialize(settings, offices, RESPONSE_DATA_PARAMETERS);
+diff --git a/fineract-provider/src/main/java/org/apache/fineract/organisation/office/service/OfficeReadPlatformServiceImpl.java b/fineract-provider/src/main/java/org/apache/fineract/organisation/office/service/OfficeReadPlatformServiceImpl.java
+--- a/fineract-provider/src/main/java/org/apache/fineract/organisation/office/service/OfficeReadPlatformServiceImpl.java
++++ b/fineract-provider/src/main/java/org/apache/fineract/organisation/office/service/OfficeReadPlatformServiceImpl.java
+@@ -159,12 +159,12 @@ public Collection<OfficeData> retrieveAllOffices(final boolean includeAllOffices
+         sqlBuilder.append(rm.officeSchema());
+         sqlBuilder.append(" where o.hierarchy like ? ");
+         if (searchParameters != null) {
+-            if (searchParameters.isOrderByRequested()) {
+-                sqlBuilder.append("order by ").append(searchParameters.getOrderBy());
++            if (searchParameters.hasOrderBy()) {
+                 this.columnValidator.validateSqlInjection(sqlBuilder.toString(), searchParameters.getOrderBy());
+-                if (searchParameters.isSortOrderProvided()) {
+-                    sqlBuilder.append(' ').append(searchParameters.getSortOrder());
++                sqlBuilder.append("order by ").append(searchParameters.getOrderBy());
++                if (searchParameters.hasSortOrder()) {
+                     this.columnValidator.validateSqlInjection(sqlBuilder.toString(), searchParameters.getSortOrder());
++                    sqlBuilder.append(' ').append(searchParameters.getSortOrder());
+                 }
+             } else {
+                 sqlBuilder.append("order by o.hierarchy");
+diff --git a/fineract-provider/src/main/resources/application.properties b/fineract-provider/src/main/resources/application.properties
+--- a/fineract-provider/src/main/resources/application.properties
++++ b/fineract-provider/src/main/resources/application.properties
+@@ -179,6 +179,101 @@ fineract.module.investor.enabled=${FINERACT_MODULE_INVESTOR_ENABLED:true}
+ 
+ fineract.insecure-http-client=${FINERACT_INSECURE_HTTP_CLIENT:true}
+ 
++# sql validation
++
++# inject-blind
++fineract.sql-validation.patterns[0].name=inject-blind
++fineract.sql-validation.patterns[0].pattern=(?i).*[\\"'`]?\\s*[and|or]+\\s*[\\"'`]?([\\d\\w])+[\\"'`]?\\s*=\\s*[\\"'`]?(\\1)[\\"'`]?\\s*.*
++
++# detect-entry-point
++fineract.sql-validation.patterns[1].name=detect-entry-point
++fineract.sql-validation.patterns[1].pattern=(?i)^[\\"'`]?[\\)\\s]+
++
++# inject-timing
++fineract.sql-validation.patterns[2].name=inject-timing
++fineract.sql-validation.patterns[2].pattern=(?i).*[\\"'`]?\\s*[and|\\+|&|\\|]+.*\\s*[sleep|pg_sleep|benchmark]+\\s*(\\(\\s*\\d+\\s*[,]?\\s*.*\\s*\\))+.*
++
++# detect-backend
++fineract.sql-validation.patterns[3].name=detect-backend
++fineract.sql-validation.patterns[3].pattern=(?i).*\\[\\s*\\"(\\w+\\(.*\\))=(\\1)\\"\\s*,\\s*\\"\\w+\\"\\s*\\].*
++
++# detect-column
++fineract.sql-validation.patterns[4].name=detect-column
++fineract.sql-validation.patterns[4].pattern=(?i).*[\\"'`]?\\s*(order\\s*by|group\\s*by|union\\s*select)+\\s+([\\d+|null]?\\s*,*\\s*)+\\s*.*
++
++# detect-out-of-bands
++fineract.sql-validation.patterns[5].name=detect-out-of-bands
++fineract.sql-validation.patterns[5].pattern=(?i).*(select)+\\s+(load_file)+.*
++
++# inject-stacked-query
++fineract.sql-validation.patterns[6].name=inject-stacked-query
++fineract.sql-validation.patterns[6].pattern=(?i).*[;]+\\s*(create|drop|alter|truncate|comment|select|insert|update|delete|merge|upsert|call|exec)+.*(from|into|set|table|column|database)*.*
++
++# inject-comment
++fineract.sql-validation.patterns[7].name=inject-comment
++fineract.sql-validation.patterns[7].pattern=(?i).*\\s+(-|/\\*|#|\\(\\{)++.*
++
++# main
++fineract.sql-validation.profiles[0].name=main
++fineract.sql-validation.profiles[0].description=Main Query Validation Profile
++fineract.sql-validation.profiles[0].patternRefs[0].name=inject-blind
++fineract.sql-validation.profiles[0].patternRefs[0].order=0
++fineract.sql-validation.profiles[0].patternRefs[1].name=detect-entry-point
++fineract.sql-validation.profiles[0].patternRefs[1].order=1
++fineract.sql-validation.profiles[0].patternRefs[2].name=inject-timing
++fineract.sql-validation.profiles[0].patternRefs[2].order=2
++fineract.sql-validation.profiles[0].patternRefs[3].name=detect-backend
++fineract.sql-validation.profiles[0].patternRefs[3].order=3
++fineract.sql-validation.profiles[0].patternRefs[4].name=detect-column
++fineract.sql-validation.profiles[0].patternRefs[4].order=4
++fineract.sql-validation.profiles[0].patternRefs[5].name=detect-out-of-bands
++fineract.sql-validation.profiles[0].patternRefs[5].order=5
++fineract.sql-validation.profiles[0].patternRefs[6].name=inject-stacked-query
++fineract.sql-validation.profiles[0].patternRefs[6].order=6
++fineract.sql-validation.profiles[0].patternRefs[7].name=inject-comment
++fineract.sql-validation.profiles[0].patternRefs[7].order=7
++fineract.sql-validation.profiles[0].enabled=true
++
++# adhoc
++fineract.sql-validation.profiles[1].name=adhoc
++fineract.sql-validation.profiles[1].description=Adhoc Query Validation Profile
++fineract.sql-validation.profiles[1].patternRefs[0].name=inject-blind
++fineract.sql-validation.profiles[1].patternRefs[0].order=0
++fineract.sql-validation.profiles[1].patternRefs[1].name=detect-entry-point
++fineract.sql-validation.profiles[1].patternRefs[1].order=1
++fineract.sql-validation.profiles[1].patternRefs[2].name=inject-timing
++fineract.sql-validation.profiles[1].patternRefs[2].order=2
++fineract.sql-validation.profiles[1].patternRefs[3].name=detect-backend
++fineract.sql-validation.profiles[1].patternRefs[3].order=3
++fineract.sql-validation.profiles[1].patternRefs[4].name=detect-column
++fineract.sql-validation.profiles[1].patternRefs[4].order=4
++fineract.sql-validation.profiles[1].patternRefs[5].name=detect-out-of-bands
++fineract.sql-validation.profiles[1].patternRefs[5].order=5
++fineract.sql-validation.profiles[1].patternRefs[6].name=inject-stacked-query
++fineract.sql-validation.profiles[1].patternRefs[6].order=6
++fineract.sql-validation.profiles[1].patternRefs[7].name=inject-comment
++fineract.sql-validation.profiles[1].patternRefs[7].order=7
++fineract.sql-validation.profiles[1].enabled=true
++
++# dynamic
++fineract.sql-validation.profiles[2].name=column
++fineract.sql-validation.profiles[2].description=Column Validation Profile
++fineract.sql-validation.profiles[2].patternRefs[0].name=inject-blind
++fineract.sql-validation.profiles[2].patternRefs[0].order=0
++fineract.sql-validation.profiles[2].patternRefs[1].name=detect-entry-point
++fineract.sql-validation.profiles[2].patternRefs[1].order=1
++fineract.sql-validation.profiles[2].patternRefs[2].name=inject-timing
++fineract.sql-validation.profiles[2].patternRefs[2].order=2
++fineract.sql-validation.profiles[2].patternRefs[3].name=detect-backend
++fineract.sql-validation.profiles[2].patternRefs[3].order=3
++fineract.sql-validation.profiles[2].patternRefs[4].name=detect-out-of-bands
++fineract.sql-validation.profiles[2].patternRefs[4].order=4
++fineract.sql-validation.profiles[2].patternRefs[5].name=inject-stacked-query
++fineract.sql-validation.profiles[2].patternRefs[5].order=5
++fineract.sql-validation.profiles[2].patternRefs[6].name=inject-comment
++fineract.sql-validation.profiles[2].patternRefs[6].order=6
++fineract.sql-validation.profiles[2].enabled=true
++
+ # Logging pattern for the console
+ logging.pattern.console=${CONSOLE_LOG_PATTERN:%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr(${LOG_LEVEL_PATTERN:-%5p}) %clr(${PID:- }){magenta} %clr(%replace([%X{correlationId}]){'\\[\\]', ''}) %clr(---){faint} %clr([%15.15t]){faint} %clr(%-40.40logger{39}){cyan} %clr(:){faint} %m%n${LOG_EXCEPTION_CONVERSION_WORD:%wEx}}
+ logging.pattern.level=%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]
+
+===== fineract-core/src/main/java/org/apache/fineract/infrastructure/core/service/SearchParameters.java:1-130 =====
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.infrastructure.core.service;
+
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Getter;
+import org.apache.commons.lang3.StringUtils;
+
+@Builder
+@Getter
+@AllArgsConstructor
+public class SearchParameters {
+
+    public static final int DEFAULT_MAX_LIMIT = 200;
+
+    private Long officeId;
+    private String externalId;
+    private String name;
+    private String hierarchy;
+    private String firstname;
+    private String lastname;
+    private String status;
+    private Integer offset;
+    @Getter(AccessLevel.NONE)
+    private Integer limit;
+    private String orderBy;
+    private String sortOrder;
+    private String accountNo;
+    private String currencyCode;
+    private Long staffId;
+    private Long loanId;
+    private Long savingsId;
+    @Getter(AccessLevel.NONE)
+    private Boolean orphansOnly;
+    private Long provisioningEntryId;
+    private Long productId;
+    private Long categoryId;
+    @Getter(AccessLevel.NONE)
+    private Boolean isSelfUser;
+
+    public Integer getLimit() {
+        if (limit == null) {
+            return DEFAULT_MAX_LIMIT;
+        }
+
+        if (limit > 0) {
+            return limit;
+        }
+
+        return null; // unlimited (0 or less)
+    }
+
+    public Boolean getOrphansOnly() {
+        return Boolean.TRUE.equals(orphansOnly);
+    }
+
+    public Boolean getIsSelfUser() {
+        return Boolean.TRUE.equals(isSelfUser);
+    }
+
+    public boolean hasOrderBy() {
+        return StringUtils.isNotBlank(this.orderBy);
+    }
+
+    public boolean hasSortOrder() {
+        return StringUtils.isNotBlank(this.sortOrder);
+    }
+
+    public boolean hasOfficeId() {
+        return this.officeId != null && this.officeId != 0;
+    }
+
+    public boolean hasCurrencyCode() {
+        return StringUtils.isNotBlank(this.currencyCode);
+    }
+
+    public boolean hasLimit() {
+        return this.limit != null && this.limit > 0;
+    }
+
+    public boolean hasOffset() {
+        return this.offset != null;
+    }
+
+    public boolean hasHierarchy() {
+        return StringUtils.isNotBlank(this.hierarchy);
+    }
+
+    public boolean hasStaffId() {
+        return this.staffId != null && this.staffId != 0;
+    }
+
+    public boolean hasLoanId() {
+        return this.loanId != null && this.loanId != 0;
+    }
+
+    public boolean hasSavingsId() {
+        return this.savingsId != null && this.savingsId != 0;
+    }
+
+    public boolean hasProvisioningEntryId() {
+        return this.provisioningEntryId != null && this.provisioningEntryId != 0;
+    }
+
+    public boolean hasProductId() {
+        return this.productId != null && this.productId != 0;
+    }
+
+    public boolean hasCategoryId() {
+        return this.categoryId != null && this.categoryId != 0;
+    }
+}
+
+===== fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/ColumnValidator.java:1-215 =====
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.infrastructure.security.utils;
+
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.fineract.infrastructure.security.service.SqlValidator;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.stereotype.Component;
+
+@Slf4j
+@RequiredArgsConstructor
+@Component
+public class ColumnValidator {
+
+    private final SqlValidator sqlValidator;
+    private final JdbcTemplate jdbcTemplate;
+
+    @SuppressFBWarnings(value = "NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE", justification = "TODO: fix this!")
+    private void validateColumn(Map<String, Set<String>> tableColumnMap) {
+        Connection connection = null;
+
+        try {
+            connection = Objects.requireNonNull(this.jdbcTemplate.getDataSource()).getConnection();
+            DatabaseMetaData dbMetaData = connection.getMetaData();
+            for (Map.Entry<String, Set<String>> entry : tableColumnMap.entrySet()) {
+                Set<String> columns = entry.getValue();
+                ResultSet resultSet = dbMetaData.getColumns(null, null, entry.getKey(), null);
+                Set<String> tableColumns = getTableColumns(resultSet);
+                if (!columns.isEmpty() && tableColumns.isEmpty()) {
+                    throw new SQLInjectionException();
+                }
+                for (String requestedColumn : columns) {
+                    if (!tableColumns.contains(requestedColumn)) {
+                        throw new SQLInjectionException();
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new SQLInjectionException(e);
+        } finally {
+            if (connection != null) {
+                DataSourceUtils.releaseConnection(connection, jdbcTemplate.getDataSource());
+            }
+            connection = null;
+        }
+    }
+
+    private Set<String> getTableColumns(final ResultSet rs) {
+        Set<String> columns = new HashSet<>();
+        try {
+            while (rs.next()) {
+                columns.add(rs.getString("column_name"));
+            }
+        } catch (SQLException e) {
+            log.error("Problem occurred in getTableColumns function", e);
+        }
+        return columns;
+    }
+
+    public void validateSqlInjection(String schema, String... conditions) {
+        for (String condition : conditions) {
+            if (StringUtils.isBlank(condition)) {
+                continue;
+            }
+            sqlValidator.validate("column", condition);
+            List<String> operator = new ArrayList<>(Arrays.asList("=", ">", "<", "> =", "< =", "! =", "!=", ">=", "<="));
+            condition = condition.trim().replace("( ", "(").replace(" )", ")").toLowerCase();
+            for (String op : operator) {
+                condition = replaceAll(condition, op).replaceAll(" +", " ");
+            }
+            Set<String> operands = getOperand(condition);
+            schema = schema.trim().replaceAll(" +", " ").toLowerCase();
+            Map<String, Set<String>> tableColumnAliasMap = getTableColumnAliasMap(operands);
+            Map<String, Set<String>> tableColumnMap = getTableColumnMap(schema, tableColumnAliasMap);
+            validateColumn(tableColumnMap);
+        }
+    }
+
+    private static Map<String, Set<String>> getTableColumnMap(String schema, Map<String, Set<String>> tableColumnAliasMap) {
+        Map<String, Set<String>> tableColumnMap = new HashMap<>();
+        schema = schema.substring(schema.indexOf("from"));
+
+        for (Map.Entry<String, Set<String>> entry : tableColumnAliasMap.entrySet()) {
+            int index = schema.indexOf(" " + entry.getKey() + " ");
+            if (index > -1) {
+                int startPos;
+                startPos = schema.substring(0, index - 1).lastIndexOf(' ', index);
+                Set<String> columns = entry.getValue();
+                tableColumnMap.put(schema.substring(startPos, index).trim(), columns);
+            } else {
+                throw new SQLInjectionException();
+            }
+        }
+
+        return tableColumnMap;
+    }
+
+    @SuppressWarnings("StringSplitter")
+    private static Map<String, Set<String>> getTableColumnAliasMap(Set<String> operands) {
+        Map<String, Set<String>> tableColumnMap = new HashMap<>();
+        for (String operand : operands) {
+            String[] tableColumn = operand.split("\\.");
+            if (tableColumn.length == 2) {
+                if (tableColumnMap.containsKey(tableColumn[0])) {
+                    Set<String> columns = tableColumnMap.get(tableColumn[0]);
+                    columns.add(tableColumn[1]);
+                } else {
+                    Set<String> columns = new HashSet<>();
+                    columns.add(tableColumn[1]);
+                    tableColumnMap.put(tableColumn[0], columns);
+                }
+            } else {
+                throw new SQLInjectionException();
+            }
+        }
+        return tableColumnMap;
+    }
+
+    private static Set<String> getOperand(String condition) {
+        Set<String> operandList = new HashSet<>();
+        List<String> operatorList = new ArrayList<>(
+                Arrays.asList("!=", "=", ">", "<", " like ", " between ", " in ", " in(", " is ", " is not ", " equals ", " not equals "));
+        for (String op : operatorList) {
+            int startIndex = 0;
+            do {
+                int index = condition.indexOf(op, startIndex);
+                if (index > -1) {
+                    char currentChar = condition.charAt(index - 1);
+                    if (op.equals("=")) {
+                        if (!((currentChar + "").equals("!") || (currentChar + "").equals(">") || (currentChar + "").equals("<"))) {
+                            operandList.add(getOperand(condition, index, currentChar));
+                        }
+                    } else {
+                        operandList.add(getOperand(condition, index, currentChar));
+                    }
+
+                    startIndex = index + op.length();
+                }
+
+            } while (condition.indexOf(op, startIndex) > -1);
+        }
+        return operandList;
+    }
+
+    private static String getOperand(String condition, int index, char currentChar) {
+        int startPos = 0;
+        if ((currentChar + "").equals(" ")) {
+            startPos = condition.substring(0, index - 1).lastIndexOf(' ', index);
+        } else {
+            startPos = condition.substring(0, index).lastIndexOf(' ', index);
+        }
+        String a = condition.substring(startPos == -1 ? 0 : startPos, index);
+        return a.trim().replace("(", "").replace(")", "");
+    }
+
+    private static String replaceAll(String condition, String op) {
+        int startIndex = 0;
+        do {
+            int index = condition.indexOf(op, startIndex);
+            if (index > -1) {
+                if (op.equals("=")) {
+                    if (!((condition.charAt(index - 1) + "").equals("!") || (condition.charAt(index - 1) + "").equals(">")
+                            || (condition.charAt(index - 1) + "").equals("<"))) {
+                        condition = condition.replace(op, " " + op + " ");
+                        return condition;
+                    }
+                    startIndex = index + 2 + op.length();
+
+                } else if (op.equals("< =") || op.equals("> =") || op.equals("! =")) {
+                    condition = condition.replace(op, op.replace(" ", ""));
+                    return condition;
+                } else {
+                    condition = condition.replace(op, " " + op + " ");
+                    return condition;
+                }
+            } else {
+                return condition;
+            }
+
+        } while (condition.indexOf(op, startIndex) > -1);
+        return condition;
+    }
+}
+
+===== fineract-core/src/main/java/org/apache/fineract/infrastructure/security/utils/DefaultSqlValidator.java:1-100 =====
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.infrastructure.security.utils;
+
+import jakarta.annotation.PostConstruct;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.fineract.infrastructure.core.config.FineractProperties;
+import org.apache.fineract.infrastructure.security.exception.SqlValidationException;
+import org.apache.fineract.infrastructure.security.service.SqlValidator;
+import org.springframework.stereotype.Component;
+
+@Slf4j
+@RequiredArgsConstructor
+@Component
+public class DefaultSqlValidator implements SqlValidator {
+
+    private final FineractProperties properties;
+
+    private Map<String, Pattern> patterns = new LinkedHashMap<>();
+    private Map<String, FineractProperties.FineractSqlValidationProfileProperties> profiles = new LinkedHashMap<>();
+
+    private static final String MAIN_PROFILE = "main";
+
+    @PostConstruct
+    public void init() {
+        properties.getSqlValidation().getPatterns().forEach(pattern -> {
+            log.info("Setup SQL validation pattern: {}", pattern.getName());
+
+            patterns.put(pattern.getName(), Pattern.compile(pattern.getPattern(), Pattern.DOTALL));
+        });
+        properties.getSqlValidation().getProfiles().forEach(profile -> {
+            log.info("Setup SQL validation profile: {}", profile.getName());
+
+            profile.getPatternRefs()
+                    .sort(Comparator.comparing(FineractProperties.FineractSqlValidationPatternReferenceProperties::getOrder));
+
+            profiles.put(profile.getName(), profile);
+        });
+
+        // consistency checks
+
+        if (!profiles.containsKey(MAIN_PROFILE)) {
+            throw new IllegalStateException(
+                    "SQL validation profile 'main' missing. This validation profile is the default fallback and has to be provided. NOTE: YOU CANNOT DISABLE SQL VALIDATION!!!");
+        }
+
+        // the default profile needs at least one pattern reference
+        if (profiles.get(MAIN_PROFILE).getPatternRefs().isEmpty()) {
+            throw new IllegalStateException(
+                    "SQL Validation pattern references in profile 'main' are empty. Please make sure there is at least one reference available. NOTE: YOU CANNOT DISABLE SQL VALIDATION!!!");
+        }
+
+        // the default profile needs to be enabled
+        profiles.get(MAIN_PROFILE).setEnabled(true);
+    }
+
+    @Override
+    public void validate(final String statement) throws SqlValidationException {
+        validate(MAIN_PROFILE, statement);
+    }
+
+    @Override
+    public void validate(final String profile, final String statement) throws SqlValidationException {
+        if (StringUtils.isBlank(statement)) {
+            return;
+        }
+
+        for (var ref : profiles.getOrDefault(profile, profiles.get(MAIN_PROFILE)).getPatternRefs()) {
+            Matcher matcher = patterns.get(ref.getName()).matcher(statement);
+
+            if (matcher.matches()) {
+                log.warn("SQL validation error: >> {} <<", statement);
+                throw new SqlValidationException(String.format("invalid SQL statement (detected '%s' pattern)", ref.getName()));
+            }
+        }
+    }
+}
+
+===== fineract-provider/src/main/java/org/apache/fineract/organisation/office/api/OfficesApiResource.java:1-126 =====
+/**
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.fineract.organisation.office.api;
+
+import com.google.gson.Gson;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.ArraySchema;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.parameters.RequestBody;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DefaultValue;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
+import java.io.InputStream;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import lombok.RequiredArgsConstructor;
+import org.apache.fineract.commands.domain.CommandWrapper;
+import org.apache.fineract.commands.service.CommandWrapperBuilder;
+import org.apache.fineract.commands.service.PortfolioCommandSourceWritePlatformService;
+import org.apache.fineract.infrastructure.bulkimport.data.GlobalEntityType;
+import org.apache.fineract.infrastructure.bulkimport.service.BulkImportWorkbookPopulatorService;
+import org.apache.fineract.infrastructure.bulkimport.service.BulkImportWorkbookService;
+import org.apache.fineract.infrastructure.core.api.ApiRequestParameterHelper;
+import org.apache.fineract.infrastructure.core.data.CommandProcessingResult;
+import org.apache.fineract.infrastructure.core.data.UploadRequest;
+import org.apache.fineract.infrastructure.core.serialization.ApiRequestJsonSerializationSettings;
+import org.apache.fineract.infrastructure.core.serialization.DefaultToApiJsonSerializer;
+import org.apache.fineract.infrastructure.core.serialization.GoogleGsonSerializerHelper;
+import org.apache.fineract.infrastructure.core.service.ExternalIdFactory;
+import org.apache.fineract.infrastructure.core.service.SearchParameters;
+import org.apache.fineract.infrastructure.security.service.PlatformSecurityContext;
+import org.apache.fineract.infrastructure.security.service.SqlValidator;
+import org.apache.fineract.organisation.office.data.OfficeData;
+import org.apache.fineract.organisation.office.service.OfficeReadPlatformService;
+import org.glassfish.jersey.media.multipart.FormDataContentDisposition;
+import org.glassfish.jersey.media.multipart.FormDataParam;
+import org.springframework.stereotype.Component;
+
+@Path("/v1/offices")
+@Component
+@Tag(name = "Offices", description = "Offices are used to model an MFIs structure. A hierarchical representation of offices is supported. There will always be at least one office (which represents the MFI or an MFIs head office). All subsequent offices added must have a parent office.")
+@RequiredArgsConstructor
+public class OfficesApiResource {
+
+    /**
+     * The set of parameters that are supported in response for {@link OfficeData}.
+     */
+    private static final Set<String> RESPONSE_DATA_PARAMETERS = new HashSet<>(
+            List.of("id", "name", "nameDecorated", "externalId", "openingDate", "hierarchy", "parentId", "parentName", "allowedParents"));
+
+    private static final String RESOURCE_NAME_FOR_PERMISSIONS = "OFFICE";
+
+    private final OfficeSwaggerMapper officeSwaggerMapper;
+    private final PlatformSecurityContext context;
+    private final OfficeReadPlatformService readPlatformService;
+    private final DefaultToApiJsonSerializer<OfficeData> toApiJsonSerializer;
+    private final ApiRequestParameterHelper apiRequestParameterHelper;
+    private final PortfolioCommandSourceWritePlatformService commandsSourceWritePlatformService;
+    private final BulkImportWorkbookService bulkImportWorkbookService;
+    private final BulkImportWorkbookPopulatorService bulkImportWorkbookPopulatorService;
+    private final SqlValidator sqlValidator;
+
+    private final Gson gson = GoogleGsonSerializerHelper.createSimpleGson();
+
+    @GET
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "List Offices", description = "Example Requests:\n" + "\n" + "offices\n" + "\n" + "\n"
+            + "offices?fields=id,name,openingDate")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(array = @ArraySchema(schema = @Schema(implementation = OfficesApiResourceSwagger.GetOfficesResponse.class)))) })
+    public String retrieveOffices(@Context final UriInfo uriInfo,
+            @DefaultValue("false") @QueryParam("includeAllOffices") @Parameter(description = "includeAllOffices") final boolean onlyManualEntries,
+            @QueryParam("orderBy") @Parameter(description = "orderBy") final String orderBy,
+            @QueryParam("sortOrder") @Parameter(description = "sortOrder") final String sortOrder) {
+        context.authenticatedUser().validateHasReadPermission(RESOURCE_NAME_FOR_PERMISSIONS);
+        sqlValidator.validate(orderBy);
+        sqlValidator.validate(sortOrder);
+        final SearchParameters searchParameters = SearchParameters.builder().orphansOnly(false).isSelfUser(false).orderBy(orderBy)
+                .sortOrder(sortOrder).build();
+        final Collection<OfficeData> offices = readPlatformService.retrieveAllOffices(onlyManualEntries, searchParameters);
+        final ApiRequestJsonSerializationSettings settings = apiRequestParameterHelper.process(uriInfo.getQueryParameters());
+        return toApiJsonSerializer.serialize(settings, offices, RESPONSE_DATA_PARAMETERS);
+    }
+
+    @GET
+    @Path("template")
+    @Consumes({ MediaType.APPLICATION_JSON })
+    @Produces({ MediaType.APPLICATION_JSON })
+    @Operation(summary = "Retrieve Office Details Template", description = "This is a convenience resource. It can be useful when building maintenance user interface screens for client applications. The template data returned consists of any or all of:\n"
+            + "\n" + "Field Defaults\n" + "Allowed description Lists\n" + "Example Request:\n" + "\n" + "offices/template")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "OK", content = @Content(schema = @Schema(implementation = OfficesApiResourceSwagger.GetOfficesTemplateResponse.class))) })
+
+===== fineract-provider/src/main/java/org/apache/fineract/organisation/office/service/OfficeReadPlatformServiceImpl.java:150-178 =====
+    @Override
+    @Cacheable(value = "offices", key = "T(org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil).getTenant().getTenantIdentifier().concat(#root.target.context.authenticatedUser().getOffice().getHierarchy()+'of')")
+    public Collection<OfficeData> retrieveAllOffices(final boolean includeAllOffices, final SearchParameters searchParameters) {
+        final AppUser currentUser = this.context.authenticatedUser();
+        final String hierarchy = currentUser.getOffice().getHierarchy();
+        final String hierarchySearchString = includeAllOffices ? "." + "%" : hierarchy + "%";
+        final OfficeMapper rm = new OfficeMapper();
+        final StringBuilder sqlBuilder = new StringBuilder(200);
+        sqlBuilder.append("select ");
+        sqlBuilder.append(rm.officeSchema());
+        sqlBuilder.append(" where o.hierarchy like ? ");
+        if (searchParameters != null) {
+            if (searchParameters.hasOrderBy()) {
+                this.columnValidator.validateSqlInjection(sqlBuilder.toString(), searchParameters.getOrderBy());
+                sqlBuilder.append("order by ").append(searchParameters.getOrderBy());
+                if (searchParameters.hasSortOrder()) {
+                    this.columnValidator.validateSqlInjection(sqlBuilder.toString(), searchParameters.getSortOrder());
+                    sqlBuilder.append(' ').append(searchParameters.getSortOrder());
+                }
+            } else {
+                sqlBuilder.append("order by o.hierarchy");
+            }
+        }
+
+        return this.jdbcTemplate.query(sqlBuilder.toString(), rm, new Object[] { hierarchySearchString }); // NOSONAR
+    }
+
+    @Override
+    @Cacheable(value = "officesForDropdown", key = "T(org.apache.fineract.infrastructure.core.service.ThreadLocalContextUtil).getTenant().getTenantIdentifier().concat(#root.target.context.authenticatedUser().getOffice().getHierarchy()+'ofd')")
+
+===== fineract-provider/src/main/resources/application.properties:179-279 =====
+
+fineract.insecure-http-client=${FINERACT_INSECURE_HTTP_CLIENT:true}
+
+# sql validation
+
+# inject-blind
+fineract.sql-validation.patterns[0].name=inject-blind
+fineract.sql-validation.patterns[0].pattern=(?i).*[\\"'`]?\\s*[and|or]+\\s*[\\"'`]?([\\d\\w])+[\\"'`]?\\s*=\\s*[\\"'`]?(\\1)[\\"'`]?\\s*.*
+
+# detect-entry-point
+fineract.sql-validation.patterns[1].name=detect-entry-point
+fineract.sql-validation.patterns[1].pattern=(?i)^[\\"'`]?[\\)\\s]+
+
+# inject-timing
+fineract.sql-validation.patterns[2].name=inject-timing
+fineract.sql-validation.patterns[2].pattern=(?i).*[\\"'`]?\\s*[and|\\+|&|\\|]+.*\\s*[sleep|pg_sleep|benchmark]+\\s*(\\(\\s*\\d+\\s*[,]?\\s*.*\\s*\\))+.*
+
+# detect-backend
+fineract.sql-validation.patterns[3].name=detect-backend
+fineract.sql-validation.patterns[3].pattern=(?i).*\\[\\s*\\"(\\w+\\(.*\\))=(\\1)\\"\\s*,\\s*\\"\\w+\\"\\s*\\].*
+
+# detect-column
+fineract.sql-validation.patterns[4].name=detect-column
+fineract.sql-validation.patterns[4].pattern=(?i).*[\\"'`]?\\s*(order\\s*by|group\\s*by|union\\s*select)+\\s+([\\d+|null]?\\s*,*\\s*)+\\s*.*
+
+# detect-out-of-bands
+fineract.sql-validation.patterns[5].name=detect-out-of-bands
+fineract.sql-validation.patterns[5].pattern=(?i).*(select)+\\s+(load_file)+.*
+
+# inject-stacked-query
+fineract.sql-validation.patterns[6].name=inject-stacked-query
+fineract.sql-validation.patterns[6].pattern=(?i).*[;]+\\s*(create|drop|alter|truncate|comment|select|insert|update|delete|merge|upsert|call|exec)+.*(from|into|set|table|column|database)*.*
+
+# inject-comment
+fineract.sql-validation.patterns[7].name=inject-comment
+fineract.sql-validation.patterns[7].pattern=(?i).*\\s+(-|/\\*|#|\\(\\{)++.*
+
+# main
+fineract.sql-validation.profiles[0].name=main
+fineract.sql-validation.profiles[0].description=Main Query Validation Profile
+fineract.sql-validation.profiles[0].patternRefs[0].name=inject-blind
+fineract.sql-validation.profiles[0].patternRefs[0].order=0
+fineract.sql-validation.profiles[0].patternRefs[1].name=detect-entry-point
+fineract.sql-validation.profiles[0].patternRefs[1].order=1
+fineract.sql-validation.profiles[0].patternRefs[2].name=inject-timing
+fineract.sql-validation.profiles[0].patternRefs[2].order=2
+fineract.sql-validation.profiles[0].patternRefs[3].name=detect-backend
+fineract.sql-validation.profiles[0].patternRefs[3].order=3
+fineract.sql-validation.profiles[0].patternRefs[4].name=detect-column
+fineract.sql-validation.profiles[0].patternRefs[4].order=4
+fineract.sql-validation.profiles[0].patternRefs[5].name=detect-out-of-bands
+fineract.sql-validation.profiles[0].patternRefs[5].order=5
+fineract.sql-validation.profiles[0].patternRefs[6].name=inject-stacked-query
+fineract.sql-validation.profiles[0].patternRefs[6].order=6
+fineract.sql-validation.profiles[0].patternRefs[7].name=inject-comment
+fineract.sql-validation.profiles[0].patternRefs[7].order=7
+fineract.sql-validation.profiles[0].enabled=true
+
+# adhoc
+fineract.sql-validation.profiles[1].name=adhoc
+fineract.sql-validation.profiles[1].description=Adhoc Query Validation Profile
+fineract.sql-validation.profiles[1].patternRefs[0].name=inject-blind
+fineract.sql-validation.profiles[1].patternRefs[0].order=0
+fineract.sql-validation.profiles[1].patternRefs[1].name=detect-entry-point
+fineract.sql-validation.profiles[1].patternRefs[1].order=1
+fineract.sql-validation.profiles[1].patternRefs[2].name=inject-timing
+fineract.sql-validation.profiles[1].patternRefs[2].order=2
+fineract.sql-validation.profiles[1].patternRefs[3].name=detect-backend
+fineract.sql-validation.profiles[1].patternRefs[3].order=3
+fineract.sql-validation.profiles[1].patternRefs[4].name=detect-column
+fineract.sql-validation.profiles[1].patternRefs[4].order=4
+fineract.sql-validation.profiles[1].patternRefs[5].name=detect-out-of-bands
+fineract.sql-validation.profiles[1].patternRefs[5].order=5
+fineract.sql-validation.profiles[1].patternRefs[6].name=inject-stacked-query
+fineract.sql-validation.profiles[1].patternRefs[6].order=6
+fineract.sql-validation.profiles[1].patternRefs[7].name=inject-comment
+fineract.sql-validation.profiles[1].patternRefs[7].order=7
+fineract.sql-validation.profiles[1].enabled=true
+
+# dynamic
+fineract.sql-validation.profiles[2].name=column
+fineract.sql-validation.profiles[2].description=Column Validation Profile
+fineract.sql-validation.profiles[2].patternRefs[0].name=inject-blind
+fineract.sql-validation.profiles[2].patternRefs[0].order=0
+fineract.sql-validation.profiles[2].patternRefs[1].name=detect-entry-point
+fineract.sql-validation.profiles[2].patternRefs[1].order=1
+fineract.sql-validation.profiles[2].patternRefs[2].name=inject-timing
+fineract.sql-validation.profiles[2].patternRefs[2].order=2
+fineract.sql-validation.profiles[2].patternRefs[3].name=detect-backend
+fineract.sql-validation.profiles[2].patternRefs[3].order=3
+fineract.sql-validation.profiles[2].patternRefs[4].name=detect-out-of-bands
+fineract.sql-validation.profiles[2].patternRefs[4].order=4
+fineract.sql-validation.profiles[2].patternRefs[5].name=inject-stacked-query
+fineract.sql-validation.profiles[2].patternRefs[5].order=5
+fineract.sql-validation.profiles[2].patternRefs[6].name=inject-comment
+fineract.sql-validation.profiles[2].patternRefs[6].order=6
+fineract.sql-validation.profiles[2].enabled=true
+
+# Logging pattern for the console
+logging.pattern.console=${CONSOLE_LOG_PATTERN:%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr(${LOG_LEVEL_PATTERN:-%5p}) %clr(${PID:- }){magenta} %clr(%replace([%X{correlationId}]){'\\[\\]', ''}) %clr(---){faint} %clr([%15.15t]){faint} %clr(%-40.40logger{39}){cyan} %clr(:){faint} %m%n${LOG_EXCEPTION_CONVERSION_WORD:%wEx}}
+logging.pattern.level=%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]

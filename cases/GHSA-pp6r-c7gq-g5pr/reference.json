@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-pp6r-c7gq-g5pr",
+  "summary": "The first patch only normalized the path inside checkApplicationAccessPath. It did not change which config keys get checked. checkSparkAccessPaths still looked up exact key names, but SparkProcessBuilder.convertConfigKey later adds the spark. prefix to keys without one. Unprefixed aliases therefore skip the allow-list check and still reach spark-submit.",
+  "bypass_reasons": [
+    {
+      "check": "kyuubi-server/.../engine/KyuubiApplicationManager.scala, checkSparkAccessPaths. It collects paths to check with appConf.get(key) for each exact key in SparkProcessBuilder.PATH_CONFIGS (spark.jars, spark.files, spark.archives, spark.driver.extraClassPath, etc.) and in kyuubi.server.spark.file.config.list. checkApplicationAccessPath (as fixed by the first patch) only runs on values found under those exact names.",
+      "bypass": "A client connecting through a Kyuubi frontend protocol (session conf or batch conf) sets an unprefixed alias such as `jars=/etc/secret.jar`, `files=/root/.ssh/id_rsa` or `driver.extraClassPath=/forbidden/dir` instead of the `spark.`-prefixed key. appConf.get(\"spark.jars\") returns nothing, so checkApplicationAccessPath is never called on the value and the normalized allow-list check added by the first patch never runs. SparkProcessBuilder.convertConfigKey then rewrites the key to `spark.jars` / `spark.files` / ... when it builds the spark-submit command. The engine therefore loads or ships local files outside kyuubi.session.local.dir.allow.list.",
+      "fixed_by": "The second patch moves the key-normalization rule into a new static SparkProcessBuilder.convertConfigKey (the instance method now calls it). checkSparkAccessPaths now builds policedKeys from PATH_CONFIGS plus SERVER_SPARK_FILE_CONFIG_LIST, with each listed entry passed through convertConfigKey. It then goes through every appConf entry, applies convertConfigKey to the key, and runs checkApplicationAccessPath on every comma-separated path whose normalized key is in policedKeys. Unprefixed aliases are now checked the same way as their spark.-prefixed forms."
+    }
+  ]
+}

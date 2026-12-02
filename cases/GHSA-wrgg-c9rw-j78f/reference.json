@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-wrgg-c9rw-j78f",
+  "summary": "The first patch added the ACL check only on the WatchManager.triggerWatch path. The reconnect replay path in DataTree.setWatches still calls the one-argument Watcher.process(event). ServerCnxn sends that to process(event, null), and checkACL with a null ACL lets everything through. So replayed NodeCreated, NodeDataChanged and NodeChildrenChanged events reach the client without any READ check. The second patch closes this by passing the node's ACL into the check. Replayed NodeDeleted events are still sent with a null ACL, so they stay unchecked, and the second patch does not change that.",
+  "bypass_reasons": [
+    {
+      "check": "DataTree.setWatches (existWatches loop) in zookeeper-server/.../server/DataTree.java. It calls watcher.process(event) with no ACL, so the READ check that the first patch added to NIOServerCnxn/NettyServerCnxn.process(event, znodeAcl) runs with a null ACL. ServerCnxn.process(event) forwards to process(event, null), and checkACL lets a null ACL through.",
+      "bypass": "The attacker sets exists-watches on guessed paths that don't exist yet (no read permission is needed for that). Later, someone creates nodes at those paths with an ACL that denies the attacker READ. The attacker then reconnects, which makes the client send SetWatches/SetWatches2 with its stored exist-watch paths and a relativeZxid. setWatches finds that each node now exists and calls watcher.process(NodeCreated event for that path) directly. The event skips the ACL filter and goes to the attacker, revealing that the restricted path exists. That is the same path disclosure the first patch was meant to stop.",
+      "fixed_by": "The second patch adds DataTree.processWatchEvent(watcher, event, acl). For a ServerWatcher it calls ((ServerWatcher) watcher).process(event, acl). The existWatches branch now passes new ArrayList<>(getACL(node)), so the connection's checkACL applies the node's real ACL and drops the event when the attacker lacks READ."
+    },
+    {
+      "check": "DataTree.setWatches (dataWatches branch for mzxid > relativeZxid, and childWatches branch for pzxid > relativeZxid). Both call watcher.process(event) without the node's ACL, so the READ check runs with a null ACL and passes.",
+      "bypass": "The attacker replays data or child watches in SetWatches for paths whose node now carries an ACL the attacker can't read. That happens when the node was deleted and re-created with a restricted ACL, or its ACL was changed while the attacker was disconnected. The attacker can also simply list arbitrary paths in a crafted SetWatches request. Either way, setWatches sends NodeDataChanged or NodeChildrenChanged for that path without any ACL check, which confirms the restricted path exists and was modified.",
+      "fixed_by": "The second patch routes both branches through processWatchEvent with new ArrayList<>(getACL(node)), so the ACL-aware ServerWatcher.process(event, acl) applies the READ check before the event is delivered."
+    }
+  ]
+}

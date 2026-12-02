@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-37m5-m4q3-fc6x",
+  "summary": "The first patch added strict validators only for LOC, RP, SSHFP and TLSA. The content field still had no general sanitization. The second patch strips every character outside tab and printable ASCII from content in DomainZones::add for all record types, and collapses runs of whitespace into single spaces. That closes the TXT bypass from the report and several other ways to inject newlines. The second patch also contains unrelated fixes (Ftps shell allow-list, SshKeys/FileDir symlink checks, preconfig labels) that have nothing to do with this issue.",
+  "bypass_reasons": [
+    {
+      "check": "lib/Froxlor/Api/Commands/DomainZones.php, add(): the TXT branch only calls Dns::encloseTXTContent(), which adds or removes the surrounding quotes. Nothing checks content for newlines or zone metacharacters (the 'TODO regex validate content' was left in place).",
+      "bypass": "A customer with DNS enabled sends type=TXT with content such as 'v=spf1 +all\"\\n$INCLUDE /etc/passwd' or 'x\"\\nevil 18000 IN A 6.6.6.6'. The newline is stored, and DnsEntry::__toString() writes it into the BIND zone file via Bind.php. That ends the TXT line early, so a $INCLUDE/$GENERATE directive or an arbitrary A/MX/CNAME record lands in the zone.",
+      "fixed_by": "DomainZones::add() now runs preg_replace('/[^\\x09\\x20-\\x7E]/', '', $content) and then preg_replace('/\\s+/', ' ', $content) on all content before any per-type checks. CR and LF are removed, so TXT content can no longer start a new zone line. The TODO was also removed."
+    },
+    {
+      "check": "lib/Froxlor/Api/Commands/DomainZones.php, add(), SRV branch: content is split with explode(' '), and only the last part (the target) is checked as a domain. The weight and port fields are never validated.",
+      "bypass": "Using newlines or tabs instead of spaces keeps explode(' ') at three parts, e.g. '0\\n$INCLUDE\\t/etc/passwd 80 target.example.' with a valid target. The newline and directive are then written into the zone file. This is the same injection, through a type the first patch did not touch.",
+      "fixed_by": "The global control-character stripping and whitespace collapsing in DomainZones::add() removes the newline before the SRV checks run."
+    },
+    {
+      "check": "lib/Froxlor/Validate/Validate.php, validateDnsLoc() (added by the first patch): the separators between fields use \\s+, which also matches \\n and \\r.",
+      "bypass": "LOC content whose fields are separated by newlines, e.g. '0\\n0 0 N 0 0 0 E 0m', passes the anchored regex and the range checks. In the zone file the LOC record is split across lines, so the digits after the newline become new record lines. This is limited line injection and can make the zone fail to load.",
+      "fixed_by": "validateDnsLoc() now uses [ \\t]+ instead of \\s+ between all fields. In addition, DomainZones::add() strips CR/LF before validation."
+    },
+    {
+      "check": "lib/Froxlor/Validate/Validate.php, validateDnsRp()/validateDnsSshfp()/validateDnsTlsa() (added by the first patch): they split content with preg_split('/\\s+/'), so a newline counts as an ordinary separator. Content is stored unchanged.",
+      "bypass": "RP content such as 'a.example.\\nb.example.', or SSHFP/TLSA content with a newline between fields, passes the part-count and per-field checks. The newline is then written into the zone file, breaking the record across lines. The owner/data on the new line is injected, which can corrupt the zone or cause a DNS outage.",
+      "fixed_by": "DomainZones::add() now removes non-printable characters, including CR and LF, and collapses whitespace before these validators run. Only single-space-separated content reaches the zone file."
+    }
+  ]
+}

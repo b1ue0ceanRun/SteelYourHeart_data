@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-29pj-957v-52mc",
+  "summary": "The first patch made attribute-supplied href/src respect allow_unsafe_links, but the check is a literal, anchored prefix regex run on the raw value. The second patch normalizes the URL the way browsers do before running that regex, which closes both control-byte variants.",
+  "bypass_reasons": [
+    {
+      "check": "src/Extension/Attributes/Util/AttributesHelper.php filterAttributes(): its href/src check calls src/Util/RegexHelper.php isLinkPotentiallyUnsafe(), which tests the raw value against the anchored REGEX_UNSAFE_PROTOCOL '/^(?:javascript|vbscript|file|data):/i'. Nothing removes tab or newline bytes inside the scheme first.",
+      "bypass": "With allow_unsafe_links=false, an attribute value with a literal TAB, CR or LF inside the scheme, e.g. [Click me](javascript:alert(0)){href=\"java<TAB>script:alert(document.cookie)\"}, gets past the check. The quoted-value grammar accepts raw control bytes, unlike the core link-destination path, which percent-encodes them. The regex does not match, so filterAttributes keeps the href. Because the core destination is unsafe, LinkRenderer does not overwrite href, and Xml::escape leaves the TAB in place. The browser strips the TAB (WHATWG basic URL parser, step 3) and runs javascript: when the link is clicked, giving stored XSS.",
+      "fixed_by": "src/Util/RegexHelper.php isLinkPotentiallyUnsafe() now runs str_replace([\"\\t\",\"\\n\",\"\\r\"], '', $url) before the regex match. A tab- or newline-split scheme therefore collapses to 'javascript:', matches, and filterAttributes removes the href."
+    },
+    {
+      "check": "src/Util/RegexHelper.php isLinkPotentiallyUnsafe(), as called from AttributesHelper::filterAttributes(): leading C0 control bytes are not stripped. parseAttributes() uses trim(), which only removes space, \\t, \\n, \\r, \\0 and \\x0B, so a byte such as \\x01 stays at the start of the value and the ^-anchored regex no longer matches.",
+      "bypass": "With allow_unsafe_links=false, a value like {href=\"\\x01javascript:alert(1)\"} on a link whose core destination is itself unsafe gets past the filter and lands in <a href>. The browser strips leading C0 controls and spaces (WHATWG basic URL parser, step 1) and runs javascript:.",
+      "fixed_by": "src/Util/RegexHelper.php isLinkPotentiallyUnsafe() now applies ltrim(..., \"\\x00..\\x20\") after removing tabs and newlines. Leading C0 controls and spaces are dropped before the anchored regex runs, so the unsafe scheme is detected and the attribute is removed."
+    }
+  ]
+}

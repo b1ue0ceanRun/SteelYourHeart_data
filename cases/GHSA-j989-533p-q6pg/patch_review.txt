@@ -1,0 +1,1544 @@
+The following is a fix for a cross-site request forgery (CSRF) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable cross-site request forgery (CSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/classes/be_module.class.php b/trunk/classes/be_module.class.php
+--- a/trunk/classes/be_module.class.php
++++ b/trunk/classes/be_module.class.php
+@@ -48,9 +48,11 @@ public static function getSname() {
+ 		if ( empty( $sname ) ) {
+ 			$_SERVER['REQUEST_URI'] = isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_url( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '';
+ 			$sname = isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_url( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '';
+-			if ( isset( $_SERVER['QUERY_STRING'] ) && !empty( wp_unslash( $_SERVER['QUERY_STRING'] ) ) ) {
++			// phpcs:disable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- QUERY_STRING is sanitized with sanitize_query_var()
++			if ( isset( $_SERVER['QUERY_STRING'] ) && !empty( $_SERVER['QUERY_STRING'] ) ) {
+ 				$_SERVER['REQUEST_URI'] .= '?' . sanitize_query_var( wp_unslash( $_SERVER['QUERY_STRING'] ) );
+ 			}
++			// phpcs:enable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+ 		}
+ 		return empty( $sname ) ? '' : $sname;
+ 	}
+@@ -262,6 +264,7 @@ public function ipListMatch( $ip ) {
+ 					$ipe = be_module::ip2numstr( $ipe );
+ 					if ( $ipt >= $ips && $ipt <= $ipe ) {
+ 						if ( is_array( $ip ) ) {
++							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Debug output for unexpected data condition
+ 							echo 'Array in IP: ' . esc_html( print_r( $ip, true ) ) . "<br>";
+ 							$ip = $ip[0];
+ 						}
+diff --git a/trunk/classes/ss_addtoallowlist.php b/trunk/classes/ss_addtoallowlist.php
+--- a/trunk/classes/ss_addtoallowlist.php
++++ b/trunk/classes/ss_addtoallowlist.php
+@@ -5,6 +5,7 @@
+ 	exit;
+ }
+ 
++// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in calling function sfs_handle_ajax_sfs_process()
+ class ss_addtoallowlist {
+ 	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+ 		// adds to Allow List - used to add admin to Allow List or to add a comment author to Allow List
+@@ -13,12 +14,12 @@ public function process( $ip, &$stats = array(), &$options = array(), &$post = a
+ 		$wlist_email = isset( $options['wlist_email'] ) ? $options['wlist_email'] : array();
+ 		// add this IP to your Allow List
+ 		$sanitized_ip = filter_var( $ip, FILTER_VALIDATE_IP );
+-		if ( $sanitized_ip && ! in_array( $sanitized_ip, $wlist, true ) ) {
++		if ( $sanitized_ip && !in_array( $sanitized_ip, $wlist, true ) ) {
+ 			$wlist[] = $sanitized_ip;
+ 		}
+ 		$options['wlist'] = $wlist;
+ 		// add this email to your Allow List
+-		if ( isset( $_POST['email'] ) && is_email( sanitize_email( wp_unslash( $_POST['email'] ) ) ) && ! in_array( sanitize_email( wp_unslash( $_POST['email'] ) ), $wlist_email, true ) ) {
++		if ( isset( $_POST['email'] ) && is_email( sanitize_email( wp_unslash( $_POST['email'] ) ) ) && !in_array( sanitize_email( wp_unslash( $_POST['email'] ) ), $wlist_email, true ) ) {
+ 			$wlist_email[] = sanitize_email( wp_unslash( $_POST['email'] ) );
+ 		}
+ 		$options['wlist_email'] = $wlist_email;
+@@ -62,7 +63,7 @@ public function ss_send_approval_email( $ip, $stats = array(), $options = array(
+ 			return false;
+ 		}
+ 		$to = $request[1];
+-		if ( ! is_email( $to ) ) {
++		if ( !is_email( $to ) ) {
+ 			return false;
+ 		}
+ 		$ke 	 = sanitize_text_field( $to );
+diff --git a/trunk/classes/ss_challenge.php b/trunk/classes/ss_challenge.php
+--- a/trunk/classes/ss_challenge.php
++++ b/trunk/classes/ss_challenge.php
+@@ -5,6 +5,7 @@
+ 	exit;
+ }
+ 
++// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in process() method before calling other methods
+ class ss_challenge extends be_module {
+ 	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+ 		// it looks like I am not getting my stats and options correctly
+@@ -190,7 +191,7 @@ public function process( $ip, &$stats = array(), &$options = array(), &$post = a
+ 							$url		 = 'https://verify.solvemedia.com/papi/verify/';
+ 							$resultarray = wp_remote_post( $url, $args );
+ 							$result	     = $resultarray['body'];
+-							// $result = file_get_contents( '//verify.solvemedia.com/papi/verify/', false, $context );  
++							// $result = file_get_contents( '//verify.solvemedia.com/papi/verify/', false, $context );
+ 							if ( strpos( $result, 'true' ) !== false ) {
+ 								$_POST = unserialize( base64_decode( $kp ), ['allowed_classes' => false] );
+ 								// sfs_debug_msg( "trying to return the post to the comments program" . print_r( $_POST, true ) );
+@@ -280,6 +281,7 @@ public function process( $ip, &$stats = array(), &$options = array(), &$post = a
+ 		$capbot = "";
+ 		// now the CAPTCHAs
+ 		$cap = '';
++		// phpcs:disable WordPress.WP.EnqueuedResources.NonEnqueuedScript -- Third-party CAPTCHA scripts must be loaded inline per vendor requirements
+ 		switch ( $chkcaptcha ) {
+ 			case 'G':
+ 				// reCAPTCHA
+@@ -337,6 +339,7 @@ public function process( $ip, &$stats = array(), &$options = array(), &$post = a
+ 				$cap	= '';
+ 				break;
+ 		}
++		// phpcs:enable WordPress.WP.EnqueuedResources.NonEnqueuedScript
+ 		// have a display
+ 		// need to send it to the display
+ 		if ( empty( $msg ) ) {
+diff --git a/trunk/includes/ss-admin-options.php b/trunk/includes/ss-admin-options.php
+--- a/trunk/includes/ss-admin-options.php
++++ b/trunk/includes/ss-admin-options.php
+@@ -60,6 +60,15 @@ function sfs_handle_ajax() {
+ 			'ss_update_notice_preference' => wp_create_nonce( 'ss_update_notice_preference_nonce' ),
+ 			'ss_allow_block_ip' => wp_create_nonce( 'ss_allow_block_ip_nonce' ),
+ 		),
++		'func_nonces' => array(
++			'add_white' => wp_create_nonce( 'sfs_process_add_white' ),
++			'add_black' => wp_create_nonce( 'sfs_process_add_black' ),
++			'delete_gcache' => wp_create_nonce( 'sfs_process_delete_gcache' ),
++			'delete_bcache' => wp_create_nonce( 'sfs_process_delete_bcache' ),
++			'delete_wl_row' => wp_create_nonce( 'sfs_process_delete_wl_row' ),
++			'delete_wlip' => wp_create_nonce( 'sfs_process_delete_wlip' ),
++			'delete_wlem' => wp_create_nonce( 'sfs_process_delete_wlem' ),
++		),
+ 	);
+ 	wp_add_inline_script(
+ 		'stop-spammers',
+@@ -191,11 +200,11 @@ function ipChkk() {
+ }
+ 
+ function sfs_handle_ajax_sub( $data ) {
+-	if ( ! ss_ajax_action_allowed_for_user() ) {
++	if ( !ss_ajax_action_allowed_for_user() ) {
+ 		wp_send_json_error( 'Forbidden', 403 );
+ 	}
+ 
+-	if ( ! check_ajax_referer( 'sfs_sub_nonce', false, false ) ) {
++	if ( !check_ajax_referer( 'sfs_sub_nonce', false, false ) ) {
+ 		wp_send_json_error( 'Unauthorized', 401 );
+ 	}
+ 
+@@ -353,14 +362,20 @@ function sfs_handle_ajax_check( $data ) {
+ }
+ 
+ function sfs_handle_ajax_sfs_process( $data ) {
+-	if ( ! ss_ajax_action_allowed_for_user() ) {
++	if ( !ss_ajax_action_allowed_for_user() ) {
+ 		wp_send_json_error( 'Forbidden', 403 );
+ 	}
+-
+-	if ( ! check_ajax_referer( 'sfs_process_nonce', false, false ) ) {
++	if ( !check_ajax_referer( 'sfs_process_nonce', false, false ) ) {
+ 		wp_send_json_error( 'Unauthorized', 401 );
+ 	}
+-
++	$func = isset( $_POST['func'] ) ? sanitize_text_field( wp_unslash( $_POST['func'] ) ) : '';
++	if ( empty( $func ) ) {
++		wp_send_json_error( 'Function not specified', 400 );
++	}
++	$func_nonce = isset( $_POST['func_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['func_nonce'] ) ) : '';
++	if ( !wp_verify_nonce( $func_nonce, 'sfs_process_' . $func ) ) {
++		wp_send_json_error( 'Invalid function nonce', 403 );
++	}
+ 	sfs_errorsonoff();
+ 	sfs_handle_ajax_sfs_process_watch( $data );
+ 	sfs_errorsonoff( 'off' );
+@@ -384,6 +399,7 @@ function ss_get_ajax_allowed_html() {
+ 	);
+ }
+ 
++// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in calling function sfs_handle_ajax_sfs_process()
+ function sfs_handle_ajax_sfs_process_watch( $data ) {
+ 	// anything in data? never
+ 	// get the things out of the get
+diff --git a/trunk/includes/stop-spam-utils.php b/trunk/includes/stop-spam-utils.php
+--- a/trunk/includes/stop-spam-utils.php
++++ b/trunk/includes/stop-spam-utils.php
+@@ -22,7 +22,7 @@ function ss_append_file( $filename, &$content ) {
+ 	if ( $wp_filesystem->exists( $file ) ) {
+ 		$current_content = $wp_filesystem->get_contents( $file );
+ 		$content = $current_content . $content; // Append new content
+-	} 
++	}
+ 	// write the content to the file
+ 	if ( $wp_filesystem->put_contents( $file, $content, FS_CHMOD_FILE ) === false ) {
+ 		return false; // failed to write to the file
+@@ -80,7 +80,7 @@ function ss_file_delete( $filename ) {
+ 
+ // debug functions
+ // change the debug = false to debug = true to start debugging
+-// the plugin will drop a file debug.txt in the current directory (root, wp-admin, or network) 
++// the plugin will drop a file debug.txt in the current directory (root, wp-admin, or network)
+ // directory must be writeable or plugin will crash
+ function sfs_errorsonoff( $old = null ) {
+ 	$debug = false; // change to true to debug, false to stop all debugging
+@@ -88,6 +88,7 @@ function sfs_errorsonoff( $old = null ) {
+ 		return;
+ 	}
+ 	if ( empty( $old ) ) {
++		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Debug function disabled by default, only used when explicitly enabled for diagnostics
+ 		return set_error_handler( "sfs_ErrorHandler" );
+ 	}
+ 	restore_error_handler();
+@@ -102,7 +103,7 @@ function sfs_debug_msg( $msg ) {
+ 	}
+ 	$now = gmdate( 'Y/m/d H:i:s', time() + ( get_option( 'gmt_offset' ) * 3600 ) );
+ 	// get the program that is running
+-	$sname = isset( $_SERVER['REQUEST_URI'] ) && ! empty( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : ( isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '' );
++	$sname = isset( $_SERVER['REQUEST_URI'] ) && !empty( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : ( isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '' );
+ 	@file_put_contents( SS_PLUGIN_DATA . "debug.txt", "$now: $sname, $msg, $ip \r\n", FILE_APPEND );
+ }
+ 
+diff --git a/trunk/js/sfs_handle_ajax.js b/trunk/js/sfs_handle_ajax.js
+--- a/trunk/js/sfs_handle_ajax.js
++++ b/trunk/js/sfs_handle_ajax.js
+@@ -2,6 +2,7 @@
+ 
+ function sfs_ajax_process(sip, contx, sfunc, url, email = '') {
+ 	sfs_ajax_who = contx;
++	var func_nonce = StopSpammersAjaxConfig.func_nonces[sfunc] || '';
+ 	var data = {
+ 		action: 'sfs_process',
+ 		ip: sip,
+@@ -10,6 +11,7 @@ function sfs_ajax_process(sip, contx, sfunc, url, email = '') {
+ 		func: sfunc,
+ 		ajax_url: url,
+ 		_ajax_nonce: StopSpammersAjaxConfig.actions.sfs_process,
++		func_nonce: func_nonce,
+ 	};
+ 	jQuery.post(StopSpammersAjaxConfig.ajax_url, data, sfs_ajax_return_process)
+ 	.fail(sfs_ajax_error_handler);
+@@ -29,7 +31,7 @@ function sfs_ajax_error_handler(xhr, status, error) {
+ function sfs_ajax_return_process(response) {
+ 	var el = "";
+ 	if (response.data) {
+-		if (! response.success) {
++		if (!response.success) {
+ 			alert(response.data);
+ 		}
+ 		return false;
+diff --git a/trunk/modules/chkakismet.php b/trunk/modules/chkakismet.php
+--- a/trunk/modules/chkakismet.php
++++ b/trunk/modules/chkakismet.php
+@@ -68,6 +68,7 @@ function akismet_comment_check( $key, $data ) {
+ 		);
+ 		$response = wp_remote_post( $url, $args );
+ 		if ( is_wp_error( $response ) ) {
++			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Legitimate error logging for production API failures
+ 			error_log( 'Akismet request failed: ' . $response->get_error_message() );
+ 			return false;
+ 		}
+diff --git a/trunk/modules/chkexploits.php b/trunk/modules/chkexploits.php
+--- a/trunk/modules/chkexploits.php
++++ b/trunk/modules/chkexploits.php
+@@ -8,12 +8,14 @@
+ class chkexploits {
+ 	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+ 		// search the request for eval and SQL statements
++		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Exploit detection runs before nonce verification as part of security layer
+ 		$rpost = array_map( 'wp_unslash', $_REQUEST );
+ 		if ( empty( $rpost ) || ! is_array( $rpost ) ) {
+ 			return false;
+ 		}
+ 		foreach ( $rpost as $req ) {
+ 			if ( is_array( $req ) ) {
++				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Converting array to string for exploit pattern matching
+ 				$req = print_r( $req, true );
+ 			}
+ 			$req = urldecode( $req );
+diff --git a/trunk/modules/chksession.php b/trunk/modules/chksession.php
+--- a/trunk/modules/chksession.php
++++ b/trunk/modules/chksession.php
+@@ -11,6 +11,7 @@ class chksession {
+ 	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+ 		// this uses cookies - it may break programs that need to get to cookies first
+ 		// move this to main line
++		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Only checking if POST exists for timing validation, not processing data
+ 		if ( !isset( $_POST ) || empty( $_POST ) ) { // no post defined
+ 			if ( !isset( $_COOKIE['ss_protection_time'] ) ) { // if previous set do not reset
+ 				setcookie( 'ss_protection_time', strtotime( "now" ), strtotime( '+1 min' ) );
+diff --git a/trunk/settings/settings.php b/trunk/settings/settings.php
+--- a/trunk/settings/settings.php
++++ b/trunk/settings/settings.php
+@@ -166,6 +166,7 @@ function include_setting( $file ) {
+ 	sfs_errorsonoff( 'off' );
+ }
+ 
++// phpcs:disable WordPress.Security.NonceVerification.Missing -- Utility function that sanitizes POST data before nonce verification
+ function ss_fix_post_vars() {
+ 	if ( !empty( $_POST ) ) {
+ 		foreach ( $_POST as $key => $value ) {
+diff --git a/trunk/settings/ss_challenge.php b/trunk/settings/ss_challenge.php
+--- a/trunk/settings/ss_challenge.php
++++ b/trunk/settings/ss_challenge.php
+@@ -35,40 +35,56 @@
+ 			$options[$check] = $v;
+ 		}
+ 		// other options
++		// phpcs:disable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- All POST data is immediately sanitized with wp_unslash() then appropriate sanitize_* functions
+ 		if ( array_key_exists( 'redirurl', $_POST ) ) {
+-			$redirurl = isset( $_POST['redirurl'] ) ? sanitize_url( wp_unslash( trim( $_POST['redirurl'] ) ) ) : '';
++			$redirurl = isset( $_POST['redirurl'] ) ? wp_unslash( $_POST['redirurl'] ) : '';
++			$redirurl = trim( $redirurl );
++			$redirurl = sanitize_url( $redirurl );
+ 			$options['redirurl'] = esc_url( $redirurl );
+ 		}
+ 		if ( array_key_exists( 'wlreqmail', $_POST ) ) {
+-			$wlreqmail = isset( $_POST['wlreqmail'] ) ? sanitize_email( wp_unslash( trim( $_POST['wlreqmail'] ) ) ) : '';
++			$wlreqmail = isset( $_POST['wlreqmail'] ) ? wp_unslash( $_POST['wlreqmail'] ) : '';
++			$wlreqmail = trim( $wlreqmail );
++			$wlreqmail = sanitize_email( $wlreqmail );
+ 			$options['wlreqmail'] = esc_html( $wlreqmail );
+ 		}
+ 		if ( array_key_exists( 'rejectmessage', $_POST ) ) {
+-			$rejectmessage = isset( $_POST['rejectmessage'] ) ? sanitize_textarea_field( wp_unslash( trim( $_POST['rejectmessage'] ) ) ) : '';
++			$rejectmessage = isset( $_POST['rejectmessage'] ) ? wp_unslash( $_POST['rejectmessage'] ) : '';
++			$rejectmessage = trim( $rejectmessage );
++			$rejectmessage = sanitize_textarea_field( $rejectmessage );
+ 			$options['rejectmessage'] = wp_kses_post( $rejectmessage );
+ 		}
+ 		if ( array_key_exists( 'chkcaptcha', $_POST ) ) {
+-			$chkcaptcha = isset( $_POST['chkcaptcha'] ) ? sanitize_text_field( wp_unslash( trim( $_POST['chkcaptcha'] ) ) ) : '';
++			$chkcaptcha = isset( $_POST['chkcaptcha'] ) ? wp_unslash( $_POST['chkcaptcha'] ) : '';
++			$chkcaptcha = trim( $chkcaptcha );
++			$chkcaptcha = sanitize_text_field( $chkcaptcha );
+ 			$options['chkcaptcha'] = $chkcaptcha;
+ 		}
+ 		if ( array_key_exists( 'form_captcha_login', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+-			$form_captcha_login = isset( $_POST['form_captcha_login'] ) ? sanitize_text_field( wp_unslash( trim( $_POST['form_captcha_login'] ) ) ) : 'N';
++			$form_captcha_login = isset( $_POST['form_captcha_login'] ) ? wp_unslash( $_POST['form_captcha_login'] ) : 'N';
++			$form_captcha_login = trim( $form_captcha_login );
++			$form_captcha_login = sanitize_text_field( $form_captcha_login );
+ 			$options['form_captcha_login'] = $form_captcha_login;
+ 		} else {
+ 			$options['form_captcha_login'] = 'N';
+ 		}
+ 		if ( array_key_exists( 'form_captcha_registration', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+-			$form_captcha_registration = isset( $_POST['form_captcha_registration'] ) ? sanitize_text_field( wp_unslash( trim( $_POST['form_captcha_registration'] ) ) ) : 'N';
++			$form_captcha_registration = isset( $_POST['form_captcha_registration'] ) ? wp_unslash( $_POST['form_captcha_registration'] ) : 'N';
++			$form_captcha_registration = trim( $form_captcha_registration );
++			$form_captcha_registration = sanitize_text_field( $form_captcha_registration );
+ 			$options['form_captcha_registration'] = $form_captcha_registration;
+ 		} else {
+ 			$options['form_captcha_registration'] = 'N';
+ 		}
+ 		if ( array_key_exists( 'form_captcha_comment', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+-			$form_captcha_comment = isset( $_POST['form_captcha_comment'] ) ? sanitize_text_field( wp_unslash( trim( $_POST['form_captcha_comment'] ) ) ) : 'N';
++			$form_captcha_comment = isset( $_POST['form_captcha_comment'] ) ? wp_unslash( $_POST['form_captcha_comment'] ) : 'N';
++			$form_captcha_comment = trim( $form_captcha_comment );
++			$form_captcha_comment = sanitize_text_field( $form_captcha_comment );
+ 			$options['form_captcha_comment'] = $form_captcha_comment;
+ 		} else {
+ 			$options['form_captcha_comment'] = 'N';
+ 		}
++		// phpcs:enable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+ 		// added the API key stiff for Captchas
+ 		if ( array_key_exists( 'recaptchaapisecret', $_POST ) ) {
+ 			$options['recaptchaapisecret'] = sanitize_text_field( wp_unslash( $_POST['recaptchaapisecret'] ) );
+diff --git a/trunk/settings/ss_diagnostics.php b/trunk/settings/ss_diagnostics.php
+--- a/trunk/settings/ss_diagnostics.php
++++ b/trunk/settings/ss_diagnostics.php
+@@ -34,11 +34,13 @@
+ $subject = '';
+ $body	 = '';
+ 
++// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Test form input for diagnostics, nonce verified when actions are performed
+ if ( array_key_exists( 'ip', $_POST ) ) {
+ 	if ( filter_var( $_POST['ip'], FILTER_VALIDATE_IP ) ) {
+ 		$ip = sanitize_text_field( wp_unslash( $_POST['ip'] ) );
+ 	}
+ }
++// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+ 
+ if ( array_key_exists( 'email', $_POST ) ) {
+ 	$email = sanitize_email( wp_unslash( $_POST['email'] ) );
+@@ -384,6 +386,7 @@
+ 					$options = ss_get_options();
+ 					foreach ( $options as $key => $val ) {
+ 						if ( is_array( $val ) ) {
++							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Intentional diagnostic output for admin
+ 							$val = print_r( $val, true );
+ 						}
+ 						echo wp_kses_post( "<strong>&bull; $key</strong> = $val\r\n" );
+@@ -406,6 +409,7 @@
+ 					echo "\r\n";
+ 					foreach ( $stats as $key => $val ) {
+ 						if ( is_array( $val ) ) {
++							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Intentional diagnostic output for admin
+ 							$val = print_r( $val, true );
+ 						}
+ 						echo wp_kses_post( "<strong>&bull; $key</strong> = $val\r\n" );
+@@ -478,6 +482,7 @@
+ 		<div id="phpinfo" class="phpinfodisplay" style="display:none">
+ 		<?php
+ 		ob_start();
++		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_phpinfo -- Intentional diagnostic tool for admin use only, protected by manage_options capability
+ 		phpinfo();
+ 		$phpinfo = ob_get_clean();
+ 		preg_match( '%<style type="text/css">(.*?)</style>.*?(<body>.*</body>)%s', $phpinfo, $matches );
+@@ -528,7 +533,7 @@
+ 		?>
+ 		</div>
+ 		<?php
+-		wp_register_script( 'ss-phpinfo', '' );
++		wp_register_script( 'ss-phpinfo', '', array(), SS_VERSION, true );
+ 		wp_enqueue_script( 'ss-phpinfo' );
+ 		wp_add_inline_script( 'ss-phpinfo', '
+ 			function togglePhpInfo() {
+@@ -576,22 +581,23 @@ function togglePhpInfo() {
+ 		$ptab = $pre . 'posts';
+ 		// suspicious patterns to search
+ 		$suspicious_patterns = [
+-			'<script', 
+-			'eval(', 
+-			'eval (', 
++			'<script',
++			'eval(',
++			'eval (',
+ 			'document.write(unescape(',
+ 			'try{window.onload',
+ 			'setAttribute(\'src\''
+ 		];
+ 		// prepare the SQL query with placeholders
++		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+ 		$sql = "
+ 			SELECT ID, post_author, post_title, post_name, guid, post_content, post_mime_type
+-			FROM $ptab 
++			FROM $ptab
+ 			WHERE (
+-				LOWER(post_author) LIKE %s OR 
+-				LOWER(post_title) LIKE %s OR 
+-				LOWER(post_name) LIKE %s OR 
+-				LOWER(guid) LIKE %s OR 
++				LOWER(post_author) LIKE %s OR
++				LOWER(post_title) LIKE %s OR
++				LOWER(post_name) LIKE %s OR
++				LOWER(guid) LIKE %s OR
+ 				LOWER(post_content) LIKE %s OR
+ 				LOWER(post_mime_type) LIKE %s
+ 			)
+@@ -600,10 +606,11 @@ function togglePhpInfo() {
+ 		$bind_params = [];
+ 		foreach ( $suspicious_patterns as $pattern ) {
+ 			$bind_params = array_merge(
+-				$bind_params, 
++				$bind_params,
+ 				array_fill( 0, 6, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+ 			);
+ 		}
++		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+ 		$query = $wpdb->prepare(
+ 			$sql,
+ 			$bind_params[0],
+@@ -614,6 +621,7 @@ function togglePhpInfo() {
+ 			$bind_params[5]
+ 		);
+ 		$myrows = $wpdb->get_results( $query );
++		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+ 		if ( $myrows ) {
+ 			foreach ( $myrows as $myrow ) {
+ 				$disp = true;
+@@ -646,23 +654,24 @@ function togglePhpInfo() {
+ 		flush();
+ 		// suspicious patterns to search
+ 		$suspicious_patterns = [
+-			'<script', 
+-			'eval(', 
+-			'eval (', 
++			'<script',
++			'eval(',
++			'eval (',
+ 			'document.write(unescape(',
+ 			'try{window.onload',
+ 			'setAttribute(\'src\'',
+ 			'javascript:'
+ 		];
+ 		// prepare the SQL query with placeholders
++		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+ 		$sql = "
+ 			SELECT comment_ID, comment_author_url, comment_agent, comment_author, comment_author_email, comment_content
+-			FROM $ptab 
++			FROM $ptab
+ 			WHERE (
+-				LOWER(comment_author_url) LIKE %s OR 
+-				LOWER(comment_agent) LIKE %s OR 
+-				LOWER(comment_author) LIKE %s OR 
+-				LOWER(comment_author_email) LIKE %s OR 
++				LOWER(comment_author_url) LIKE %s OR
++				LOWER(comment_agent) LIKE %s OR
++				LOWER(comment_author) LIKE %s OR
++				LOWER(comment_author_email) LIKE %s OR
+ 				LOWER(comment_content) LIKE %s
+ 			)
+ 		";
+@@ -670,10 +679,11 @@ function togglePhpInfo() {
+ 		$bind_params = [];
+ 		foreach ( $suspicious_patterns as $pattern ) {
+ 			$bind_params = array_merge(
+-				$bind_params, 
++				$bind_params,
+ 				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+ 			);
+ 		}
++		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+ 		$query = $wpdb->prepare(
+ 			$sql,
+ 			$bind_params[0],
+@@ -683,6 +693,7 @@ function togglePhpInfo() {
+ 			$bind_params[4]
+ 		);
+ 		$myrows = $wpdb->get_results( $query );
++		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+ 		if ( $myrows ) {
+ 			foreach ( $myrows as $myrow ) {
+ 				$disp = true;
+@@ -718,12 +729,13 @@ function togglePhpInfo() {
+ 		flush();
+ 		// suspicious patterns to search
+ 		$suspicious_patterns = [
+-			'<script', 
+-			'eval(', 
+-			'eval (', 
++			'<script',
++			'eval(',
++			'eval (',
+ 			'javascript:'
+ 		];
+ 		// prepare the SQL query with placeholders
++		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+ 		$sql = "
+ 			SELECT link_ID, link_url, link_image, link_description, link_notes, link_rss
+ 			FROM $ptab
+@@ -743,6 +755,7 @@ function togglePhpInfo() {
+ 				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+ 			);
+ 		}
++		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+ 		$query = $wpdb->prepare(
+ 			$sql,
+ 			$bind_params[0],
+@@ -752,6 +765,7 @@ function togglePhpInfo() {
+ 			$bind_params[4]
+ 		);
+ 		$myrows = $wpdb->get_results( $query );
++		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+ 		if ( $myrows ) {
+ 			foreach ( $myrows as $myrow ) {
+ 				$reason = '';
+@@ -785,12 +799,13 @@ function togglePhpInfo() {
+ 		flush();
+ 		// suspicious patterns to search
+ 		$suspicious_patterns = [
+-			'<script', 
+-			'eval(', 
+-			'eval (', 
++			'<script',
++			'eval(',
++			'eval (',
+ 			'javascript:'
+ 		];
+ 		// prepare the SQL query with placeholders
++		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+ 		$sql = "
+ 			SELECT ID, user_login, user_nicename, user_email, user_url, display_name
+ 			FROM $ptab
+@@ -806,10 +821,11 @@ function togglePhpInfo() {
+ 		$bind_params = [];
+ 		foreach ( $suspicious_patterns as $pattern ) {
+ 			$bind_params = array_merge(
+-				$bind_params, 
++				$bind_params,
+ 				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+ 			);
+ 		}
++		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+ 		$query = $wpdb->prepare(
+ 			$sql,
+ 			$bind_params[0],
+@@ -819,6 +835,7 @@ function togglePhpInfo() {
+ 			$bind_params[4]
+ 		);
+ 		$myrows = $wpdb->get_results( $query );
++		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+ 		if ( $myrows ) {
+ 			foreach ( $myrows as $myrow ) {
+ 				$reason = '';
+@@ -867,6 +884,7 @@ function togglePhpInfo() {
+ 			'<scr\\\'+'						     => 'Obfuscated script tag, usually in bootleg plugin or theme'
+ 		);
+ 		// prepare the SQL query with placeholders
++		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+ 		$sql = "SELECT option_id, option_value, option_name FROM $ptab WHERE ";
+ 		$conditions = [];
+ 		$bind_params = [];
+@@ -875,8 +893,10 @@ function togglePhpInfo() {
+ 			$bind_params[] = '%' . $wpdb->esc_like( strtolower( $baddie ) ) . '%';
+ 		}
+ 		$sql .= implode( ' OR ', $conditions );
++		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+ 		$query = $wpdb->prepare( $sql, $bind_params );
+ 		$myrows = $wpdb->get_results( $query );
++		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+ 		if ( $myrows ) {
+ 			foreach ( $myrows as $myrow ) {
+ 				// skip transient feeds
+diff --git a/trunk/settings/ss_reports.php b/trunk/settings/ss_reports.php
+--- a/trunk/settings/ss_reports.php
++++ b/trunk/settings/ss_reports.php
+@@ -161,10 +161,8 @@
+ 					$options = get_option( 'ss_stop_sp_reg_options' );
+ 					$apikey  = $options['apikey'];
+ 					if ( !empty( $apikey ) && !empty( $em ) ) {
+-						$href = 'href="#"';
+-						$onclick = 'onclick="sfs_ajax_report_spam(this,\'registration\',\'' . $blog . '\',\'' . $ajaxurl . '\',\'' . $em . '\',\'' . $ip . '\',\'' . $au . '\');return false;"';
+ 						echo '| ';
+-						echo '<a title="Report to Stop Forum Spam (SFS)" ' . $href . ' ' . $onclick . ' class="delete:the-comment-list:comment-$id::delete=1 delete vim-d vim-destructive">Report to SFS</a>';
++						echo '<a title="Report to Stop Forum Spam (SFS)" href="#" onclick="sfs_ajax_report_spam(this,\'registration\',\'' . esc_js( $blog ) . '\',\'' . esc_js( $ajaxurl ) . '\',\'' . esc_js( $em ) . '\',\'' . esc_js( $ip ) . '\',\'' . esc_js( $au ) . '\');return false;" class="delete:the-comment-list:comment-$id::delete=1 delete vim-d vim-destructive">Report to SFS</a>';
+ 					}
+ 				}
+ 				echo '
+diff --git a/trunk/settings/ss_summary.php b/trunk/settings/ss_summary.php
+--- a/trunk/settings/ss_summary.php
++++ b/trunk/settings/ss_summary.php
+@@ -341,6 +341,7 @@
+ 	<?php
+ 	function ss_control()  {
+ 		// this is the display of information about the page.
++		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified inside ss_force_reset_options() before any data is processed
+ 		if ( array_key_exists( 'resetOptions', $_POST ) ) {
+ 			ss_force_reset_options();
+ 		}
+@@ -351,7 +352,7 @@ function ss_control()  {
+ 	}
+ 	function ss_force_reset_options() {
+ 		$ss_opt = isset( $_POST['ss_opt'] ) ? sanitize_text_field( wp_unslash( $_POST['ss_opt'] ) ) : '';
+-		if ( !wp_verify_nonce( $ss_opt, 'ss_options' ) ) {	
++		if ( !wp_verify_nonce( $ss_opt, 'ss_options' ) ) {
+ 			echo 'Session Timeout — Please Refresh the Page';
+ 			exit;
+ 		}
+diff --git a/trunk/stop-spammer-registrations-new.php b/trunk/stop-spammer-registrations-new.php
+--- a/trunk/stop-spammer-registrations-new.php
++++ b/trunk/stop-spammer-registrations-new.php
+@@ -1,9 +1,9 @@
+ <?php
+ /*
+-Plugin Name: Stop Spammers
++Plugin Name: Stop Spammers Classic
+ Plugin URI: https://damspam.com/
+ Description: A simplified, restored, and preserved version of the original Stop Spammers plugin.
+-Version: 2025.5
++Version: 2026
+ Requires at least: 3.0
+ Requires PHP: 5.0
+ Author: Web Guy
+@@ -13,7 +13,7 @@
+ */
+ 
+ // networking requires a couple of globals
+-define( 'SS_VERSION', '2025.5' );
++define( 'SS_VERSION', '2026' );
+ define( 'SS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
+ define( 'SS_PLUGIN_FILE', plugin_dir_path( __FILE__ ) );
+ define( 'SS_PLUGIN_DATA', wp_upload_dir()['basedir'] . '/data/' );
+@@ -56,6 +56,7 @@ function ss_admin_notice() {
+ 	$version_key = str_replace( '.', '_', SS_VERSION );
+ 	if ( !get_user_meta( $user_id, 'ss_notice_dismissed_' . $version_key ) && current_user_can( 'manage_options' ) ) {
+ 		$admin_url = esc_url_raw( ( isset( $_SERVER['HTTPS'] ) && sanitize_text_field( wp_unslash( $_SERVER['HTTPS'] ) ) === 'on' ? 'https' : 'http' ) . '://' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) ) );
++		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only checking if GET params exist for URL formatting, not processing data
+ 		$param = !empty( $_GET ) ? '&' : '?';
+ 		echo wp_kses_post( sprintf( '<div class="notice notice-info"><p><a href="%s%sdismiss&_wpnonce=%s" class="alignright" style="text-decoration:none"><big>✕</big></a><big><strong>%s</strong></big><p><a href="%s" class="button-primary" style="border-color:#4aa863;background:#4aa863" target="_blank">%s</a></p></div>', esc_url( $admin_url ), esc_html( $param ), esc_attr( wp_create_nonce( 'ss_dismiss_notice' ) ), 'Thank you for helping us Stop Spammers!', 'https://damspam.com/donations', 'I Need Your Help' ) );
+ 	}
+@@ -77,7 +78,7 @@ function ss_wc_admin_notice() {
+ 	if ( is_plugin_active( 'woocommerce/woocommerce.php' ) ) {
+ 		$user_id = get_current_user_id();
+ 		if ( !get_user_meta( $user_id, 'ss_wc_notice_dismissed' ) && current_user_can( 'manage_options' ) ) {
+-			echo '<div class="notice notice-info"><p style="color:purple"><big><strong>WooCommerce Detected</strong></big> | We recommend <a href="admin.php?page=ss_options">adjusting these options</a> if you experience any issues using WooCommerce and Stop Spammers together.<a href="?sswc-dismiss&_wpnonce=' . esc_attr( wp_create_nonce( 'ss_dismiss_wc_notice' ) ) . '" class="alignright">Dismiss</a></p></div>';
++			echo '<div class="notice notice-info"><p style="color:purple"><a href="?sswc-dismiss&_wpnonce=' . esc_attr( wp_create_nonce( 'ss_dismiss_wc_notice' ) ) . '" class="alignright" style="text-decoration:none"><big>✕</big></a><big><strong>WooCommerce Detected</strong></big> | We recommend <a href="admin.php?page=ss_options">adjusting these options</a> if you experience any issues using WooCommerce and Stop Spammers together.</p></div>';
+ 		}
+ 	}
+ }
+@@ -465,6 +466,7 @@ function be_load( $file, $ip, &$stats = array(), &$options = array(), &$post = a
+ 	if ( is_array( $file ) ) { // add-ons pass their array
+ 		// this is an absolute location so load it directly
+ 		if ( !file_exists( $file[0] ) ) {
++			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Debug logging for missing addon files
+ 			sfs_debug_msg( 'not found ' . print_r( $add, true ) );
+ 			return false;
+ 		}
+@@ -737,6 +739,7 @@ public static function users_columns( $columns ) {
+ 	}
+ 	public static function users_custom_column( $value, $column_name, $user_id ) {
+ 		global $mode;
++		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Reading WP core display mode parameter for formatting only
+ 		$mode = empty( $_REQUEST['mode'] ) ? 'list' : sanitize_text_field( wp_unslash( $_REQUEST['mode'] ) );
+ 		if ( 'registerdate' != $column_name ) {
+ 			return $value;
+@@ -761,6 +764,7 @@ public static function users_sortable_columns( $columns ) {
+ 	public static function users_orderby_column( $vars ) {
+ 		if ( isset( $vars['orderby'] ) && 'registerdate' == $vars['orderby'] ) {
+ 			$vars = array_merge( $vars, array(
++				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Necessary for user registration date sorting functionality
+ 				'meta_key' => 'registerdate',
+ 				'orderby' => 'meta_value'
+ 			) );
+@@ -799,7 +803,7 @@ function ss_user_reg_filter( $user_login ) {
+ 		$post['reason'] = 'Failed Registration: Bad Cache';
+ 		$host['chk']	= 'chkbcache';
+ 		$ansa		    = be_load( 'ss_log_bad', ss_get_ip(), $stats, $options, $post );
+-		wp_die( $rejectmessage, 'Login Access Blocked', array( 'response' => 403 ) );
++		wp_die( wp_kses_post( $rejectmessage ), 'Login Access Blocked', array( 'response' => 403 ) );
+ 		exit();
+ 	}
+ 	// check periods
+@@ -829,7 +833,8 @@ function ss_login_redirect() {
+ 	global $pagenow, $post;
+ 	$options = ss_get_options();
+ 	if ( get_option( 'ssp_enable_custom_login', '' ) and $options['ss_private_mode'] == "Y" and ( !is_user_logged_in() && $post->post_name != 'login' ) ) {
+-		wp_redirect( site_url( 'login' ) ); exit;
++		wp_safe_redirect( site_url( 'login' ) );
++		exit;
+ 	} else if ( $options['ss_private_mode'] == "Y" and ( !is_user_logged_in() && ( $pagenow != 'wp-login.php' and $post->post_name != 'login' ) ) ) {
+ 		auth_redirect();
+ 	}
+
+===== trunk/classes/be_module.class.php:48-58 =====
+		if ( empty( $sname ) ) {
+			$_SERVER['REQUEST_URI'] = isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_url( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '';
+			$sname = isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_url( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '';
+			// phpcs:disable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- QUERY_STRING is sanitized with sanitize_query_var()
+			if ( isset( $_SERVER['QUERY_STRING'] ) && !empty( $_SERVER['QUERY_STRING'] ) ) {
+				$_SERVER['REQUEST_URI'] .= '?' . sanitize_query_var( wp_unslash( $_SERVER['QUERY_STRING'] ) );
+			}
+			// phpcs:enable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		}
+		return empty( $sname ) ? '' : $sname;
+	}
+
+===== trunk/classes/be_module.class.php:264-270 =====
+					$ipe = be_module::ip2numstr( $ipe );
+					if ( $ipt >= $ips && $ipt <= $ipe ) {
+						if ( is_array( $ip ) ) {
+							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Debug output for unexpected data condition
+							echo 'Array in IP: ' . esc_html( print_r( $ip, true ) ) . "<br>";
+							$ip = $ip[0];
+						}
+
+===== trunk/classes/ss_addtoallowlist.php:1-45 =====
+<?php
+
+if ( !defined( 'ABSPATH' ) ) {
+	status_header( 404 );
+	exit;
+}
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in calling function sfs_handle_ajax_sfs_process()
+class ss_addtoallowlist {
+	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+		// adds to Allow List - used to add admin to Allow List or to add a comment author to Allow List
+		$now = gmdate( 'Y/m/d H:i:s', time() + ( get_option( 'gmt_offset' ) * 3600 ) );
+		$wlist = is_array( $options['wlist'] ) ? $options['wlist'] : array();
+		$wlist_email = isset( $options['wlist_email'] ) ? $options['wlist_email'] : array();
+		// add this IP to your Allow List
+		$sanitized_ip = filter_var( $ip, FILTER_VALIDATE_IP );
+		if ( $sanitized_ip && !in_array( $sanitized_ip, $wlist, true ) ) {
+			$wlist[] = $sanitized_ip;
+		}
+		$options['wlist'] = $wlist;
+		// add this email to your Allow List
+		if ( isset( $_POST['email'] ) && is_email( sanitize_email( wp_unslash( $_POST['email'] ) ) ) && !in_array( sanitize_email( wp_unslash( $_POST['email'] ) ), $wlist_email, true ) ) {
+			$wlist_email[] = sanitize_email( wp_unslash( $_POST['email'] ) );
+		}
+		$options['wlist_email'] = $wlist_email;
+		ss_set_options( $options );
+		// need to remove from caches
+		$badips = $stats['badips'];
+		if ( array_key_exists( $ip, $badips ) ) {
+			unset( $badips[$ip] );
+			$stats['badips'] = $badips;
+		}
+		$goodips = $stats['goodips'];
+		if ( array_key_exists( $ip, $goodips ) ) {
+			unset( $goodips[$ip] );
+			$stats['goodips'] = $goodips;
+		}
+		ss_set_stats( $stats );
+		if ( isset( $_POST['func'] ) && sanitize_text_field( wp_unslash( $_POST['func'] ) ) === 'add_white' ) {
+			$this->ss_send_approval_email( $ip, $stats, $options, $post );
+		}
+		return false;
+	}
+	public function ss_send_approval_email( $ip, $stats = array(), $options = array(), $post = array() ) {
+		if ( !array_key_exists( 'emailrequest', $options ) ) {
+
+===== trunk/classes/ss_addtoallowlist.php:63-69 =====
+			return false;
+		}
+		$to = $request[1];
+		if ( !is_email( $to ) ) {
+			return false;
+		}
+		$ke 	 = sanitize_text_field( $to );
+
+===== trunk/classes/ss_challenge.php:5-11 =====
+	exit;
+}
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in process() method before calling other methods
+class ss_challenge extends be_module {
+	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+		// it looks like I am not getting my stats and options correctly
+
+===== trunk/classes/ss_challenge.php:191-197 =====
+							$url		 = 'https://verify.solvemedia.com/papi/verify/';
+							$resultarray = wp_remote_post( $url, $args );
+							$result	     = $resultarray['body'];
+							// $result = file_get_contents( '//verify.solvemedia.com/papi/verify/', false, $context );
+							if ( strpos( $result, 'true' ) !== false ) {
+								$_POST = unserialize( base64_decode( $kp ), ['allowed_classes' => false] );
+								// sfs_debug_msg( "trying to return the post to the comments program" . print_r( $_POST, true ) );
+
+===== trunk/classes/ss_challenge.php:281-287 =====
+		$capbot = "";
+		// now the CAPTCHAs
+		$cap = '';
+		// phpcs:disable WordPress.WP.EnqueuedResources.NonEnqueuedScript -- Third-party CAPTCHA scripts must be loaded inline per vendor requirements
+		switch ( $chkcaptcha ) {
+			case 'G':
+				// reCAPTCHA
+
+===== trunk/classes/ss_challenge.php:339-345 =====
+				$cap	= '';
+				break;
+		}
+		// phpcs:enable WordPress.WP.EnqueuedResources.NonEnqueuedScript
+		// have a display
+		// need to send it to the display
+		if ( empty( $msg ) ) {
+
+===== trunk/classes/ss_get_options.php:80-86 =====
+			'chksignup'		      => 'Y',
+			'chkxmlrpc'		      => 'Y',
+			'chkwpmail'		      => 'Y',
+			'addtoallowlist'	  => 'Y',
+			'wlreqmail'		      => '',
+			// email where the request go to
+			'wlreq'			      => 'Y',
+
+===== trunk/includes/ss-admin-options.php:1-12 =====
+<?php
+
+if ( !defined( 'ABSPATH' ) ) {
+	status_header( 404 );
+	exit;
+}
+
+$options = ss_get_options();
+
+if ( $options['addtoallowlist'] == 'Y' ) {
+	ss_sfs_check_admin(); // adds user to Allow List
+}
+
+===== trunk/includes/ss-admin-options.php:60-74 =====
+			'ss_update_notice_preference' => wp_create_nonce( 'ss_update_notice_preference_nonce' ),
+			'ss_allow_block_ip' => wp_create_nonce( 'ss_allow_block_ip_nonce' ),
+		),
+		'func_nonces' => array(
+			'add_white' => wp_create_nonce( 'sfs_process_add_white' ),
+			'add_black' => wp_create_nonce( 'sfs_process_add_black' ),
+			'delete_gcache' => wp_create_nonce( 'sfs_process_delete_gcache' ),
+			'delete_bcache' => wp_create_nonce( 'sfs_process_delete_bcache' ),
+			'delete_wl_row' => wp_create_nonce( 'sfs_process_delete_wl_row' ),
+			'delete_wlip' => wp_create_nonce( 'sfs_process_delete_wlip' ),
+			'delete_wlem' => wp_create_nonce( 'sfs_process_delete_wlem' ),
+		),
+	);
+	wp_add_inline_script(
+		'stop-spammers',
+
+===== trunk/includes/ss-admin-options.php:200-210 =====
+}
+
+function sfs_handle_ajax_sub( $data ) {
+	if ( !ss_ajax_action_allowed_for_user() ) {
+		wp_send_json_error( 'Forbidden', 403 );
+	}
+
+	if ( !check_ajax_referer( 'sfs_sub_nonce', false, false ) ) {
+		wp_send_json_error( 'Unauthorized', 401 );
+	}
+
+
+===== trunk/includes/ss-admin-options.php:362-381 =====
+}
+
+function sfs_handle_ajax_sfs_process( $data ) {
+	if ( !ss_ajax_action_allowed_for_user() ) {
+		wp_send_json_error( 'Forbidden', 403 );
+	}
+	if ( !check_ajax_referer( 'sfs_process_nonce', false, false ) ) {
+		wp_send_json_error( 'Unauthorized', 401 );
+	}
+	$func = isset( $_POST['func'] ) ? sanitize_text_field( wp_unslash( $_POST['func'] ) ) : '';
+	if ( empty( $func ) ) {
+		wp_send_json_error( 'Function not specified', 400 );
+	}
+	$func_nonce = isset( $_POST['func_nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['func_nonce'] ) ) : '';
+	if ( !wp_verify_nonce( $func_nonce, 'sfs_process_' . $func ) ) {
+		wp_send_json_error( 'Invalid function nonce', 403 );
+	}
+	sfs_errorsonoff();
+	sfs_handle_ajax_sfs_process_watch( $data );
+	sfs_errorsonoff( 'off' );
+
+===== trunk/includes/ss-admin-options.php:399-405 =====
+	);
+}
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing -- Nonce verified in calling function sfs_handle_ajax_sfs_process()
+function sfs_handle_ajax_sfs_process_watch( $data ) {
+	// anything in data? never
+	// get the things out of the get
+
+===== trunk/includes/stop-spam-utils.php:22-28 =====
+	if ( $wp_filesystem->exists( $file ) ) {
+		$current_content = $wp_filesystem->get_contents( $file );
+		$content = $current_content . $content; // Append new content
+	}
+	// write the content to the file
+	if ( $wp_filesystem->put_contents( $file, $content, FS_CHMOD_FILE ) === false ) {
+		return false; // failed to write to the file
+
+===== trunk/includes/stop-spam-utils.php:80-86 =====
+
+// debug functions
+// change the debug = false to debug = true to start debugging
+// the plugin will drop a file debug.txt in the current directory (root, wp-admin, or network)
+// directory must be writeable or plugin will crash
+function sfs_errorsonoff( $old = null ) {
+	$debug = false; // change to true to debug, false to stop all debugging
+
+===== trunk/includes/stop-spam-utils.php:88-94 =====
+		return;
+	}
+	if ( empty( $old ) ) {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Debug function disabled by default, only used when explicitly enabled for diagnostics
+		return set_error_handler( "sfs_ErrorHandler" );
+	}
+	restore_error_handler();
+
+===== trunk/includes/stop-spam-utils.php:103-109 =====
+	}
+	$now = gmdate( 'Y/m/d H:i:s', time() + ( get_option( 'gmt_offset' ) * 3600 ) );
+	// get the program that is running
+	$sname = isset( $_SERVER['REQUEST_URI'] ) && !empty( $_SERVER['REQUEST_URI'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : ( isset( $_SERVER['SCRIPT_NAME'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SCRIPT_NAME'] ) ) : '' );
+	@file_put_contents( SS_PLUGIN_DATA . "debug.txt", "$now: $sname, $msg, $ip \r\n", FILE_APPEND );
+}
+
+
+===== trunk/js/sfs_handle_ajax.js:2-8 =====
+
+function sfs_ajax_process(sip, contx, sfunc, url, email = '') {
+	sfs_ajax_who = contx;
+	var func_nonce = StopSpammersAjaxConfig.func_nonces[sfunc] || '';
+	var data = {
+		action: 'sfs_process',
+		ip: sip,
+
+===== trunk/js/sfs_handle_ajax.js:11-17 =====
+		func: sfunc,
+		ajax_url: url,
+		_ajax_nonce: StopSpammersAjaxConfig.actions.sfs_process,
+		func_nonce: func_nonce,
+	};
+	jQuery.post(StopSpammersAjaxConfig.ajax_url, data, sfs_ajax_return_process)
+	.fail(sfs_ajax_error_handler);
+
+===== trunk/js/sfs_handle_ajax.js:31-37 =====
+function sfs_ajax_return_process(response) {
+	var el = "";
+	if (response.data) {
+		if (!response.success) {
+			alert(response.data);
+		}
+		return false;
+
+===== trunk/modules/chkakismet.php:68-74 =====
+		);
+		$response = wp_remote_post( $url, $args );
+		if ( is_wp_error( $response ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Legitimate error logging for production API failures
+			error_log( 'Akismet request failed: ' . $response->get_error_message() );
+			return false;
+		}
+
+===== trunk/modules/chkexploits.php:8-21 =====
+class chkexploits {
+	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+		// search the request for eval and SQL statements
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Exploit detection runs before nonce verification as part of security layer
+		$rpost = array_map( 'wp_unslash', $_REQUEST );
+		if ( empty( $rpost ) || ! is_array( $rpost ) ) {
+			return false;
+		}
+		foreach ( $rpost as $req ) {
+			if ( is_array( $req ) ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Converting array to string for exploit pattern matching
+				$req = print_r( $req, true );
+			}
+			$req = urldecode( $req );
+
+===== trunk/modules/chksession.php:11-17 =====
+	public function process( $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+		// this uses cookies - it may break programs that need to get to cookies first
+		// move this to main line
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Only checking if POST exists for timing validation, not processing data
+		if ( !isset( $_POST ) || empty( $_POST ) ) { // no post defined
+			if ( !isset( $_COOKIE['ss_protection_time'] ) ) { // if previous set do not reset
+				setcookie( 'ss_protection_time', strtotime( "now" ), strtotime( '+1 min' ) );
+
+===== trunk/settings/settings.php:166-172 =====
+	sfs_errorsonoff( 'off' );
+}
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing -- Utility function that sanitizes POST data before nonce verification
+function ss_fix_post_vars() {
+	if ( !empty( $_POST ) ) {
+		foreach ( $_POST as $key => $value ) {
+
+===== trunk/settings/ss_challenge.php:35-90 =====
+			$options[$check] = $v;
+		}
+		// other options
+		// phpcs:disable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- All POST data is immediately sanitized with wp_unslash() then appropriate sanitize_* functions
+		if ( array_key_exists( 'redirurl', $_POST ) ) {
+			$redirurl = isset( $_POST['redirurl'] ) ? wp_unslash( $_POST['redirurl'] ) : '';
+			$redirurl = trim( $redirurl );
+			$redirurl = sanitize_url( $redirurl );
+			$options['redirurl'] = esc_url( $redirurl );
+		}
+		if ( array_key_exists( 'wlreqmail', $_POST ) ) {
+			$wlreqmail = isset( $_POST['wlreqmail'] ) ? wp_unslash( $_POST['wlreqmail'] ) : '';
+			$wlreqmail = trim( $wlreqmail );
+			$wlreqmail = sanitize_email( $wlreqmail );
+			$options['wlreqmail'] = esc_html( $wlreqmail );
+		}
+		if ( array_key_exists( 'rejectmessage', $_POST ) ) {
+			$rejectmessage = isset( $_POST['rejectmessage'] ) ? wp_unslash( $_POST['rejectmessage'] ) : '';
+			$rejectmessage = trim( $rejectmessage );
+			$rejectmessage = sanitize_textarea_field( $rejectmessage );
+			$options['rejectmessage'] = wp_kses_post( $rejectmessage );
+		}
+		if ( array_key_exists( 'chkcaptcha', $_POST ) ) {
+			$chkcaptcha = isset( $_POST['chkcaptcha'] ) ? wp_unslash( $_POST['chkcaptcha'] ) : '';
+			$chkcaptcha = trim( $chkcaptcha );
+			$chkcaptcha = sanitize_text_field( $chkcaptcha );
+			$options['chkcaptcha'] = $chkcaptcha;
+		}
+		if ( array_key_exists( 'form_captcha_login', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+			$form_captcha_login = isset( $_POST['form_captcha_login'] ) ? wp_unslash( $_POST['form_captcha_login'] ) : 'N';
+			$form_captcha_login = trim( $form_captcha_login );
+			$form_captcha_login = sanitize_text_field( $form_captcha_login );
+			$options['form_captcha_login'] = $form_captcha_login;
+		} else {
+			$options['form_captcha_login'] = 'N';
+		}
+		if ( array_key_exists( 'form_captcha_registration', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+			$form_captcha_registration = isset( $_POST['form_captcha_registration'] ) ? wp_unslash( $_POST['form_captcha_registration'] ) : 'N';
+			$form_captcha_registration = trim( $form_captcha_registration );
+			$form_captcha_registration = sanitize_text_field( $form_captcha_registration );
+			$options['form_captcha_registration'] = $form_captcha_registration;
+		} else {
+			$options['form_captcha_registration'] = 'N';
+		}
+		if ( array_key_exists( 'form_captcha_comment', $_POST ) and ( $chkcaptcha == 'G' or $chkcaptcha == 'H' or $chkcaptcha == 'S' ) ) {
+			$form_captcha_comment = isset( $_POST['form_captcha_comment'] ) ? wp_unslash( $_POST['form_captcha_comment'] ) : 'N';
+			$form_captcha_comment = trim( $form_captcha_comment );
+			$form_captcha_comment = sanitize_text_field( $form_captcha_comment );
+			$options['form_captcha_comment'] = $form_captcha_comment;
+		} else {
+			$options['form_captcha_comment'] = 'N';
+		}
+		// phpcs:enable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		// added the API key stiff for Captchas
+		if ( array_key_exists( 'recaptchaapisecret', $_POST ) ) {
+			$options['recaptchaapisecret'] = sanitize_text_field( wp_unslash( $_POST['recaptchaapisecret'] ) );
+
+===== trunk/settings/ss_diagnostics.php:34-46 =====
+$subject = '';
+$body	 = '';
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Test form input for diagnostics, nonce verified when actions are performed
+if ( array_key_exists( 'ip', $_POST ) ) {
+	if ( filter_var( $_POST['ip'], FILTER_VALIDATE_IP ) ) {
+		$ip = sanitize_text_field( wp_unslash( $_POST['ip'] ) );
+	}
+}
+// phpcs:enable WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.MissingUnslash
+
+if ( array_key_exists( 'email', $_POST ) ) {
+	$email = sanitize_email( wp_unslash( $_POST['email'] ) );
+
+===== trunk/settings/ss_diagnostics.php:386-392 =====
+					$options = ss_get_options();
+					foreach ( $options as $key => $val ) {
+						if ( is_array( $val ) ) {
+							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Intentional diagnostic output for admin
+							$val = print_r( $val, true );
+						}
+						echo wp_kses_post( "<strong>&bull; $key</strong> = $val\r\n" );
+
+===== trunk/settings/ss_diagnostics.php:409-415 =====
+					echo "\r\n";
+					foreach ( $stats as $key => $val ) {
+						if ( is_array( $val ) ) {
+							// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Intentional diagnostic output for admin
+							$val = print_r( $val, true );
+						}
+						echo wp_kses_post( "<strong>&bull; $key</strong> = $val\r\n" );
+
+===== trunk/settings/ss_diagnostics.php:482-488 =====
+		<div id="phpinfo" class="phpinfodisplay" style="display:none">
+		<?php
+		ob_start();
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_phpinfo -- Intentional diagnostic tool for admin use only, protected by manage_options capability
+		phpinfo();
+		$phpinfo = ob_get_clean();
+		preg_match( '%<style type="text/css">(.*?)</style>.*?(<body>.*</body>)%s', $phpinfo, $matches );
+
+===== trunk/settings/ss_diagnostics.php:533-539 =====
+		?>
+		</div>
+		<?php
+		wp_register_script( 'ss-phpinfo', '', array(), SS_VERSION, true );
+		wp_enqueue_script( 'ss-phpinfo' );
+		wp_add_inline_script( 'ss-phpinfo', '
+			function togglePhpInfo() {
+
+===== trunk/settings/ss_diagnostics.php:581-603 =====
+		$ptab = $pre . 'posts';
+		// suspicious patterns to search
+		$suspicious_patterns = [
+			'<script',
+			'eval(',
+			'eval (',
+			'document.write(unescape(',
+			'try{window.onload',
+			'setAttribute(\'src\''
+		];
+		// prepare the SQL query with placeholders
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+		$sql = "
+			SELECT ID, post_author, post_title, post_name, guid, post_content, post_mime_type
+			FROM $ptab
+			WHERE (
+				LOWER(post_author) LIKE %s OR
+				LOWER(post_title) LIKE %s OR
+				LOWER(post_name) LIKE %s OR
+				LOWER(guid) LIKE %s OR
+				LOWER(post_content) LIKE %s OR
+				LOWER(post_mime_type) LIKE %s
+			)
+
+===== trunk/settings/ss_diagnostics.php:606-616 =====
+		$bind_params = [];
+		foreach ( $suspicious_patterns as $pattern ) {
+			$bind_params = array_merge(
+				$bind_params,
+				array_fill( 0, 6, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+			);
+		}
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+		$query = $wpdb->prepare(
+			$sql,
+			$bind_params[0],
+
+===== trunk/settings/ss_diagnostics.php:621-627 =====
+			$bind_params[5]
+		);
+		$myrows = $wpdb->get_results( $query );
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $myrows ) {
+			foreach ( $myrows as $myrow ) {
+				$disp = true;
+
+===== trunk/settings/ss_diagnostics.php:654-677 =====
+		flush();
+		// suspicious patterns to search
+		$suspicious_patterns = [
+			'<script',
+			'eval(',
+			'eval (',
+			'document.write(unescape(',
+			'try{window.onload',
+			'setAttribute(\'src\'',
+			'javascript:'
+		];
+		// prepare the SQL query with placeholders
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+		$sql = "
+			SELECT comment_ID, comment_author_url, comment_agent, comment_author, comment_author_email, comment_content
+			FROM $ptab
+			WHERE (
+				LOWER(comment_author_url) LIKE %s OR
+				LOWER(comment_agent) LIKE %s OR
+				LOWER(comment_author) LIKE %s OR
+				LOWER(comment_author_email) LIKE %s OR
+				LOWER(comment_content) LIKE %s
+			)
+		";
+
+===== trunk/settings/ss_diagnostics.php:679-689 =====
+		$bind_params = [];
+		foreach ( $suspicious_patterns as $pattern ) {
+			$bind_params = array_merge(
+				$bind_params,
+				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+			);
+		}
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+		$query = $wpdb->prepare(
+			$sql,
+			$bind_params[0],
+
+===== trunk/settings/ss_diagnostics.php:693-699 =====
+			$bind_params[4]
+		);
+		$myrows = $wpdb->get_results( $query );
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $myrows ) {
+			foreach ( $myrows as $myrow ) {
+				$disp = true;
+
+===== trunk/settings/ss_diagnostics.php:729-741 =====
+		flush();
+		// suspicious patterns to search
+		$suspicious_patterns = [
+			'<script',
+			'eval(',
+			'eval (',
+			'javascript:'
+		];
+		// prepare the SQL query with placeholders
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+		$sql = "
+			SELECT link_ID, link_url, link_image, link_description, link_notes, link_rss
+			FROM $ptab
+
+===== trunk/settings/ss_diagnostics.php:755-761 =====
+				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+			);
+		}
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+		$query = $wpdb->prepare(
+			$sql,
+			$bind_params[0],
+
+===== trunk/settings/ss_diagnostics.php:765-771 =====
+			$bind_params[4]
+		);
+		$myrows = $wpdb->get_results( $query );
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $myrows ) {
+			foreach ( $myrows as $myrow ) {
+				$reason = '';
+
+===== trunk/settings/ss_diagnostics.php:799-811 =====
+		flush();
+		// suspicious patterns to search
+		$suspicious_patterns = [
+			'<script',
+			'eval(',
+			'eval (',
+			'javascript:'
+		];
+		// prepare the SQL query with placeholders
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+		$sql = "
+			SELECT ID, user_login, user_nicename, user_email, user_url, display_name
+			FROM $ptab
+
+===== trunk/settings/ss_diagnostics.php:821-831 =====
+		$bind_params = [];
+		foreach ( $suspicious_patterns as $pattern ) {
+			$bind_params = array_merge(
+				$bind_params,
+				array_fill( 0, 5, '%' . $wpdb->esc_like( strtolower( $pattern ) ) . '%' )
+			);
+		}
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+		$query = $wpdb->prepare(
+			$sql,
+			$bind_params[0],
+
+===== trunk/settings/ss_diagnostics.php:835-841 =====
+			$bind_params[4]
+		);
+		$myrows = $wpdb->get_results( $query );
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $myrows ) {
+			foreach ( $myrows as $myrow ) {
+				$reason = '';
+
+===== trunk/settings/ss_diagnostics.php:884-890 =====
+			'<scr\\\'+'						     => 'Obfuscated script tag, usually in bootleg plugin or theme'
+		);
+		// prepare the SQL query with placeholders
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- $ptab is $wpdb->prefix which is safe
+		$sql = "SELECT option_id, option_value, option_name FROM $ptab WHERE ";
+		$conditions = [];
+		$bind_params = [];
+
+===== trunk/settings/ss_diagnostics.php:893-902 =====
+			$bind_params[] = '%' . $wpdb->esc_like( strtolower( $baddie ) ) . '%';
+		}
+		$sql .= implode( ' OR ', $conditions );
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Query is prepared with wpdb->prepare(), $ptab is $wpdb->prefix which is safe
+		$query = $wpdb->prepare( $sql, $bind_params );
+		$myrows = $wpdb->get_results( $query );
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		if ( $myrows ) {
+			foreach ( $myrows as $myrow ) {
+				// skip transient feeds
+
+===== trunk/settings/ss_reports.php:161-168 =====
+					$options = get_option( 'ss_stop_sp_reg_options' );
+					$apikey  = $options['apikey'];
+					if ( !empty( $apikey ) && !empty( $em ) ) {
+						echo '| ';
+						echo '<a title="Report to Stop Forum Spam (SFS)" href="#" onclick="sfs_ajax_report_spam(this,\'registration\',\'' . esc_js( $blog ) . '\',\'' . esc_js( $ajaxurl ) . '\',\'' . esc_js( $em ) . '\',\'' . esc_js( $ip ) . '\',\'' . esc_js( $au ) . '\');return false;" class="delete:the-comment-list:comment-$id::delete=1 delete vim-d vim-destructive">Report to SFS</a>';
+					}
+				}
+				echo '
+
+===== trunk/settings/ss_summary.php:341-347 =====
+	<?php
+	function ss_control()  {
+		// this is the display of information about the page.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified inside ss_force_reset_options() before any data is processed
+		if ( array_key_exists( 'resetOptions', $_POST ) ) {
+			ss_force_reset_options();
+		}
+
+===== trunk/settings/ss_summary.php:352-358 =====
+	}
+	function ss_force_reset_options() {
+		$ss_opt = isset( $_POST['ss_opt'] ) ? sanitize_text_field( wp_unslash( $_POST['ss_opt'] ) ) : '';
+		if ( !wp_verify_nonce( $ss_opt, 'ss_options' ) ) {
+			echo 'Session Timeout — Please Refresh the Page';
+			exit;
+		}
+
+===== trunk/stop-spammer-registrations-new.php:1-9 =====
+<?php
+/*
+Plugin Name: Stop Spammers Classic
+Plugin URI: https://damspam.com/
+Description: A simplified, restored, and preserved version of the original Stop Spammers plugin.
+Version: 2026
+Requires at least: 3.0
+Requires PHP: 5.0
+Author: Web Guy
+
+===== trunk/stop-spammer-registrations-new.php:13-19 =====
+*/
+
+// networking requires a couple of globals
+define( 'SS_VERSION', '2026' );
+define( 'SS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
+define( 'SS_PLUGIN_FILE', plugin_dir_path( __FILE__ ) );
+define( 'SS_PLUGIN_DATA', wp_upload_dir()['basedir'] . '/data/' );
+
+===== trunk/stop-spammer-registrations-new.php:56-62 =====
+	$version_key = str_replace( '.', '_', SS_VERSION );
+	if ( !get_user_meta( $user_id, 'ss_notice_dismissed_' . $version_key ) && current_user_can( 'manage_options' ) ) {
+		$admin_url = esc_url_raw( ( isset( $_SERVER['HTTPS'] ) && sanitize_text_field( wp_unslash( $_SERVER['HTTPS'] ) ) === 'on' ? 'https' : 'http' ) . '://' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) ) );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only checking if GET params exist for URL formatting, not processing data
+		$param = !empty( $_GET ) ? '&' : '?';
+		echo wp_kses_post( sprintf( '<div class="notice notice-info"><p><a href="%s%sdismiss&_wpnonce=%s" class="alignright" style="text-decoration:none"><big>✕</big></a><big><strong>%s</strong></big><p><a href="%s" class="button-primary" style="border-color:#4aa863;background:#4aa863" target="_blank">%s</a></p></div>', esc_url( $admin_url ), esc_html( $param ), esc_attr( wp_create_nonce( 'ss_dismiss_notice' ) ), 'Thank you for helping us Stop Spammers!', 'https://damspam.com/donations', 'I Need Your Help' ) );
+	}
+
+===== trunk/stop-spammer-registrations-new.php:78-84 =====
+	if ( is_plugin_active( 'woocommerce/woocommerce.php' ) ) {
+		$user_id = get_current_user_id();
+		if ( !get_user_meta( $user_id, 'ss_wc_notice_dismissed' ) && current_user_can( 'manage_options' ) ) {
+			echo '<div class="notice notice-info"><p style="color:purple"><a href="?sswc-dismiss&_wpnonce=' . esc_attr( wp_create_nonce( 'ss_dismiss_wc_notice' ) ) . '" class="alignright" style="text-decoration:none"><big>✕</big></a><big><strong>WooCommerce Detected</strong></big> | We recommend <a href="admin.php?page=ss_options">adjusting these options</a> if you experience any issues using WooCommerce and Stop Spammers together.</p></div>';
+		}
+	}
+}
+
+===== trunk/stop-spammer-registrations-new.php:98-99 =====
+// hook the init event to start work
+add_action( 'init', 'ss_init', 0 );
+
+===== trunk/stop-spammer-registrations-new.php:135-176 =====
+function ss_init() {
+	remove_action( 'init', 'ss_init' );
+	add_filter( 'pre_user_login', 'ss_user_reg_filter', 1, 1 );
+	// incompatible with a Jetpack submit
+	if ( !empty( $_POST ) && array_key_exists( 'jetpack_protect_num', $_POST ) ) {
+		return;
+	}
+	// eMember trying to log in - disable plugin for eMember logins
+	if ( function_exists( 'wp_emember_is_member_logged_in' ) ) {
+		// only eMember function I could find after 30 seconds of Googling
+		if ( !empty( $_POST ) && array_key_exists( 'login_pwd', $_POST ) ) {
+			return;
+		}
+	}
+	// set up the Akismet hit
+	add_action( 'akismet_spam_caught', 'ss_log_akismet' ); // hook Akismet spam
+	$muswitch = 'N';
+	if ( function_exists( 'is_multisite' ) && is_multisite() ) {
+		switch_to_blog( 1 );
+		$muswitch = get_option( 'ss_muswitch' );
+		if ( $muswitch != 'N' ) {
+			$muswitch = 'Y';
+		}
+		restore_current_blog();
+		if ( $muswitch == 'Y' ) {
+			// install the hooks for options
+			define( 'SS_MU', $muswitch );
+			ss_sp_require( 'includes/ss-mu-options.php' );
+			ssp_global_setup();
+		}
+	} else {
+		define( 'SS_MU', $muswitch );
+	}
+	if ( function_exists( 'is_user_logged_in' ) ) {
+		// check to see if we need to hook the settings
+		// load the settings if logged in
+		if ( is_user_logged_in() ) {
+			remove_filter( 'pre_user_login', 'ss_user_reg_filter', 1 );
+			if ( current_user_can( 'manage_options' ) ) {
+				ss_sp_require( 'includes/ss-admin-options.php' );
+				return;
+			}
+
+===== trunk/stop-spammer-registrations-new.php:276-293 =====
+function ss_sp_require( $file ) {
+	require_once( $file );
+}
+
+/************************************************************
+ * function ss_sfs_check_admin()
+ * checks to see if the current admin can login
+ *************************************************************/
+function ss_sfs_check_admin() {
+	ss_sfs_reg_add_user_to_allowlist(); // also saves options
+}
+
+function ss_sfs_reg_add_user_to_allowlist() {
+	$options = ss_get_options();
+	$stats   = ss_get_stats();
+	$post	 = get_post_variables();
+	return be_load( 'ss_addtoallowlist', ss_get_ip(), $stats, $options );
+}
+
+===== trunk/stop-spammer-registrations-new.php:343-345 =====
+function ss_set_options( $options ) {
+	update_option( 'ss_stop_sp_reg_options', $options );
+}
+
+===== trunk/stop-spammer-registrations-new.php:452-505 =====
+function be_load( $file, $ip, &$stats = array(), &$options = array(), &$post = array() ) {
+	// all classes have a process() method
+	// all classes have the same name as the file being loaded
+	// only executes the file if there is an option set with value 'Y' for the name
+	if ( empty( $file ) ) {
+		return false;
+	}
+	// load the be_module if does not exist
+	if ( !class_exists( 'be_module' ) ) {
+		require_once( 'classes/be_module.class.php' );
+	}
+	// if ( $ip == null ) $ip = ss_get_ip();
+	// for some loads we use an absolute path
+	// if it is an addon, it has the absolute path to the be_module
+	if ( is_array( $file ) ) { // add-ons pass their array
+		// this is an absolute location so load it directly
+		if ( !file_exists( $file[0] ) ) {
+			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r -- Debug logging for missing addon files
+			sfs_debug_msg( 'not found ' . print_r( $add, true ) );
+			return false;
+		}
+		// require_once( $file[0] );
+		// this loads a be_module class
+		$class  = new $file[1]();
+		$result = $class->process( $ip, $stats, $options, $post );
+		$class  = null;
+		unset( $class ); // doesn't do anything
+		// memory_get_usage( true ); // force a garage collection
+		return $result;
+	}
+	$ppath = plugin_dir_path( __FILE__ ) . 'classes/';
+	$fd	= $ppath . $file . '.php';
+	$fd	= str_replace( "/", DIRECTORY_SEPARATOR, $fd ); // Windows fix
+	if ( !file_exists( $fd ) ) {
+		// echo "<br><br>Missing $file $fd<br><br>";
+		$ppath = plugin_dir_path( __FILE__ ) . 'modules/';
+		$fd	= $ppath . $file . '.php';
+		$fd	= str_replace( "/", DIRECTORY_SEPARATOR, $fd ); // Windows fix
+	}
+	if ( !file_exists( $fd ) ) {
+		$ppath = plugin_dir_path( __FILE__ ) . 'modules/countries/';
+		$fd	= $ppath . $file . '.php';
+		$fd	= str_replace( "/", DIRECTORY_SEPARATOR, $fd ); // Windows fix
+	}
+	if ( !file_exists( $fd ) ) {
+		echo '<br><br>Missing ' . esc_html( $file ), esc_html( $fd ) . '<br><br>';
+		return false;
+	}
+	require_once( $fd );
+	// this loads a be_module class
+	// sfs_debug_msg( "loading $fd" );
+	$class  = new $file();
+	$result = $class->process( $ip, $stats, $options, $post );
+	$class  = null;
+
+===== trunk/stop-spammer-registrations-new.php:739-745 =====
+	}
+	public static function users_custom_column( $value, $column_name, $user_id ) {
+		global $mode;
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Reading WP core display mode parameter for formatting only
+		$mode = empty( $_REQUEST['mode'] ) ? 'list' : sanitize_text_field( wp_unslash( $_REQUEST['mode'] ) );
+		if ( 'registerdate' != $column_name ) {
+			return $value;
+
+===== trunk/stop-spammer-registrations-new.php:764-770 =====
+	public static function users_orderby_column( $vars ) {
+		if ( isset( $vars['orderby'] ) && 'registerdate' == $vars['orderby'] ) {
+			$vars = array_merge( $vars, array(
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Necessary for user registration date sorting functionality
+				'meta_key' => 'registerdate',
+				'orderby' => 'meta_value'
+			) );
+
+===== trunk/stop-spammer-registrations-new.php:803-809 =====
+		$post['reason'] = 'Failed Registration: Bad Cache';
+		$host['chk']	= 'chkbcache';
+		$ansa		    = be_load( 'ss_log_bad', ss_get_ip(), $stats, $options, $post );
+		wp_die( wp_kses_post( $rejectmessage ), 'Login Access Blocked', array( 'response' => 403 ) );
+		exit();
+	}
+	// check periods
+
+===== trunk/stop-spammer-registrations-new.php:833-840 =====
+	global $pagenow, $post;
+	$options = ss_get_options();
+	if ( get_option( 'ssp_enable_custom_login', '' ) and $options['ss_private_mode'] == "Y" and ( !is_user_logged_in() && $post->post_name != 'login' ) ) {
+		wp_safe_redirect( site_url( 'login' ) );
+		exit;
+	} else if ( $options['ss_private_mode'] == "Y" and ( !is_user_logged_in() && ( $pagenow != 'wp-login.php' and $post->post_name != 'login' ) ) ) {
+		auth_redirect();
+	}

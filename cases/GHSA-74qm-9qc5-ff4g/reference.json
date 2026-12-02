@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-74qm-9qc5-ff4g",
+  "summary": "The first patch reused releaseTlvs(), which expects a flattened list, in the nested-TLV error path. That list holds only direct children, so an SSL TLV's own children are never released. The second patch swaps in the recursive releaseDeep().",
+  "bypass_reasons": [
+    {
+      "check": "codec-haproxy/src/main/java/io/netty/handler/codec/haproxy/HAProxyMessage.java, readNextTLV() catch block for PP2_TYPE_SSL, which calls releaseTlvs(encapsulatedTlvs). releaseTlvs() expects the flattened list built by readTlvs(), where an SSL TLV is followed by its depth-1 children. When it hits an SSL TLV outside a skip run, it only sets skip=encapsulatedTlvs().size() and releases the SSL TLV's own rawContent. It never releases that TLV's children, because it assumes they come next in the list. In readNextTLV, encapsulatedTlvs holds only direct children and nothing is flattened, so this assumption is wrong.",
+      "bypass": "A PROXY v2 header with an outer PP2_TYPE_SSL TLV that contains a nested PP2_TYPE_SSL TLV, which in turn holds sub-TLVs (grandchildren, each made with readRetainedSlice/rawContent.retain()). The outer TLV then has a later malformed entry that throws HAProxyProtocolException, such as an SSL sub-TLV with length < 5 or length > readable bytes, or nesting above MAX_NESTING_LEVEL. The catch passes [innerSSL, ...] to releaseTlvs. innerSSL is released, but its encapsulated grandchildren are never released. The following siblings are wrongly handled as 'flattened children' in skip mode. Each such header leaks the retained slices, so their reference counts never reach zero and the underlying header ByteBuf is never freed. Repeated headers exhaust memory (DoS).",
+      "fixed_by": "The second patch, in HAProxyMessage.readNextTLV() catch block, replaces releaseTlvs(encapsulatedTlvs) with releaseDeep(encapsulatedTlvs). releaseDeep releases every TLV in the unflattened list and recurses into each HAProxySSLTLV's encapsulatedTLVs(), so grandchildren and deeper TLVs are released when nested parsing fails."
+    }
+  ]
+}

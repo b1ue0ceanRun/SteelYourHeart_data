@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-5v4m-g3m7-229m",
+  "summary": "The first patch (1.3.4) added chained_validate_completion_ownership(), which checks the completion's owner only when the visitor is logged in. For anyone else it compares IP addresses, even when the completion belongs to a registered user. It also never stopped an attempt that was already finished from being rewritten. Versions 1.3.5 and 1.3.6 close both gaps. The 1.3.5 query had an SQL syntax error, so its new 'already completed' check did nothing until 1.3.6 fixed it.",
+  "bypass_reasons": [
+    {
+      "check": "helpers/htmlhelper.php, chained_validate_completion_ownership(): it compares the completion's user_id with the visitor's only when is_user_logged_in() is true. For anyone not logged in it only checks that completion->ip equals chained_user_ip(), even when the completion record belongs to a registered user (user_id != 0).",
+      "bypass": "An attacker who is not logged in sets the chained_completion_id{quiz_id} cookie to the ID of a logged-in user's attempt. They only need the same IP as the victim, for example behind a shared NAT, proxy, office or campus network, or through IP handling under the GDPR/IP option. The ownership check then passes. The attacker can submit answers through controllers/quizzes.php answer handling, which inserts or updates CHAINED_USER_ANSWERS and sets not_empty. They can also finalize through models/quiz.php finalize, which runs UPDATE CHAINED_COMPLETED to overwrite points, result_id, snapshot, ip, user_id and email. The social-sharing views also accept the completion. In short, the attacker can hijack and change another user's answers, score and result.",
+      "fixed_by": "helpers/htmlhelper.php, chained_validate_completion_ownership(): the condition changes to `if (is_user_logged_in() or $completion->user_id)`. Any completion that belongs to a registered user now always requires $completion->user_id == $user_ID. A visitor who is not logged in fails that check whatever their IP is, so the IP fallback only applies to anonymous completions."
+    },
+    {
+      "check": "models/quiz.php, finalize(): after the ownership check, the UPDATE on CHAINED_COMPLETED runs whenever the cookie is present. It never checks whether that completion is already finished (snapshot set).",
+      "bypass": "A request that passes the weak ownership check, such as one from the same IP as an anonymous victim, can replay or set the chained_completion_id cookie to an attempt that was already completed and submit finalize again. The UPDATE rewrites the stored points, result_id, snapshot, user_id, ip and email of that finished attempt, which changes another user's recorded score and result after the fact.",
+      "fixed_by": "models/quiz.php, finalize(): 1.3.5 first runs SELECT id FROM CHAINED_COMPLETED WHERE id=%d AND snapshot IS NOT NULL and skips the UPDATE (and the cookie clearing) if the attempt is already completed. 1.3.5 left out the AND, so the query failed, returned null, and the UPDATE always ran. 1.3.6 (r3362966) added the missing AND, and only then does the check actually stop finished attempts from being overwritten."
+    }
+  ]
+}

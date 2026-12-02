@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-8wpc-h4q6-8fxv",
+  "summary": "The first patch added the empty-secret check only inside prepareKeyOrSecret. createVerifier calls that function only when the sync key is truthy, so an empty-string or null key never reaches the check. Empty Buffers are truthy and the async path already calls prepareKeyOrSecret, so both are already rejected.",
+  "bypass_reasons": [
+    {
+      "check": "src/verifier.js, createVerifier: the empty-key rejection sits only in prepareKeyOrSecret. createVerifier calls it only under `if (key && keyType !== 'function')`. The type check before it accepts '' (a string) and null (typeof 'object'), so a falsy sync key never reaches the new check.",
+      "bypass": "Configure createVerifier({ key: '' or null, algorithms: [e.g. 'HS256' / 'RS256' / 'ES256' / 'EdDSA'] }). This happens, for example, when `process.env.JWT_SECRET || ''` is unset. The explicit allowlist stays active, and with no key, hasKey is false. An attacker sends an unsigned token `header.payload.` whose alg is on the allowlist. Its signature is the empty string, so neither the missingSignature nor the missingKey branch throws. verifySignature is skipped because `signature` is falsy, and verifyToken returns the forged claims without any cryptographic check.",
+      "fixed_by": "src/verifier.js, createVerifier: a new `else if (!key && keyType !== 'function')` branch throws TokenError invalidKey ('The key option is required unless the only allowed algorithm is \"none\".') when the verifier is created. This covers any falsy sync key ('' or null) unless the allowlist is exactly ['none']. The new allowsOnlyNone branch keeps the only legitimate keyless case, and it rejects a truthy key there."
+    }
+  ]
+}

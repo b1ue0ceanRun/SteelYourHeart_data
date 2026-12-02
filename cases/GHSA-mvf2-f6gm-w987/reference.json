@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-mvf2-f6gm-w987",
+  "summary": "The first patch replaced the anywhere-match `.includes()` with a regex anchored by `^`, but did not trim the key before matching. Keys with leading whitespace therefore skip public-key detection. The second patch trims the key before every check.",
+  "bypass_reasons": [
+    {
+      "check": "src/crypto.js, performDetectPublicKeyAlgorithms: `key.match(publicKeyPemMatcher)` runs on the untrimmed key, and `publicKeyPemMatcher` is anchored with `^`.",
+      "bypass": "The application passes an RSA public key PEM with leading whitespace (e.g. `\\n-----BEGIN RSA PUBLIC KEY-----...`, as often comes back from a database, YAML or an environment variable) to createVerifier without setting algorithms. The anchored regex fails, so `publicKeyPemMatch` is null, and with no certificate marker the function returns `hsAlgorithms`. An attacker who knows the public key signs an HS256 token using the exact key string as the HMAC secret, and the verifier accepts the forged payload. This is the original CVE-2023-48223 algorithm confusion again.",
+      "fixed_by": "src/crypto.js, performDetectPublicKeyAlgorithms: computes `trimmedKey = key.trim()` and runs the public-PEM, private-PEM and certificate checks (and the later decoding) on `trimmedKey`. The `^`-anchored regex now matches and the key is classified as RSA (rsaAlgorithms), not HS."
+    },
+    {
+      "check": "src/crypto.js, performDetectPrivateKeyAlgorithm: the public-key rejection `key.match(publicKeyPemMatcher)` runs on the untrimmed key. Before the first patch, `.includes()` matched anywhere in the string.",
+      "bypass": "A public key PEM with leading whitespace passed to createSigner is no longer rejected with 'Public keys are not supported for signing.'. The private-key regex then fails on the trimmed key, so the function returns 'HS256' and the public key is used as the HMAC secret. Tokens signed this way can be forged by anyone who has the public key.",
+      "fixed_by": "src/crypto.js, performDetectPrivateKeyAlgorithm: computes `trimmedKey = key.trim()` and runs the public-PEM and certificate rejection checks, the private-PEM match and the ASN.1 decoding on `trimmedKey`."
+    }
+  ]
+}

@@ -1,0 +1,507 @@
+Determine whether the following code contains an exploitable code injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== packages/core/src/generators/schema-definition.ts:21-70 =====
+/**
+ * Extract all types from #/components/schemas
+ */
+export function generateSchemasDefinition(
+  schemas: OpenApiSchemasObject = {},
+  context: ContextSpec,
+  suffix: string,
+  filters?: InputFiltersOptions,
+): GeneratorSchema[] {
+  if (isEmptyish(schemas)) {
+    return [];
+  }
+
+  const transformedSchemas = resolveDiscriminators(schemas, context);
+
+  let generateSchemas = Object.entries(transformedSchemas);
+  if (filters?.schemas) {
+    const schemasFilters = filters.schemas;
+    const mode = filters.mode ?? 'include';
+
+    generateSchemas = generateSchemas.filter(([schemaName]) => {
+      const isMatch = schemasFilters.some((filter) =>
+        isString(filter) ? filter === schemaName : filter.test(schemaName),
+      );
+
+      return mode === 'include' ? isMatch : !isMatch;
+    });
+  }
+
+  const models = generateSchemas.flatMap(([schemaName, schema]) =>
+    generateSchemaDefinitions(schemaName, schema, context, suffix),
+  );
+
+  // Deduplicate schemas by normalized name to prevent duplicate exports
+  // This handles cases where different source schemas produce the same normalized name
+  const seenNames = new Set<string>();
+  const deduplicatedModels: GeneratorSchema[] = [];
+  for (const schema of models) {
+    const normalizedName = conventionName(
+      schema.name,
+      context.output.namingConvention,
+    );
+    if (!seenNames.has(normalizedName)) {
+      seenNames.add(normalizedName);
+      deduplicatedModels.push(schema);
+    }
+  }
+
+  return sortSchemasByDependencies(deduplicatedModels);
+}
+
+===== packages/core/src/generators/schema-definition.ts:141-208 =====
+function shouldCreateInterface(schema: OpenApiSchemaObject) {
+  const isNullable = isArray(schema.type) && schema.type.includes('null');
+
+  return (
+    (!schema.type || schema.type === 'object') &&
+    !schema.allOf &&
+    !schema.oneOf &&
+    !schema.anyOf &&
+    isDereferenced(schema) &&
+    !schema.enum &&
+    !isNullable
+  );
+}
+
+function generateSchemaDefinitions(
+  schemaName: string,
+  schema: OpenApiSchemaObject,
+  context: ContextSpec,
+  suffix: string,
+): GeneratorSchema[] {
+  const sanitizedSchemaName = sanitize(`${pascal(schemaName)}${suffix}`, {
+    underscore: '_',
+    whitespace: '_',
+    dash: true,
+    es5keyword: true,
+    es5IdentifierName: true,
+  });
+
+  if (typeof schema === 'boolean') {
+    return [
+      {
+        name: sanitizedSchemaName,
+        model: `export type ${sanitizedSchemaName} = ${schema ? 'any' : 'never'};\n`,
+        imports: [],
+        schema: schema as any,
+      },
+    ];
+  }
+
+  if (shouldCreateInterface(schema)) {
+    return generateInterface({
+      name: sanitizedSchemaName,
+      schema,
+      context,
+    });
+  }
+
+  const resolvedValue = resolveValue({
+    schema,
+    name: sanitizedSchemaName,
+    context,
+  });
+
+  let output = '';
+
+  let imports = resolvedValue.imports;
+
+  output += jsDoc(schema);
+
+  if (resolvedValue.isEnum && !resolvedValue.isRef) {
+    output += getEnum(
+      resolvedValue.value,
+      sanitizedSchemaName,
+      getEnumNames(resolvedValue.originalSchema),
+      context.output.override.enumGenerationType,
+      getEnumDescriptions(resolvedValue.originalSchema),
+      context.output.override.namingConvention?.enum,
+    );
+
+===== packages/core/src/getters/discriminators.ts:5-60 =====
+export function resolveDiscriminators(
+  schemas: OpenApiSchemasObject,
+  context: ContextSpec,
+): OpenApiSchemasObject {
+  const transformedSchemas = schemas;
+  for (const schema of Object.values(transformedSchemas)) {
+    if (typeof schema === 'boolean') {
+      continue; // skip boolean schemas as we can't do anything meaningful with them
+    }
+
+    if (schema.discriminator?.mapping) {
+      const { mapping, propertyName } = schema.discriminator;
+
+      for (const [mappingKey, mappingValue] of Object.entries(mapping)) {
+        let subTypeSchema;
+
+        try {
+          const { originalName } = getRefInfo(mappingValue, context);
+          // name from getRefInfo may contain a suffix, which we don't want
+          const name = pascal(originalName);
+          subTypeSchema =
+            transformedSchemas[name] ?? transformedSchemas[originalName];
+        } catch {
+          subTypeSchema = transformedSchemas[mappingValue];
+        }
+
+        if (typeof subTypeSchema === 'boolean' || propertyName === undefined) {
+          continue;
+        }
+
+        const property = subTypeSchema.properties?.[propertyName];
+        if (typeof property === 'boolean' || property === undefined) {
+          continue;
+        }
+
+        subTypeSchema.properties = {
+          ...subTypeSchema.properties,
+          [propertyName]: {
+            type: 'string',
+            enum: [
+              ...(property?.enum?.filter((value) => value !== mappingKey) ??
+                []),
+              mappingKey,
+            ],
+          },
+        };
+        subTypeSchema.required = [
+          ...(subTypeSchema.required ?? []),
+          propertyName,
+        ];
+      }
+    }
+  }
+
+  return transformedSchemas;
+}
+
+===== packages/core/src/getters/enum.ts:1-137 =====
+import { keyword } from 'esutils';
+
+import {
+  EnumGeneration,
+  NamingConvention,
+  type OpenApiSchemaObject,
+} from '../types';
+import { conventionName, isNumeric, jsStringEscape, sanitize } from '../utils';
+
+export function getEnumNames(schemaObject: OpenApiSchemaObject | undefined) {
+  const names =
+    schemaObject?.['x-enumNames'] ??
+    schemaObject?.['x-enumnames'] ??
+    schemaObject?.['x-enum-varnames'];
+
+  if (!names) return;
+
+  return (names as string[]).map((name: string) => jsStringEscape(name));
+}
+
+export function getEnumDescriptions(
+  schemaObject: OpenApiSchemaObject | undefined,
+) {
+  const descriptions =
+    schemaObject?.['x-enumDescriptions'] ??
+    schemaObject?.['x-enumdescriptions'] ??
+    schemaObject?.['x-enum-descriptions'];
+
+  if (!descriptions) return;
+
+  return (descriptions as string[]).map((description: string) =>
+    jsStringEscape(description),
+  );
+}
+
+export function getEnum(
+  value: string,
+  enumName: string,
+  names: string[] | undefined,
+  enumGenerationType: EnumGeneration,
+  descriptions?: string[],
+  enumNamingConvention?: NamingConvention,
+) {
+  if (enumGenerationType === EnumGeneration.CONST)
+    return getTypeConstEnum(
+      value,
+      enumName,
+      names,
+      descriptions,
+      enumNamingConvention,
+    );
+  if (enumGenerationType === EnumGeneration.ENUM)
+    return getNativeEnum(value, enumName, names, enumNamingConvention);
+  if (enumGenerationType === EnumGeneration.UNION)
+    return getUnion(value, enumName);
+  throw new Error(`Invalid enumGenerationType: ${enumGenerationType}`);
+}
+
+const getTypeConstEnum = (
+  value: string,
+  enumName: string,
+  names?: string[],
+  descriptions?: string[],
+  enumNamingConvention?: NamingConvention,
+) => {
+  let enumValue = `export type ${enumName} = typeof ${enumName}[keyof typeof ${enumName}]`;
+
+  if (value.endsWith(' | null')) {
+    value = value.replace(' | null', '');
+    enumValue += ' | null';
+  }
+
+  enumValue += ';\n';
+
+  const implementation = getEnumImplementation(
+    value,
+    names,
+    descriptions,
+    enumNamingConvention,
+  );
+
+  enumValue += '\n\n';
+
+  enumValue += `export const ${enumName} = {\n${implementation}} as const;\n`;
+
+  return enumValue;
+};
+
+export function getEnumImplementation(
+  value: string,
+  names?: string[],
+  descriptions?: string[],
+  enumNamingConvention?: NamingConvention,
+) {
+  // empty enum or null-only enum
+  if (value === '') return '';
+
+  return [...new Set(value.split(' | '))].reduce((acc, val, index) => {
+    const name = names?.[index];
+    const description = descriptions?.[index];
+    const comment = description ? `  /** ${description} */\n` : '';
+
+    if (name) {
+      return (
+        acc +
+        comment +
+        `  ${keyword.isIdentifierNameES5(name) ? name : `'${name}'`}: ${val},\n`
+      );
+    }
+
+    let key = val.startsWith("'") ? val.slice(1, -1) : val;
+
+    const isNumber = isNumeric(key);
+
+    if (isNumber) {
+      key = toNumberKey(key);
+    }
+
+    if (key.length > 1) {
+      key = sanitize(key, {
+        whitespace: '_',
+        underscore: true,
+        dash: true,
+        special: true,
+      });
+    }
+
+    if (enumNamingConvention) {
+      key = conventionName(key, enumNamingConvention);
+    }
+
+    return (
+      acc +
+      comment +
+      `  ${keyword.isIdentifierNameES5(key) ? key : `'${key}'`}: ${val},\n`
+    );
+  }, '');
+
+===== packages/core/src/getters/scalar.ts:22-45 =====
+export function getScalar({
+  item,
+  name,
+  context,
+}: GetScalarOptions): ScalarValue {
+  const nullable =
+    (isArray(item.type) && item.type.includes('null')) || item.nullable === true
+      ? ' | null'
+      : '';
+
+  const enumItems = item.enum?.filter((enumItem) => enumItem !== null);
+
+  let itemType = item.type;
+  if (!itemType && item.items) {
+    item.type = 'array';
+    itemType = 'array';
+  }
+  if (isArray(item.type) && item.type.includes('null')) {
+    const typesWithoutNull = item.type.filter((x) => x !== 'null');
+    itemType =
+      typesWithoutNull.length === 1 ? typesWithoutNull[0] : typesWithoutNull;
+  }
+
+  switch (itemType) {
+
+===== packages/core/src/getters/scalar.ts:118-160 =====
+    case 'string': {
+      let value = 'string';
+      let isEnum = false;
+
+      if (enumItems) {
+        value = enumItems
+          .map((enumItem: string | null) =>
+            isString(enumItem) ? `'${escape(enumItem)}'` : `${enumItem}`,
+          )
+          .filter(Boolean)
+          .join(` | `);
+
+        isEnum = true;
+      }
+
+      if (item.format === 'binary') {
+        value = 'Blob';
+      }
+
+      if (
+        context.output.override.useDates &&
+        (item.format === 'date' || item.format === 'date-time')
+      ) {
+        value = 'Date';
+      }
+
+      value += nullable;
+
+      const itemWithConst = item;
+      if (itemWithConst.const) {
+        value = `'${itemWithConst.const}'`;
+      }
+
+      return {
+        value: value,
+        isEnum,
+        type: 'string',
+        imports: [],
+        schemas: [],
+        isRef: false,
+        hasReadonlyProps: item.readOnly || false,
+        dependencies: [],
+        example: item.example,
+
+===== packages/core/src/resolvers/value.ts:18-80 =====
+export function resolveValue({
+  schema,
+  name,
+  context,
+}: ResolveValueOptions): ResolverValue {
+  if (isReference(schema)) {
+    const { schema: schemaObject, imports } = resolveRef<OpenApiSchemaObject>(
+      schema,
+      context,
+    );
+
+    const resolvedImport = imports[0];
+
+    let hasReadonlyProps = false;
+
+    // Avoid infinite loop - use resolvedImport.name for tracking since name may be undefined
+    const refName = resolvedImport.name;
+    if (!context.parents?.includes(refName)) {
+      const scalar = getScalar({
+        item: schemaObject,
+        name: refName,
+        context: {
+          ...context,
+          parents: [...(context.parents ?? []), refName],
+        },
+      });
+
+      hasReadonlyProps = scalar.hasReadonlyProps;
+    }
+
+    const nullable =
+      (Array.isArray(schemaObject.type) &&
+        schemaObject.type.includes('null')) ||
+      schemaObject.nullable === true
+        ? ' | null'
+        : '';
+
+    return {
+      value: resolvedImport.name + nullable,
+      imports: [
+        {
+          name: resolvedImport.name,
+          schemaName: resolvedImport.schemaName,
+        },
+      ],
+      type: (schemaObject.type as SchemaType | undefined) ?? 'object',
+      schemas: [],
+      isEnum: !!schemaObject.enum,
+      originalSchema: schemaObject,
+      hasReadonlyProps,
+      isRef: true,
+      dependencies: [resolvedImport.name],
+    };
+  }
+
+  const scalar = getScalar({ item: schema, name, context });
+
+  return {
+    ...scalar,
+    originalSchema: schema,
+    isRef: false,
+  };
+}
+
+===== packages/core/src/utils/string.ts:227-253 =====
+export function jsStringEscape(input: string) {
+  return input.replaceAll(/["'\\\n\r\u2028\u2029]/g, (character) => {
+    switch (character) {
+      case '"':
+      case "'":
+      case '\\': {
+        return '\\' + character;
+      }
+      // Four possible LineTerminator characters need to be escaped:
+      case '\n': {
+        return String.raw`\n`;
+      }
+      case '\r': {
+        return String.raw`\r`;
+      }
+      case '\u2028': {
+        return String.raw`\u2028`;
+      }
+      case '\u2029': {
+        return String.raw`\u2029`;
+      }
+      default: {
+        return '';
+      }
+    }
+  });
+}
+
+===== packages/orval/src/import-open-api.ts:95-114 =====
+function getApiSchemas({
+  input,
+  output,
+  target,
+  workspace,
+  spec,
+}: GetApiSchemasOptions) {
+  const context: ContextSpec = {
+    target,
+    workspace,
+    spec,
+    output,
+  };
+
+  const schemaDefinition = generateSchemasDefinition(
+    spec.components?.schemas,
+    context,
+    output.override.components.schemas.suffix,
+    input.filters,
+  );

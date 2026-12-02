@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-c964-568j-vxx7",
+  "summary": "The first patch only removed the extra streamFreeNACK() when the same ID was inserted twice into a single consumer's PEL. Sharing one NACK across different consumers' PELs still passes the checks, and the second patch closes that.",
+  "bypass_reasons": [
+    {
+      "check": "src/rdb.c, rdbLoadObject() (stream consumer PEL loading loop, RDB_TYPE_STREAM_LISTPACKS*): after raxFind() on cgroup->pel, nothing checks whether the NACK already belongs to another consumer. Only raxTryInsert into the current consumer's own PEL guards against duplicates, and the deep-sanitization pass only checks that nack->consumer is non-NULL.",
+      "bypass": "A RESTORE payload whose stream consumer group has two (or more) consumers that each list the same ID, which exists in the group's global PEL, in their own PEL. Each consumer has its own rax, so both raxTryInsert calls succeed. One streamNACK ends up referenced from two consumer PELs, with nack->consumer overwritten to the last consumer. Running XGROUP DELCONSUMER on both consumers then frees the same NACK twice (double free / use-after-free, possibly leading to RCE). This works even with sanitize-dump-payload enabled.",
+      "fixed_by": "src/rdb.c, rdbLoadObject(): adds a check `if (nack->consumer != NULL)` before assigning nack->consumer. When it triggers, the load reports a corrupt RDB ('Stream consumer PEL entry already has a consumer assigned'), calls decrRefCount(o) and returns NULL, so each global PEL entry can be claimed by only one consumer."
+    }
+  ]
+}

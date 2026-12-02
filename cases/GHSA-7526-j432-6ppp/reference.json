@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-7526-j432-6ppp",
+  "summary": "The first patch removed inherited Execute/Commands only in the signup handler. Proxy-auth auto-provisioning still copied every default permission to new users until the second patch.",
+  "bypass_reasons": [
+    {
+      "check": "auth/proxy.go, ProxyAuth.createUser: after setting.Defaults.Apply(user), nothing restricts the new user's permissions. The first patch only changed signupHandler in http/auth.go and never touched this other auto-provisioning path.",
+      "bypass": "When proxy auth is enabled (auth.method=proxy), exec is enabled and the defaults have Execute=true plus a non-empty Commands list, a login request with a new name in the proxy header (e.g. X-Remote-User: newproxyuser) auto-creates that user with no admin action. The new user inherits Perm.Execute=true and the full default Commands list, and also Admin if it is set in the defaults. That user then gets a JWT and opens the /api/command/ WebSocket. commandsHandler accepts the request (EnableExec && Perm.Execute, and the command is in user.Commands), and the user can run allowed shell commands on the server. This is the same privileged-defaults inheritance the signup fix was meant to block.",
+      "fixed_by": "auth/proxy.go, ProxyAuth.createUser: right after setting.Defaults.Apply(user) the patch adds user.Perm.Admin = false, user.Perm.Execute = false and user.Commands = []string{}. Proxy-provisioned users now get the same stripped defaults as self-registered users."
+    }
+  ]
+}

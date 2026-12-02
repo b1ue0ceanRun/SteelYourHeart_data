@@ -1,0 +1,504 @@
+The following is a fix for a path traversal vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable path traversal vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/objects/aVideoEncoderReceiveImage.json.php b/objects/aVideoEncoderReceiveImage.json.php
+--- a/objects/aVideoEncoderReceiveImage.json.php
++++ b/objects/aVideoEncoderReceiveImage.json.php
+@@ -42,8 +42,14 @@
+ );
+ 
+ foreach ($securityChecks as $key => $value) {
+-    if(!empty($_REQUEST[$value])){
+-        $_REQUEST[$value] = str_replace('../', '', $_REQUEST[$value]);
++    if (!empty($_REQUEST[$value])) {
++        // Block directory traversal in URL paths.
++        // str_replace('../','') is bypassable via '....//'; instead reject any URL
++        // whose decoded path contains '..' (covers '../', '....//'-bypass, and %2e%2e variants).
++        $decodedPath = urldecode((string)(parse_url($_REQUEST[$value], PHP_URL_PATH) ?? ''));
++        if (strpos($decodedPath, '..') !== false) {
++            unset($_REQUEST[$value]);
++        }
+     }
+ }
+ 
+@@ -188,7 +194,7 @@
+     $obj->jpgSpectrumDest_deleteInvalidImage = deleteInvalidImage(@$obj->jpgSpectrumDest);
+ }
+ if (!empty($obj->gifDest)) {
+-    $obj->gifDest_deleteInvalidImage = deleteInvalidImage(@$obj->jpgSpegifDestctrumDest);
++    $obj->gifDest_deleteInvalidImage = deleteInvalidImage($obj->gifDest);
+ }
+ if (!empty($obj->webpDest)) {
+     $obj->webpDest_deleteInvalidImage = deleteInvalidImage(@$obj->webpDest);
+
+===== objects/aVideoEncoderReceiveImage.json.php:1-236 =====
+<?php
+header('Content-Type: application/json');
+$obj = new stdClass();
+$obj->error = true;
+
+global $global, $config;
+if (!isset($global['systemRootPath'])) {
+    require_once '../videos/configuration.php';
+}
+allowOrigin();
+
+$global['bypassSameDomainCheck'] = 1;
+inputToRequest();
+_error_log("REQUEST: " . json_encode($_REQUEST));
+_error_log("POST: " . json_encode($_REQUEST));
+_error_log("GET: " . json_encode($_GET));
+
+if (empty($_REQUEST)) {
+    $obj->msg = ("Your REQUEST data is empty, maybe your video file is too big for the host");
+    _error_log("ReceiveImage: " . $obj->msg);
+    die(json_encode($obj));
+}
+
+useVideoHashOrLogin();
+if (!User::canUpload()) {
+    $obj->msg = __("Permission denied to receive a image: " . json_encode($_REQUEST));
+    _error_log("ReceiveImage: " . $obj->msg);
+    die(json_encode($obj));
+}
+
+if (!Video::canEdit($_REQUEST['videos_id'])) {
+    $obj->msg = __("Permission denied to edit a video: " . json_encode($_REQUEST));
+    _error_log("ReceiveImage: " . $obj->msg);
+    die(json_encode($obj));
+}
+
+$securityChecks = array(
+    'downloadURL_gifimage',
+    'downloadURL_webpimage',
+    'downloadURL_image',
+    'downloadURL_spectrumimage',
+);
+
+foreach ($securityChecks as $key => $value) {
+    if (!empty($_REQUEST[$value])) {
+        // Block directory traversal in URL paths.
+        // str_replace('../','') is bypassable via '....//'; instead reject any URL
+        // whose decoded path contains '..' (covers '../', '....//'-bypass, and %2e%2e variants).
+        $decodedPath = urldecode((string)(parse_url($_REQUEST[$value], PHP_URL_PATH) ?? ''));
+        if (strpos($decodedPath, '..') !== false) {
+            unset($_REQUEST[$value]);
+        }
+    }
+}
+
+_error_log("ReceiveImage: Start receiving image " . json_encode($_FILES) . "" . json_encode($_REQUEST));
+// check if there is en video id if yes update if is not create a new one
+$video = new Video("", "", $_REQUEST['videos_id'], true);
+$obj->video_id = $_REQUEST['videos_id'];
+
+$videoFileName = $video->getFilename();
+$paths = Video::getPaths($videoFileName, true);
+$destination_local = "{$paths['path']}{$videoFileName}";
+
+make_path($destination_local);
+
+_error_log("ReceiveImage: videoFilename = [$videoFileName] destination_local = {$destination_local} Encoder receiving post " . json_encode($_FILES));
+
+$obj->jpgDest = "{$destination_local}.jpg";
+$_jpgExistedBefore = file_exists($obj->jpgDest) && fileIsAnValidImage($obj->jpgDest);
+if (!file_exists($obj->jpgDest) || !fileIsAnValidImage($obj->jpgDest)) {
+
+    if (isValidURL($_REQUEST['downloadURL_image']) && isSSRFSafeURL($_REQUEST['downloadURL_image'])) {
+        $content = url_get_contents($_REQUEST['downloadURL_image']);
+        $obj->jpgDestSize = _file_put_contents($obj->jpgDest, $content);
+        _error_log("ReceiveImage: download {$_REQUEST['downloadURL_image']} to {$obj->jpgDest} " . humanFileSize($obj->jpgDestSize));
+    } elseif (!empty($_FILES['image']['tmp_name']) && (!empty($_REQUEST['update_video_id']) || !fileIsAnValidImage($obj->jpgDest))) {
+        if (!move_uploaded_file($_FILES['image']['tmp_name'], $obj->jpgDest)) {
+            if (!rename($_FILES['image']['tmp_name'], $obj->jpgDest)) {
+                if (!copy($_FILES['image']['tmp_name'], $obj->jpgDest)) {
+                    if (!file_exists($_FILES['image']['tmp_name'])) {
+                        $obj->msg = print_r(sprintf(__("Could not move image file because it does not exits %s => [%s]"), $_FILES['image']['tmp_name'], $obj->jpgDest), true);
+                    } else {
+                        $obj->msg = print_r(sprintf(__("Could not move image file %s => [%s]"), $_FILES['image']['tmp_name'], $obj->jpgDest), true);
+                    }
+                    _error_log("ReceiveImage: " . $obj->msg);
+                    die(json_encode($obj));
+                }
+            }
+        } else {
+            $obj->jpgDestSize = humanFileSize(filesize($obj->jpgDest));
+        }
+    } else {
+        if (empty($_FILES['image']['tmp_name'])) {
+            _error_log("ReceiveImage: empty \$_FILES['image']['tmp_name'] " . json_encode($_FILES));
+        }
+        if (file_exists($obj->jpgDest)) {
+            _error_log("ReceiveImage: File already exists " . $obj->jpgDest);
+            if (fileIsAnValidImage($obj->jpgDest)) {
+                _error_log("ReceiveImage: file is not an error image " . filesize($obj->jpgDest));
+            }
+        }
+    }
+}
+
+// If the .jpg was just written (didn't exist before), delete stale derived thumbnails
+// so they regenerate from the new .jpg image
+if (!$_jpgExistedBefore && file_exists($obj->jpgDest) && fileIsAnValidImage($obj->jpgDest)) {
+    _error_log("ReceiveImage: new .jpg written, deleting derived thumbnails for {$videoFileName}");
+    Video::deleteThumbs($videoFileName);
+}
+
+if (!empty($_REQUEST['downloadURL_spectrumimage']) && isSSRFSafeURL($_REQUEST['downloadURL_spectrumimage'])) {
+    $content = url_get_contents($_REQUEST['downloadURL_spectrumimage']);
+    $obj->jpgSpectrumDestSize = _file_put_contents($obj->jpgSpectrumDest, $content);
+    _error_log("ReceiveImage: download {$_REQUEST['downloadURL_spectrumimage']} {$obj->jpgDestSize}");
+} elseif (!empty($_FILES['spectrumimage']['tmp_name'])) {
+    $obj->jpgSpectrumDest = "{$destination_local}_spectrum.jpg";
+    if ((!empty($_REQUEST['update_video_id']) || !fileIsAnValidImage($obj->jpgSpectrumDest))) {
+        if (!move_uploaded_file($_FILES['spectrumimage']['tmp_name'], $obj->jpgSpectrumDest)) {
+            $obj->msg = print_r(sprintf(__("Could not move image file [%s.jpg]"), $destination_local), true);
+            _error_log("ReceiveImage: " . $obj->msg);
+            die(json_encode($obj));
+        } else {
+            $obj->jpgSpectrumDestSize = humanFileSize(filesize($obj->jpgSpectrumDest));
+        }
+    } else {
+        if (empty($_FILES['spectrumimage']['tmp_name'])) {
+            _error_log("ReceiveImage: empty \$_FILES['spectrumimage']['tmp_name'] " . json_encode($_FILES));
+        }
+        if (file_exists($obj->jpgSpectrumDest)) {
+            _error_log("ReceiveImage: File already exists " . $obj->jpgDest);
+            if (fileIsAnValidImage($obj->jpgSpectrumDestSize)) {
+                _error_log("ReceiveImage: file is not an error image " . filesize($obj->jpgDest));
+            }
+        }
+    }
+}
+
+$obj->gifDest = "{$destination_local}.gif";
+if (!empty($_REQUEST['downloadURL_gifimage']) && isSSRFSafeURL($_REQUEST['downloadURL_gifimage'])) {
+    $content = url_get_contents($_REQUEST['downloadURL_gifimage']);
+    $obj->gifDestSize = file_put_contents($obj->gifDest, $content);
+    _error_log("ReceiveImage: download {$_REQUEST['downloadURL_gifimage']} {$obj->gifDestSize}");
+} elseif (!empty($_FILES['gifimage']['tmp_name']) && (!empty($_REQUEST['update_video_id']) || !file_exists($obj->gifDest) || filesize($obj->gifDest) === 2095341)) {
+    if (!move_uploaded_file($_FILES['gifimage']['tmp_name'], $obj->gifDest)) {
+        $obj->msg = print_r(sprintf(__("Could not move gif image file [%s.gif]"), $destination_local), true);
+        _error_log("ReceiveImage: " . $obj->msg);
+        die(json_encode($obj));
+    } else {
+        $obj->gifDestSize = humanFileSize(filesize($obj->gifDest));
+    }
+} else {
+    if (empty($_FILES['gifimage']['tmp_name'])) {
+        _error_log("ReceiveImage: empty \$_FILES['gifimage']['tmp_name'] " . json_encode($_FILES));
+    }
+    if (file_exists($obj->gifDest)) {
+        _error_log("ReceiveImage: File already exists " . $obj->gifDest);
+        if (fileIsAnValidImage($obj->gifDest)) {
+            _error_log("ReceiveImage: file is not an error image " . filesize($obj->gifDest));
+        }
+    }
+}
+
+$obj->webpDest = "{$destination_local}.webp";
+if (!empty($_REQUEST['downloadURL_webpimage']) && isSSRFSafeURL($_REQUEST['downloadURL_webpimage'])) {
+    $content = url_get_contents($_REQUEST['downloadURL_webpimage']);
+    $obj->webpDestSize = file_put_contents($obj->webpDest, $content);
+    _error_log("ReceiveImage: download {$_REQUEST['downloadURL_webpimage']} {$obj->webpDestSize}");
+} elseif (!empty($_FILES['webpimage']['tmp_name']) && (!empty($_REQUEST['update_video_id']) || !file_exists($obj->webpDest) || filesize($obj->webpDest) === 2095341)) {
+    if (!move_uploaded_file($_FILES['webpimage']['tmp_name'], $obj->webpDest)) {
+        $obj->msg = print_r(sprintf(__("Could not move webp image file [%s.webp]"), $destination_local), true);
+        _error_log("ReceiveImage: " . $obj->msg);
+        die(json_encode($obj));
+    } else {
+        $obj->webpDestSize = humanFileSize(filesize($obj->webpDest));
+    }
+} else {
+    if (empty($_FILES['webpimage']['tmp_name'])) {
+        _error_log("ReceiveImage: empty \$_FILES['webpimage']['tmp_name'] " . json_encode($_FILES));
+    }
+    if (file_exists($obj->webpDest)) {
+        _error_log("ReceiveImage: File already exists " . $obj->webpDest);
+        if (fileIsAnValidImage($obj->webpDest)) {
+            _error_log("ReceiveImage: file is not an error image " . filesize($obj->webpDest));
+        }
+    }
+}
+
+if (!empty($obj->jpgDest)) {
+    $obj->jpgDest_deleteInvalidImage = deleteInvalidImage(@$obj->jpgDest);
+}
+if (!empty($obj->jpgSpectrumDest)) {
+    $obj->jpgSpectrumDest_deleteInvalidImage = deleteInvalidImage(@$obj->jpgSpectrumDest);
+}
+if (!empty($obj->gifDest)) {
+    $obj->gifDest_deleteInvalidImage = deleteInvalidImage($obj->gifDest);
+}
+if (!empty($obj->webpDest)) {
+    $obj->webpDest_deleteInvalidImage = deleteInvalidImage(@$obj->webpDest);
+}
+
+if (!empty($_REQUEST['duration'])) {
+    _error_log("ReceiveImage: duration NOT empty {$_REQUEST['duration']}");
+    $duration = $video->getDuration();
+    if (empty($duration) || $duration === 'EE:EE:EE') {
+        _error_log("ReceiveImage: duration Line " . __LINE__);
+        $video->setDuration($_REQUEST['duration']);
+    } else if ($_REQUEST['duration'] !== 'EE:EE:EE') {
+        _error_log("ReceiveImage: duration Line " . __LINE__);
+        $video->setDuration($_REQUEST['duration']);
+    }
+} else {
+    _error_log("ReceiveImage: duration was empty {$_REQUEST['duration']}");
+}
+
+$videos_id = $video->save();
+Video::clearCache($videos_id, true);
+AVideoPlugin::onEncoderReceiveImage($videos_id);
+
+$obj->error = false;
+$obj->video_id = $videos_id;
+$v = new Video('', '', $videos_id, true);
+$obj->video_id_hash = $v->getVideoIdHash();
+$obj->releaseDate = @$_REQUEST['releaseDate'];
+$obj->releaseTime = @$_REQUEST['releaseTime'];
+
+$json = json_encode($obj);
+_error_log("ReceiveImage: Files Received for video {$videos_id}: " . $video->getTitle() . " {$json}");
+die($json);
+
+/*
+_error_log(json_encode($_REQUEST));
+_error_log(json_encode($_FILES));
+var_dump($_REQUEST, $_FILES);
+*/
+
+===== objects/functions.php:1938-1970 =====
+function url_get_contents($url, $ctx = "", $timeout = 0, $debug = false, $mantainSession = false)
+{
+    global $global, $mysqlHost, $mysqlUser, $mysqlPass, $mysqlDatabase, $mysqlPort;
+    if (isDocker() && str_starts_with($url, $global['webSiteRootURL'])) {
+        // this is a docker and it is pointing to the local host, so we need to change
+        $url = str_replace($global['webSiteRootURL'], 'http://localhost/', $url);
+    }
+    if (!isValidURLOrPath($url)) {
+        _error_log('url_get_contents Cannot download ' . $url);
+        return false;
+    }
+    if ($debug) {
+        _error_log("url_get_contents: Start $url, $ctx, $timeout " . getSelfURI() . " " . getRealIpAddr() . " " . json_encode(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)));
+    }
+
+    $response = try_get_contents_from_local($url);
+    if (!empty($response)) {
+        return $response;
+    }
+
+    $agent = getSelfUserAgent();
+
+    if (isSameDomainAsMyAVideo($url) || $mantainSession) {
+        $session_cookie = session_name() . '=' . session_id();
+        _session_write_close();
+    }
+    if (empty($ctx)) {
+        $opts = [
+            'http' => [
+                'header' => "User-Agent: {$agent}\r\n",
+                // SECURITY: Disable PHP's automatic HTTP redirect following.
+                //
+                // The problem this solves (called "SSRF via open redirect"):
+
+===== objects/functions.php:4113-4123 =====
+function isValidURL($url)
+{
+    //var_dump(empty($url), !is_string($url), preg_match("/^http.*/", $url), filter_var($url, FILTER_VALIDATE_URL));
+    if (empty($url) || !is_string($url)) {
+        return false;
+    }
+    if (preg_match("/^http.*/", $url) && filter_var($url, FILTER_VALIDATE_URL)) {
+        return true;
+    }
+    return false;
+}
+
+===== objects/functions.php:4174-4283 =====
+function isSSRFSafeURL($url)
+{
+    global $global;
+    if (empty($url) || !is_string($url)) {
+        _error_log("isSSRFSafeURL: empty or non-string URL");
+        return false;
+    }
+
+    $url = trim($url);
+
+    // Only allow http and https schemes
+    $scheme = parse_url($url, PHP_URL_SCHEME);
+    if (!in_array(strtolower($scheme), ['http', 'https'])) {
+        _error_log("isSSRFSafeURL: invalid scheme: {$scheme}");
+        return false;
+    }
+
+    $host = parse_url($url, PHP_URL_HOST);
+    if (empty($host)) {
+        _error_log("isSSRFSafeURL: empty host");
+        return false;
+    }
+
+    $host = strtolower($host);
+
+    // Allow loopback/private IPs if the URL points to the same domain as webSiteRootURL
+    if (!empty($global['webSiteRootURL'])) {
+        $siteHost = strtolower(parse_url($global['webSiteRootURL'], PHP_URL_HOST));
+        if ($host === $siteHost) {
+            _error_log("isSSRFSafeURL: allowing same-domain request to {$host} (matches webSiteRootURL)");
+            return true;
+        }
+    }
+
+    // Block localhost variations
+    $localhostPatterns = [
+        'localhost',
+        '127.0.0.1',
+        '::1',
+        '[::1]',
+        '0.0.0.0',
+        '0',
+    ];
+    foreach ($localhostPatterns as $pattern) {
+        if ($host === $pattern) {
+            _error_log("isSSRFSafeURL: blocked localhost pattern: {$host}");
+            return false;
+        }
+    }
+
+    // Block localhost with port variations (127.x.x.x range)
+    if (preg_match('/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/', $host)) {
+        _error_log("isSSRFSafeURL: blocked loopback IP: {$host}");
+        return false;
+    }
+
+    // Resolve hostname to IP to check for DNS rebinding attacks
+    $ip = $host;
+    if (!filter_var($host, FILTER_VALIDATE_IP)) {
+        // It's a hostname, resolve it
+        $resolvedIP = gethostbyname($host);
+        if ($resolvedIP === $host) {
+            // DNS resolution failed
+            _error_log("isSSRFSafeURL: DNS resolution failed for: {$host}");
+            return false;
+        }
+        $ip = $resolvedIP;
+    }
+
+    // Remove IPv6 brackets if present
+    $ip = trim($ip, '[]');
+
+    // Check if it's a valid IP after resolution
+    if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+        _error_log("isSSRFSafeURL: invalid IP after resolution: {$ip}");
+        return false;
+    }
+
+    // Normalize IPv4-mapped IPv6 addresses (::ffff:x.x.x.x) to their plain IPv4 form.
+    // Without this, dotted-decimal private-range regexes and PHP's FILTER_FLAG_NO_PRIV_RANGE
+    // flag both miss the mapped address — the bypass vector reported in CVE-class SSRF findings.
+    if (preg_match('/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i', $ip, $mapped)) {
+        _error_log("isSSRFSafeURL: normalized IPv4-mapped IPv6 {$ip} to {$mapped[1]}");
+        $ip = $mapped[1];
+    }
+
+    // Block all private and reserved IP ranges using PHP's built-in validation flags.
+    // FILTER_FLAG_NO_PRIV_RANGE rejects: RFC 1918 (10/8, 172.16/12, 192.168/16), fc00::/7
+    // FILTER_FLAG_NO_RES_RANGE rejects: 0/8, 127/8, 169.254/16, ::1, fe80::/10, and others
+    // This replaces the previous manual regex checks and the separate IPv6 block section.
+    if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+        _error_log("isSSRFSafeURL: blocked private/reserved IP: {$ip}");
+        return false;
+    }
+
+    // Block cloud metadata endpoints by hostname (defence-in-depth alongside the IP check)
+    $metadataHosts = [
+        'metadata.google.internal',
+        'metadata.goog',
+        'metadata',
+    ];
+    foreach ($metadataHosts as $metadataHost) {
+        if ($host === $metadataHost) {
+            _error_log("isSSRFSafeURL: blocked cloud metadata host: {$host}");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+===== objects/functions.php:4285-4332 =====
+function isValidURLOrPath($str, $insideCacheOrTmpDirOnly = true)
+{
+    global $global;
+    //var_dump(empty($url), !is_string($url), preg_match("/^http.*/", $url), filter_var($url, FILTER_VALIDATE_URL));
+    if (empty($str) || !is_string($str)) {
+        return false;
+    }
+    if (mb_strtolower(trim($str)) === 'php://input') {
+        return true;
+    }
+    if (isValidURL($str)) {
+        return true;
+    }
+    if (str_starts_with($str, '/') || str_starts_with($str, '../') || preg_match("/^[a-z]:.*/i", $str)) {
+        if ($insideCacheOrTmpDirOnly) {
+            $absolutePath = realpath($str);
+            $absolutePathTmp = realpath(getTmpDir());
+            $absolutePathCache = realpath(getCacheDir());
+            $ext = mb_strtolower(pathinfo($absolutePath, PATHINFO_EXTENSION));
+            if ($ext == 'php') {
+                _error_log('isValidURLOrPath return false (is php file) ' . $str);
+                return false;
+            }
+
+            $pathsToCheck = [$absolutePath, $str];
+
+            foreach ($pathsToCheck as $value) {
+                if (
+                    str_starts_with($value, $absolutePathTmp) ||
+                    str_starts_with($value, '/var/www/') ||
+                    str_starts_with($value, $absolutePathCache) ||
+                    str_starts_with($value, $global['systemRootPath']) ||
+                    str_starts_with($value, getVideosDir())
+                ) {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+        //_error_log('isValidURLOrPath return false not valid absolute path 1 ' . $absolutePath);
+        //_error_log('isValidURLOrPath return false not valid absolute path 2 ' . $absolutePathTmp);
+        //_error_log('isValidURLOrPath return false not valid absolute path 3 ' . $absolutePathCache);
+    }
+    //_error_log('isValidURLOrPath return false '.$str);
+    return false;
+}
+
+
+===== objects/functionsFile.php:214-236 =====
+function try_get_contents_from_local($url)
+{
+    if (substr($url, 0, 1) === '/') {
+        // it is not a URL
+        return file_get_contents($url);
+    }
+    global $global;
+
+    $parts = explode('/videos/', $url);
+    if (!empty($parts[1])) {
+        if (preg_match('/cache\//', $parts[1])) {
+            $encoder = '';
+        } else {
+            $encoder = 'Encoder/';
+        }
+        $tryFile = "{$global['systemRootPath']}{$encoder}videos/{$parts[1]}";
+        //_error_log("try_get_contents_from_local {$url} => {$tryFile}");
+        if (file_exists($tryFile)) {
+            return file_get_contents($tryFile);
+        }
+    }
+    return false;
+}

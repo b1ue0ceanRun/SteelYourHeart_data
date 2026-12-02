@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-3fc8-2r3f-8wrg",
+  "summary": "The first patch checks only the hostname from the request body, once, before calling fetch. The second patch deletes that route and adds /webapi/proxy, which sends the request through node-fetch with request-filtering-agent. That agent checks the actual IP at connect time on every connection, including each redirect hop. The user.ts and client.ts changes (canEnablePWAGuide 2→4) and the _url.ts comment change have nothing to do with security.",
+  "bypass_reasons": [
+    {
+      "check": "src/app/api/proxy/route.ts, POST: the hostname is resolved and checked with isPrivate() only for the URL in the request body. fetch(url.toString()) is then called with the default redirect: 'follow', and redirect targets are never checked.",
+      "bypass": "POST /api/proxy (no login needed) with a body that is a public URL, e.g. http://attacker:8090/redirect?url=http://localhost:3001/x. The public host passes the DNS/isPrivate check. Its 3xx response sends fetch on to localhost or a private-network address, and the internal response is streamed back to the attacker.",
+      "fixed_by": "src/app/webapi/proxy/route.ts, POST (new; API_ENDPOINTS.proxy in src/services/_url.ts now points to /webapi/proxy): the request uses node-fetch with { agent: ssrfAgent(url) } from request-filtering-agent. The agent checks the resolved address on every socket connection, including redirect hops, and refuses private, loopback or reserved addresses. The handler returns 400 on that error. The old /api/proxy route file is deleted."
+    },
+    {
+      "check": "src/app/api/proxy/route.ts, POST: the check is time-of-check/time-of-use. dns.lookup(url.hostname) is checked, then fetch() resolves the hostname again on its own.",
+      "bypass": "A domain the attacker controls with a very short TTL (DNS rebinding) resolves to a public IP for the lookupAsync check and to 127.0.0.1 or an internal IP when fetch resolves it, so the request reaches internal services.",
+      "fixed_by": "src/app/webapi/proxy/route.ts, POST: request-filtering-agent checks the IP the socket actually connects to (inside the agent's lookup/connect step), so there is no separate earlier lookup to race."
+    },
+    {
+      "check": "src/app/api/proxy/route.ts, POST: ip.isPrivate() from the 'ip' package does not cover every non-public range. For example, the unspecified address 0.0.0.0 is not treated as private (the 'ip' package's known isPrivate weaknesses).",
+      "bypass": "Body http://0.0.0.0:<port>/ or a hostname that resolves to 0.0.0.0. isPrivate returns false, and on Linux the connection reaches services listening on the local host.",
+      "fixed_by": "src/app/webapi/proxy/route.ts, POST: the 'ip'/isPrivate check is gone. request-filtering-agent blocks anything that isn't a unicast public address by default, including the unspecified, loopback, private and link-local ranges."
+    }
+  ]
+}

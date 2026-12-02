@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-43wv-69rq-rx33",
+  "summary": "The first patch (7.6.9) added escaping to the alert, box, callout, code, fancy-heading, feature and video templates but left the Icon module template unchanged. The second patch (7.7.0) fixes two outputs in templates/template-icon.php. It also takes escaping back out in template-box.php (content_box) and in template-fancy-heading.php (the heading_tag echo). Those two changes remove protection rather than fix anything, so they are not listed as gaps. Other Icon fields, such as icon_color_bg and lightbox_width/height, are still printed without escaping after the second patch. They are not listed because the second patch does not fix them.",
+  "bypass_reasons": [
+    {
+      "check": "templates/template-icon.php, the per-item loop over content_icon: the label output inside <span> (both the visible span and the screen-reader-text span). The first patch added no escaping here.",
+      "bypass": "A Contributor+ user saves an Icon module whose content_icon item has a label such as <script>alert(1)</script> or <img src=x onerror=alert(1)>. The template echoes $content['label'] raw into the page, giving stored XSS for anyone who views the page. The first patch only added wp_kses_post/esc_attr to other module templates, so this field was still open.",
+      "fixed_by": "The second patch changes templates/template-icon.php to echo wp_kses_post($content['label']) in both <span> outputs, which strips script tags and event-handler attributes."
+    },
+    {
+      "check": "templates/template-icon.php, the per-item loop: the href of the item link, which was output with esc_attr($content['link']).",
+      "bypass": "A Contributor+ user sets an Icon item's link to javascript:alert(document.cookie). esc_attr only HTML-encodes characters and does not check the URL scheme, so the page renders <a href=\"javascript:...\">. Clicking the icon runs the attacker's script (stored XSS). The first patch used esc_url for links in other templates but did not touch this one.",
+      "fixed_by": "The second patch changes templates/template-icon.php to output href=\"<?php echo esc_url( $content['link'] ); ?>\". esc_url removes schemes that are not allowed, such as javascript:."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-r95x-qfjj-fjj2",
+  "summary": "The first patch only stopped AuthorizationServer.get_authorization_grant from redirecting to a raw redirect_uri when it raises UnsupportedResponseTypeError. The OIDC Implicit and Hybrid grants still put the raw redirect_uri on their InvalidScopeError for a missing 'openid' scope, and they raise it before the client and redirect_uri are checked. The second patch moves that scope check to after validation in both grants.",
+  "bypass_reasons": [
+    {
+      "check": "authlib/oidc/core/grants/implicit.py, OpenIDImplicitGrant.validate_authorization_request: the 'openid' scope check runs before super().validate_authorization_request(), so the client lookup and the client.check_redirect_uri check in AuthorizationEndpointMixin.validate_authorization_redirect_uri have not run yet. The InvalidScopeError it raises carries the raw self.request.payload.redirect_uri. The first patch only fixed the UnsupportedResponseTypeError path in get_authorization_grant.",
+      "bypass": "An unauthenticated GET /authorize with response_type=id_token (or 'id_token token'), any client_id (it does not need to exist), a scope without 'openid' (e.g. scope=profile), and redirect_uri=https://evil.example.com/phish. A grant is selected, so get_authorization_grant does not raise. The scope check then raises InvalidScopeError with the attacker's redirect_uri, and OAuth2Error.__call__ turns it into an HTTP 302 to the attacker URL (error params in the fragment, state echoed back): an open redirect from the OP's domain.",
+      "fixed_by": "The second patch changes implicit.py OpenIDImplicitGrant.validate_authorization_request to call super().validate_authorization_request() first, which looks up the client and checks redirect_uri. The scope check now runs afterwards and sets the validated redirect_uri on InvalidScopeError, so an unregistered redirect_uri fails validation before any redirect is built."
+    },
+    {
+      "check": "authlib/oidc/core/grants/hybrid.py, OpenIDHybridGrant.validate_authorization_request: the 'openid' scope check runs before validate_code_authorization_request(self), which does the client and redirect_uri validation. The InvalidScopeError it raises carries the raw self.request.payload.redirect_uri.",
+      "bypass": "An unauthenticated request with response_type set to 'code id_token', 'code token' or 'code id_token token', any client_id, a scope without 'openid', and an attacker redirect_uri. The scope check raises InvalidScopeError with the unvalidated redirect_uri, and the server returns a 302 to the attacker URL.",
+      "fixed_by": "The second patch changes hybrid.py OpenIDHybridGrant.validate_authorization_request to register the nonce hook, call validate_code_authorization_request(self) to get the validated redirect_uri, and only then run the 'openid' scope check, raising InvalidScopeError with that validated redirect_uri."
+    }
+  ]
+}

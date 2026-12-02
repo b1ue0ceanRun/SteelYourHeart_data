@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-r553-m4fv-5v97",
+  "summary": "The first patch connected config.MaxMessageSize (default 50 MiB) to srv.MaxSize and wrapped /api/v1/send in MaxBytesReader. It left the order of operations in smtpd readData() unchanged: a whole DATA line is buffered first and only then checked against the size limit. The second patch changes only that SMTP loop. It does not change the HTTP path, which the first patch already bounds.",
+  "bypass_reasons": [
+    {
+      "check": "internal/smtpd/smtpd.go, (*session).readData(): the MaxSize check `len(data)+len(line) > s.srv.MaxSize` runs only after `s.br.ReadBytes('\\n')` returns a full newline-terminated line. Nothing limits a single line while it is being read.",
+      "bypass": "After DATA, an unauthenticated SMTP client sends one very long line with no CRLF, for example 64 MiB against the default 50 MiB cap. bufio.Reader.ReadBytes keeps reading and allocating until it finds '\\n', so the whole over-limit line is held in memory before the 552 5.3.4 rejection. Memory use is limited only by the attacker's bandwidth and host RAM, not by MaxMessageSize. In the bypass report's measurement, RSS rose by about 130 MiB for a 64 MiB line. Repeating this over concurrent connections brings back the memory-exhaustion DoS that the first patch was meant to prevent.",
+      "fixed_by": "internal/smtpd/smtpd.go, readData(): ReadBytes('\\n') is replaced by a loop over s.br.ReadSlice('\\n') that adds fragments to the line one buffer at a time. On bufio.ErrBufferFull (buffer full, no newline yet) it checks `len(data)+len(line) > s.srv.MaxSize`. If the limit is exceeded, it discards the buffered bytes and returns maxSizeExceeded right away. Memory per line is therefore capped at about MaxSize plus one bufio buffer. The exact check on the finished line, after dot-stuffing is removed, is kept."
+    }
+  ]
+}

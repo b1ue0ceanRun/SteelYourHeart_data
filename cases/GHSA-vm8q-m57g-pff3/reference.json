@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vm8q-m57g-pff3",
+  "summary": "The first patch only limited the HTML input to MAX_LENGTH_HTML (5,000,000) characters. It left the expensive re_words regex in place. At that size, a quadratic regex still causes a denial of service. The second patch replaces re_words with a linear-time scanner.",
+  "bypass_reasons": [
+    {
+      "check": "django/utils/text.py, Truncator._truncate_html (words=True path) together with the module-level regex re_words = r'<[^>]+?>|([^<>\\s]+)'. The first patch's only protection is cutting the text to MAX_LENGTH_HTML (5M chars). It does nothing about how the regex behaves inside that limit.",
+      "bypass": "Pass Truncator(text).words(n, html=True) or the truncatewords_html filter a string of up to 5M characters made mostly of '<' with no closing '>' (for example '<' * 5_000_000, optionally with a few words mixed in). In the while loop, each regex.search(text, pos) attempt at a '<' runs the lazy '<[^>]+?>' branch to the end of the string looking for '>', fails, and then moves on to the next position. That makes the work O(n^2) on input that is still within the 5M limit. The size cap passes, and the CPU-heavy search in _truncate_html still runs, so this is still a ReDoS (CVE-2024-27351).",
+      "fixed_by": "django/utils/text.py: re_words is replaced by the WordsRegex class. Its search() uses re_prt (r'<|([^<>\\s]+)') to find either a '<' or a word. When it finds '<', it looks for '>' once with text.find. If there is no '>', it calls re_notag.search(text, pos + 1), which jumps straight to the next real word without retrying the tag branch at every '<'. If there is a '>', it returns a FakeMatch covering the tag. This removes the backtracking, so the scan is linear."
+    }
+  ]
+}

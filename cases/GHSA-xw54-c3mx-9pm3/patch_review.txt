@@ -1,0 +1,236 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/modules/inventory.php b/modules/inventory.php
+--- a/modules/inventory.php
++++ b/modules/inventory.php
+@@ -382,6 +382,11 @@
+             // check the CSRF token of the form against the session token
+             SecurityUtils::validateCsrfToken($_POST['adm_csrf_token']);
+ 
++            // check if user has admin rights for inventory
++            if (!$gCurrentUser->isAdministratorInventory()) {
++                throw new Exception('SYS_NO_RIGHTS');
++            }
++
+             if (count($getItemUUIDs) > 0) {
+                 foreach ($getItemUUIDs as $itemUuid) {
+                     $itemService = new ItemService($gDb, $itemUuid);
+
+===== install/db_scripts/preferences.php:155-162 =====
+    'documents_files_module_enabled' => '1',
+    'documents_files_max_upload_size' => '3',
+
+    // Inventory
+    'inventory_module_enabled' => '2',
+    'inventory_visible_for' => '',
+    'inventory_items_per_page' => '25',
+    'inventory_field_history_days' => '365',
+
+===== modules/inventory.php:38-131 =====
+try {
+    require_once(__DIR__ . '/../system/common.php');
+
+    // Initialize and check the parameters
+    $getMode = admFuncVariableIsValid($_GET, 'mode', 'string', array('defaultValue' => 'list', 'validValues' => array('list', 'field_list', 'field_edit', 'field_save', 'field_delete', 'check_option_entry_status', 'delete_option_entry', 'sequence', 'item_edit', 'item_edit_borrow', 'item_save', 'item_delete_explain_msg', 'item_delete_keeper_explain_msg', 'item_retire', 'item_reinstate', 'item_delete', 'item_picture_show', 'item_picture_show_modal', 'item_picture_choose', 'item_picture_upload', 'item_picture_review', 'item_picture_save', 'item_picture_delete', 'import_file_selection', 'import_read_file', 'import_assign_fields', 'import_items', 'print_preview', 'print_xlsx', 'print_ods', 'print_csv-ms', 'print_csv-oo', 'print_pdf', 'print_pdfl')));
+    $getinfUUID = admFuncVariableIsValid($_GET, 'uuid', 'uuid');
+    $getOptionID = admFuncVariableIsValid($_GET, 'option_id', 'int', array('defaultValue' => 0));
+    $getFieldName = admFuncVariableIsValid($_GET, 'field_name', 'string', array('defaultValue' => "", 'directOutput' => true));
+    $getiniUUID = admFuncVariableIsValid($_GET, 'item_uuid', 'uuid');
+    $postCopyNumber = admFuncVariableIsValid($_POST, 'item_copy_number', 'numeric', array('defaultValue' => 1));
+    $postCopyField = admFuncVariableIsValid($_POST, 'item_copy_field', 'int', array('defaultValue' => 0));
+    $postRedirect = admFuncVariableIsValid($_POST, 'redirect', 'numeric', array('defaultValue' => 1));
+    $postImported = admFuncVariableIsValid($_POST, 'imported', 'bool', array('defaultValue' => false));
+    $getCopy = admFuncVariableIsValid($_GET, 'copy', 'bool', array('defaultValue' => false));
+    $getRetired = admFuncVariableIsValid($_GET, 'item_retired', 'bool', array('defaultValue' => false));
+    $getRedirectToImport = admFuncVariableIsValid($_GET, 'redirect_to_import', 'bool', array('defaultValue' => false));
+    $getItemUUIDs = admFuncVariableIsValid($_GET, 'item_uuids', 'array', array('defaultValue' => array()));
+    if (empty($getItemUUIDs)) {
+        $getItemUUIDs = admFuncVariableIsValid($_POST, 'uuids', 'array', array('defaultValue' => array()));
+        $getItemUUIDs = array_map(function ($uuid) {
+            return preg_replace('/adm_inventory_item_/', '', $uuid);
+        }, $getItemUUIDs);
+    }
+    $getBorrowed = admFuncVariableIsValid($_GET, 'item_borrowed', 'bool', array('defaultValue' => false));
+    $getNewPicture = admFuncVariableIsValid($_GET, 'new_picture', 'bool', array('defaultValue' => false));
+
+    // check if module is active
+    if ($gSettingsManager->getInt('inventory_module_enabled') === 0) {
+        throw new Exception('SYS_MODULE_DISABLED');
+    } elseif ($gSettingsManager->getInt('inventory_module_enabled') === 2 && !$gValidLogin
+        || ($gSettingsManager->getInt('inventory_module_enabled') === 3 && !$gCurrentUser->isAdministratorInventory())
+        || ($gSettingsManager->getInt('inventory_module_enabled') === 4 && !InventoryPresenter::isCurrentUserKeeper() && !$gCurrentUser->isAdministratorInventory())
+        || ($gSettingsManager->getInt('inventory_module_enabled') === 5 && !$gCurrentUser->isAllowedToSeeInventory() && !$gCurrentUser->isAdministratorInventory())) {
+        throw new Exception('SYS_NO_RIGHTS');
+    }
+
+    // when saving folders, check whether the subfolder in adm_my_files exists with the corresponding rights
+    if ((int)$gSettingsManager->get('inventory_item_picture_storage') === 1) {
+        // Create folder for item pictures in adm_my_files if necessary
+        FileSystemUtils::createDirectoryIfNotExists(ADMIDIO_PATH . FOLDER_DATA . '/inventory_item_pictures');
+    }
+
+    switch ($getMode) {
+        case 'list':
+            $headline = $gL10n->get('SYS_INVENTORY');
+            $gNavigation->addStartUrl(CURRENT_URL, $headline, 'bi-box-seam-fill');
+            $page = new InventoryPresenter();
+            $page->setHeadline($headline);
+            $page->setContentFullWidth();
+            $page->createList();
+            $page->show();
+            break;
+#region fields
+        case 'field_list':
+            $headline = $gL10n->get('SYS_INVENTORY_ITEMFIELDS');
+            $gNavigation->addUrl(CURRENT_URL, $headline);
+            $itemFields = new InventoryFieldsPresenter('adm_inventory_item_fields');
+            $itemFields->setHeadline($headline);
+            $itemFields->createList();
+            $itemFields->show();
+            break;
+
+        case 'field_edit':
+            // set headline of the script
+            if ($getinfUUID !== '') {
+                $headline = $gL10n->get('SYS_INVENTORY_ITEMFIELD_EDIT');
+            } else {
+                $headline = $gL10n->get('SYS_INVENTORY_ITEMFIELD_CREATE');
+            }
+
+            $gNavigation->addUrl(CURRENT_URL, $headline);
+            $itemFields = new InventoryFieldsPresenter('adm_item_fields_edit');
+            $itemFields->setHeadline($headline);
+            $itemFields->createEditForm($getinfUUID, $getFieldName);
+            $itemFields->show();
+            break;
+
+        case 'field_save':
+            $itemFieldService = new ItemFieldService($gDb, $getinfUUID);
+            $itemFieldService->save();
+
+            $gNavigation->deleteLastUrl();
+            echo json_encode(array('status' => 'success', 'url' => $gNavigation->getUrl()));
+            break;
+
+        case 'field_delete':
+            // check the CSRF token of the form against the session token
+            SecurityUtils::validateCsrfToken($_POST['adm_csrf_token']);
+
+            $itemFieldService = new ItemFieldService($gDb, $getinfUUID);
+            $itemFieldService->delete();
+
+            echo json_encode(array('status' => 'success', 'message' => $gL10n->get('SYS_INVENTORY_ITEMFIELD_DELETED')));
+            break;
+
+===== modules/inventory.php:375-400 =====
+                $itemService->reinstateItem();
+                echo json_encode(array('status' => 'success', 'message' => $gL10n->get('SYS_INVENTORY_ITEM_REINSTATED')));
+            }
+
+            break;
+
+        case 'item_delete':
+            // check the CSRF token of the form against the session token
+            SecurityUtils::validateCsrfToken($_POST['adm_csrf_token']);
+
+            // check if user has admin rights for inventory
+            if (!$gCurrentUser->isAdministratorInventory()) {
+                throw new Exception('SYS_NO_RIGHTS');
+            }
+
+            if (count($getItemUUIDs) > 0) {
+                foreach ($getItemUUIDs as $itemUuid) {
+                    $itemService = new ItemService($gDb, $itemUuid);
+                    $itemService->delete();
+                }
+                echo json_encode(array('status' => 'success', 'message' => $gL10n->get('SYS_INVENTORY_SELECTION_DELETED')));
+            } else {
+                $itemService = new ItemService($gDb, $getiniUUID);
+                $itemService->delete();
+
+                echo json_encode(array('status' => 'success', 'message' => $gL10n->get('SYS_INVENTORY_ITEM_DELETED')));
+
+===== src/Infrastructure/Utils/SecurityUtils.php:180-187 =====
+    public static function validateCsrfToken(string $csrfToken)
+    {
+        global $gCurrentSession;
+
+        if ($csrfToken !== $gCurrentSession->getCsrfToken()) {
+            throw new Exception('Invalid or missing CSRF token!');
+        }
+    }
+
+===== src/Inventory/Entity/ItemField.php:54-88 =====
+    public function delete(): bool
+    {
+        global $gCurrentOrgId;
+
+        if ($this->getValue('inf_system') == 1) {
+            // System fields could not be deleted
+            throw new Exception('Item fields with the flag "system" could not be deleted.');
+        }
+
+        $this->db->startTransaction();
+
+        // close gap in sequence
+        $sql = 'UPDATE ' . TBL_INVENTORY_FIELDS . '
+                   SET inf_sequence = inf_sequence - 1
+                 WHERE inf_org_id   = ? -- $gCurrentOrgId
+                   AND inf_sequence > ? -- $this->getValue(\'inf_sequence\')';
+        $this->db->queryPrepared($sql, array($gCurrentOrgId, (int)$this->getValue('inf_sequence')));
+
+        // delete all data of this field in the item data table
+        $infId = (int)$this->getValue('inf_id');
+        $sql = 'DELETE FROM ' . TBL_INVENTORY_ITEM_DATA . '
+                 WHERE ind_inf_id = ? -- $infId';
+        $this->db->queryPrepared($sql, array($infId));
+
+        // delete all data of this field in the field select options table
+        $sql = 'DELETE FROM ' . TBL_INVENTORY_FIELD_OPTIONS . '
+                 WHERE ifo_inf_id = ? -- $infId';
+        $this->db->queryPrepared($sql, array($infId));
+
+        $return = parent::delete();
+
+        $this->db->endTransaction();
+
+        return $return;
+    }
+
+===== src/Inventory/Entity/ItemField.php:225-233 =====
+    public function save(bool $updateFingerPrint = true): bool
+    {
+        global $gCurrentUser, $gCurrentOrgId;
+
+        // only administrators can edit item fields
+        if (!$gCurrentUser->isAdministrator() && !$this->saveChangesWithoutRights) {
+            throw new Exception('Item field could not be saved because only administrators are allowed to edit item fields.');
+            // => EXIT
+        }
+
+===== src/Inventory/Service/ItemFieldService.php:25-49 =====
+    protected ItemField $itemFieldRessource;
+    protected Database $db;
+    protected string $UUID;
+
+    /**
+     * @param Database $database Object of the class Database. This should be the default global object **$gDb**.
+     * @param string $itemFieldUUID UUID if the profile field that should be managed within this class
+     * @throws Exception
+     */
+    public function __construct(Database $database, string $itemFieldUUID = '')
+    {
+        $this->db = $database;
+        $this->UUID = $itemFieldUUID;
+        $this->itemFieldRessource = new ItemField($database);
+        $this->itemFieldRessource->readDataByUuid($itemFieldUUID);
+    }
+
+    /**
+     * Delete the current item field form database.
+     * @throws Exception
+     */
+    public function delete(): bool
+    {
+        return $this->itemFieldRessource->delete();
+    }

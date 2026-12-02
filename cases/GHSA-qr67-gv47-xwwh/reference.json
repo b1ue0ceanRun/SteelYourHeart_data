@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-qr67-gv47-xwwh",
+  "summary": "The first patch only rejects a username equal to '..' or one containing '/' or '\\'. The %u value is still expanded later by ${ENV} substitution and then by Path.expanduser() when the file is opened. The second patch replaces the check with a regex that also rejects a leading '~', a leading Windows drive letter followed by ':', and any ${...} in the username. It also makes the env-substitution pattern non-greedy. The drive-letter gap is not in the bypass report; I inferred it from what the second patch blocks.",
+  "bypass_reasons": [
+    {
+      "check": "asyncssh/config.py, SSHServerConfig._set_tokens: the username check only rejects '..', '/' and '\\'. It does not reject a leading '~'.",
+      "bypass": "Before authentication, the client sends a username such as '~root' or '~victim', or just '~'. It contains no slash, so the check lets it through. The server is configured with %u as the first path component, for example 'AuthorizedKeysFile %u/.ssh/authorized_keys', so the expanded value is '~victim/.ssh/authorized_keys'. read_authorized_keys -> read_file -> open(Path(filename).expanduser()) in auth_keys.py and misc.py then resolves this to /home/victim/.ssh/authorized_keys, or to the server process's home for a bare '~'. The key lookup now reads a file in another account's home directory, outside the intended per-user location. If that file holds the attacker's key, the attacker authenticates as the '~...' username, which is the same impact as CVE-2026-45309.",
+      "fixed_by": "asyncssh/config.py, SSHServerConfig._set_tokens: the check now uses _unsafe_user_pattern (r'^\\.\\.$|^~|^[A-Za-z]:|[/\\\\]|\\$\\{.*?\\}'). Its '^~' branch raises IllegalUserName for any username starting with '~' before the %u token is set."
+    },
+    {
+      "check": "asyncssh/config.py, SSHServerConfig._set_tokens: '${...}' environment references in the username are not rejected. _expand_val expands tokens first and environment variables second.",
+      "bypass": "The client sends a username such as '${HOME}' or '${SOME_VAR}'. It contains no '/', '\\' or '..', so the check passes. After %u is substituted, environment expansion replaces the reference with the server-side value, which can contain '/' or be an absolute path. That brings back the separators the check was meant to keep out, and AuthorizedKeysFile can point outside the intended directory. The attacker can only refer to variables that already exist on the server and cannot set their values, so this is a weak, defense-in-depth gap.",
+      "fixed_by": "asyncssh/config.py: the '\\$\\{.*?\\}' branch of _unsafe_user_pattern rejects any username containing a ${...} reference in _set_tokens. _env_pattern is also changed to the non-greedy r'\\${(.*?)}'."
+    },
+    {
+      "check": "asyncssh/config.py, SSHServerConfig._set_tokens: a leading Windows drive-letter prefix in the username is not rejected.",
+      "bypass": "On a Windows server where %u is the first path component of AuthorizedKeysFile, a username such as 'C:evil' contains no '/' or '\\', so the check passes. The expanded path then becomes a drive-qualified path such as 'C:evil/.ssh/authorized_keys'. That path is resolved against the current directory of drive C rather than inside the intended directory, so authorized_keys is read from an attacker-chosen location.",
+      "fixed_by": "asyncssh/config.py: the '^[A-Za-z]:' branch of _unsafe_user_pattern makes _set_tokens reject usernames that start with a drive letter and a colon."
+    }
+  ]
+}

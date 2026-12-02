@@ -1,0 +1,395 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php b/phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php
+--- a/phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php
++++ b/phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php
+@@ -229,14 +229,12 @@ public function overwritePassword(Request $request): JsonResponse
+     {
+         $this->userHasUserPermission();
+ 
+-        $currentUser = CurrentUser::getCurrentUser($this->configuration);
+-
+         $data = json_decode($request->getContent());
+ 
+-        $userId = Filter::filterVar($data->userId, FILTER_VALIDATE_INT);
+-        $csrfToken = Filter::filterVar($data->csrf, FILTER_SANITIZE_SPECIAL_CHARS);
+-        $newPassword = Filter::filterVar($data->newPassword, FILTER_SANITIZE_SPECIAL_CHARS);
+-        $retypedPassword = Filter::filterVar($data->passwordRepeat, FILTER_SANITIZE_SPECIAL_CHARS);
++        $userId = Filter::filterVar($data->userId ?? null, FILTER_VALIDATE_INT);
++        $csrfToken = Filter::filterVar($data->csrf ?? null, FILTER_SANITIZE_SPECIAL_CHARS);
++        $newPassword = is_string($data->newPassword ?? null) ? $data->newPassword : '';
++        $retypedPassword = is_string($data->passwordRepeat ?? null) ? $data->passwordRepeat : '';
+ 
+         if (!Token::getInstance($this->container->get(id: 'session'))->verifyToken(
+             page: 'overwrite-password',
+@@ -245,18 +243,41 @@ public function overwritePassword(Request $request): JsonResponse
+             return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_UNAUTHORIZED);
+         }
+ 
+-        if (strlen((string) $newPassword) <= 7 || strlen((string) $retypedPassword) <= 7) {
++        if ($userId === false || (int) $userId <= 0) {
++            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
++        }
++
++        if (strlen($newPassword) <= 7 || strlen($retypedPassword) <= 7) {
+             return $this->json(['error' => Translation::get(key: 'msgPasswordTooShort')], Response::HTTP_BAD_REQUEST);
+         }
+ 
+-        $currentUser->getUserById((int) $userId, allowBlockedUsers: true);
++        $isSelf = $this->currentUser->getUserId() === (int) $userId;
++        $actingIsSuperAdmin = $this->currentUser->isSuperAdmin();
++
++        // Only SuperAdmins may change other users' passwords. Self-service is always allowed.
++        if (!$isSelf && !$actingIsSuperAdmin) {
++            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_FORBIDDEN);
++        }
++
++        $targetUser = new User($this->configuration);
++        $targetUser->getUserById((int) $userId, allowBlockedUsers: true);
++
++        if ($targetUser->getUserId() <= 0) {
++            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
++        }
++
++        // Defense in depth: a non-SuperAdmin must never be able to alter a SuperAdmin or protected account,
++        // even when isSelf would short-circuit the check above.
++        if (!$actingIsSuperAdmin && ($targetUser->isSuperAdmin() || $targetUser->getStatus() === 'protected')) {
++            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_FORBIDDEN);
++        }
+ 
+         $auth = new Auth($this->configuration);
+-        $authSource = $auth->selectAuth($currentUser->getAuthSource(key: 'name'));
+-        $authSource->getEncryptionContainer($currentUser->getAuthData(key: 'encType'));
++        $authSource = $auth->selectAuth($targetUser->getAuthSource(key: 'name'));
++        $authSource->getEncryptionContainer($targetUser->getAuthData(key: 'encType'));
+ 
+         if (hash_equals($newPassword, $retypedPassword)) {
+-            if (!$currentUser->changePassword($newPassword)) {
++            if (!$targetUser->changePassword($newPassword)) {
+                 return $this->json(['error' => Translation::get(key: 'ad_passwd_fail')], Response::HTTP_BAD_REQUEST);
+             }
+ 
+
+===== phpmyfaq/admin/api/index.php:37-42 =====
+$routes = include PMF_SRC_DIR  . '/admin-api-routes.php';
+
+$app = new Application($container);
+try {
+    $app->run($routes);
+} catch (Exception $exception) {
+
+===== phpmyfaq/src/admin-api-routes.php:493-497 =====
+    'admin.api.user.edit' => [
+        'path' => '/user/edit',
+        'controller' => [UserController::class, 'editUser'],
+        'methods' => 'POST'
+    ],
+
+===== phpmyfaq/src/phpMyFAQ/Controller/AbstractController.php:72-79 =====
+    public function __construct()
+    {
+        $this->container = $this->createContainer();
+        $this->configuration = $this->container->get(id: 'phpmyfaq.configuration');
+        $this->currentUser = $this->container->get(id: 'phpmyfaq.user.current_user');
+        TwigWrapper::setTemplateSetName($this->configuration->getTemplateSet());
+        $this->isSecured();
+    }
+
+===== phpmyfaq/src/phpMyFAQ/Controller/AbstractController.php:154-159 =====
+    protected function isSecured(): void
+    {
+        if (!$this->currentUser->isLoggedIn() && $this->configuration->get(item: 'security.enableLoginOnly')) {
+            throw new UnauthorizedHttpException(challenge: 'You are not allowed to view this content.');
+        }
+    }
+
+===== phpmyfaq/src/phpMyFAQ/Controller/AbstractController.php:200-221 =====
+    protected function userHasUserPermission(): void
+    {
+        $currentUser = $this->currentUser;
+        if (
+            !$currentUser->perm->hasPermission($currentUser->getUserId(), PermissionType::USER_ADD->value)
+            || !$currentUser->perm->hasPermission($currentUser->getUserId(), PermissionType::USER_EDIT->value)
+            || !$currentUser->perm->hasPermission($currentUser->getUserId(), PermissionType::USER_DELETE->value)
+        ) {
+            throw new ForbiddenException(message: 'User has no user permission.');
+        }
+    }
+
+    /**
+     * @throws ForbiddenException
+     */
+    protected function userHasPermission(PermissionType $permissionType): void
+    {
+        $currentUser = $this->currentUser;
+        if (!$currentUser->perm->hasPermission($currentUser->getUserId(), $permissionType->value)) {
+            throw new ForbiddenException(message: sprintf('User has no "%s" permission.', $permissionType->name));
+        }
+    }
+
+===== phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php:223-295 =====
+    /**
+     * @throws Exception
+     * @throws \Exception
+     */
+    #[Route(path: 'admin/api/user/overwrite-password')]
+    public function overwritePassword(Request $request): JsonResponse
+    {
+        $this->userHasUserPermission();
+
+        $data = json_decode($request->getContent());
+
+        $userId = Filter::filterVar($data->userId ?? null, FILTER_VALIDATE_INT);
+        $csrfToken = Filter::filterVar($data->csrf ?? null, FILTER_SANITIZE_SPECIAL_CHARS);
+        $newPassword = is_string($data->newPassword ?? null) ? $data->newPassword : '';
+        $retypedPassword = is_string($data->passwordRepeat ?? null) ? $data->passwordRepeat : '';
+
+        if (!Token::getInstance($this->container->get(id: 'session'))->verifyToken(
+            page: 'overwrite-password',
+            requestToken: $csrfToken,
+        )) {
+            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_UNAUTHORIZED);
+        }
+
+        if ($userId === false || (int) $userId <= 0) {
+            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
+        }
+
+        if (strlen($newPassword) <= 7 || strlen($retypedPassword) <= 7) {
+            return $this->json(['error' => Translation::get(key: 'msgPasswordTooShort')], Response::HTTP_BAD_REQUEST);
+        }
+
+        $isSelf = $this->currentUser->getUserId() === (int) $userId;
+        $actingIsSuperAdmin = $this->currentUser->isSuperAdmin();
+
+        // Only SuperAdmins may change other users' passwords. Self-service is always allowed.
+        if (!$isSelf && !$actingIsSuperAdmin) {
+            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_FORBIDDEN);
+        }
+
+        $targetUser = new User($this->configuration);
+        $targetUser->getUserById((int) $userId, allowBlockedUsers: true);
+
+        if ($targetUser->getUserId() <= 0) {
+            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
+        }
+
+        // Defense in depth: a non-SuperAdmin must never be able to alter a SuperAdmin or protected account,
+        // even when isSelf would short-circuit the check above.
+        if (!$actingIsSuperAdmin && ($targetUser->isSuperAdmin() || $targetUser->getStatus() === 'protected')) {
+            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_FORBIDDEN);
+        }
+
+        $auth = new Auth($this->configuration);
+        $authSource = $auth->selectAuth($targetUser->getAuthSource(key: 'name'));
+        $authSource->getEncryptionContainer($targetUser->getAuthData(key: 'encType'));
+
+        if (hash_equals($newPassword, $retypedPassword)) {
+            if (!$targetUser->changePassword($newPassword)) {
+                return $this->json(['error' => Translation::get(key: 'ad_passwd_fail')], Response::HTTP_BAD_REQUEST);
+            }
+
+            return $this->json(['success' => Translation::get(key: 'ad_passwdsuc')], Response::HTTP_OK);
+        }
+
+        return $this->json(['error' => Translation::get(key: 'msgPasswordsMustBeEqual')], Response::HTTP_BAD_REQUEST);
+    }
+
+    /**
+     * @throws Exception
+     * *@throws \Exception
+     *
+     */
+    #[Route(path: 'admin/api/user/delete')]
+
+===== phpmyfaq/src/phpMyFAQ/Controller/Administration/Api/UserController.php:419-523 =====
+    #[Route(path: 'admin/api/user/edit')]
+    public function editUser(Request $request): JsonResponse
+    {
+        $this->userHasPermission(PermissionType::USER_EDIT);
+
+        $data = json_decode($request->getContent());
+
+        if (!Token::getInstance($this->container->get(id: 'session'))->verifyToken(
+            page: 'update-user-data',
+            requestToken: $data->csrfToken,
+        )) {
+            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_UNAUTHORIZED);
+        }
+
+        $userId = Filter::filterVar($data->userId, FILTER_VALIDATE_INT, default: 0);
+        if ($userId === 0) {
+            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
+        }
+
+        $userData = [];
+        $userData['display_name'] = trim(strip_tags((string) $data->display_name));
+        $userData['email'] = Filter::filterVar($data->email, FILTER_VALIDATE_EMAIL);
+        $userData['last_modified'] = Filter::filterVar($data->last_modified, FILTER_SANITIZE_SPECIAL_CHARS);
+        $userStatus = Filter::filterVar($data->user_status, FILTER_SANITIZE_SPECIAL_CHARS, default: 'active');
+        $isSuperAdmin = Filter::filterVar($data->is_superadmin, FILTER_SANITIZE_SPECIAL_CHARS);
+        $deleteTwoFactor = Filter::filterVar($data->overwrite_twofactor, FILTER_SANITIZE_SPECIAL_CHARS);
+        $deleteTwoFactor = $deleteTwoFactor === 'on';
+
+        $user = new User($this->configuration);
+        $user->getUserById($userId, allowBlockedUsers: true);
+
+        $stats = $user->getStatus();
+
+        // reset two-factor authentication if required
+        if ($deleteTwoFactor) {
+            $user->setUserData(['secret' => '', 'twofactor_enabled' => 0]);
+        }
+
+        // set a new password and sent email if a user is switched to active
+        if ($stats === 'blocked' && $userStatus === 'active' && !$user->activateUser()) {
+            $userStatus = 'invalid_status';
+        }
+
+        // Set the super-admin flag
+        $user->setSuperAdmin((bool) $isSuperAdmin);
+
+        if (!$user->userdata->set(array_keys($userData), array_values($userData)) || !$user->setStatus($userStatus)) {
+            return $this->json(['error' => 'ad_msg_mysqlerr'], Response::HTTP_BAD_REQUEST);
+        }
+
+        $success =
+            Translation::get(key: 'ad_msg_savedsuc_1')
+            . ' "'
+            . Strings::htmlentities($user->getLogin(), ENT_QUOTES)
+            . '" '
+            . Translation::get(key: 'ad_msg_savedsuc_2');
+        return $this->json(['success' => $success], Response::HTTP_OK);
+    }
+
+    /**
+     * @throws Exception
+     * @throws \Exception
+     */
+    #[Route(path: 'admin/api/user/update-rights')]
+    public function updateUserRights(Request $request): JsonResponse
+    {
+        $this->userHasPermission(PermissionType::USER_EDIT);
+
+        $data = json_decode($request->getContent());
+
+        if (!Token::getInstance($this->container->get(id: 'session'))->verifyToken(
+            page: 'update-user-rights',
+            requestToken: $data->csrfToken,
+        )) {
+            return $this->json(['error' => Translation::get(key: 'msgNoPermission')], Response::HTTP_UNAUTHORIZED);
+        }
+
+        $userId = Filter::filterVar($data->userId, FILTER_VALIDATE_INT, default: 0);
+
+        if (0 === (int) $userId) {
+            return $this->json(['error' => Translation::get(key: 'ad_user_error_noId')], Response::HTTP_BAD_REQUEST);
+        }
+
+        $user = new User($this->configuration);
+        $user->getUserById($userId);
+
+        $userRights = Filter::filterVar($data->userRights, FILTER_SANITIZE_SPECIAL_CHARS, []);
+        if (!$user->perm->refuseAllUserRights($userId)) {
+            return $this->json(['error' => Translation::get(key: 'ad_msg_mysqlerr')], Response::HTTP_BAD_REQUEST);
+        }
+
+        foreach ($userRights as $userRight) {
+            $user->perm->grantUserRight($userId, (int) $userRight);
+        }
+
+        $user->terminateSessionId();
+        $success =
+            Translation::get(key: 'ad_msg_savedsuc_1')
+            . ' "'
+            . Strings::htmlentities($user->getLogin(), ENT_QUOTES)
+            . '" '
+            . Translation::get(key: 'ad_msg_savedsuc_2');
+
+        return $this->json(['success' => $success], Response::HTTP_OK);
+    }
+
+===== phpmyfaq/src/phpMyFAQ/Filter.php:75-84 =====
+    public static function filterVar(mixed $variable, int $filter, mixed $default = null): mixed
+    {
+        $return = filter_var($variable, $filter);
+
+        if ($filter === FILTER_SANITIZE_SPECIAL_CHARS) {
+            $return = filter_var($variable, FILTER_CALLBACK, ['options' => (new Filter())->filterSanitizeString(...)]);
+        }
+
+        return $return === false ? $default : $return;
+    }
+
+===== phpmyfaq/src/phpMyFAQ/Filter.php:128-138 =====
+    public function filterSanitizeString(string $string): string
+    {
+        $string = htmlspecialchars(
+            string: $string,
+            flags: ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401,
+            encoding: 'UTF-8',
+            double_encode: true,
+        );
+        $string = preg_replace(pattern: '/\x00|<[^>]*>?/', replacement: '', subject: $string);
+        return str_replace(["'", '"'], ['&#39;', '&#34;'], (string) $string);
+    }
+
+===== phpmyfaq/src/phpMyFAQ/User.php:680-702 =====
+    public function getUserById(int $userId, bool $allowBlockedUsers = false): bool
+    {
+        $select = sprintf(
+            '
+            SELECT
+                user_id, login, account_status, is_superadmin, auth_source
+            FROM
+                %sfaquser
+            WHERE
+                user_id = %d %s',
+            Database::getTablePrefix(),
+            $userId,
+            $allowBlockedUsers ? '' : "AND account_status != 'blocked'",
+        );
+
+        $result = $this->configuration->getDb()->query($select);
+        if ($this->configuration->getDb()->numRows($result) != 1) {
+            $this->errors[] = self::ERROR_USER_NO_USERID . 'error(): ' . $this->configuration->getDb()->error();
+
+            return false;
+        }
+
+        $this->extractUserFromResult($result);
+
+===== phpmyfaq/src/phpMyFAQ/User.php:942-962 =====
+    public function isSuperAdmin(): bool
+    {
+        return $this->isSuperAdmin;
+    }
+
+    /**
+     * Sets the users "is_superadmin" flag and updates the database entry.
+     */
+    public function setSuperAdmin(bool $isSuperAdmin): bool
+    {
+        $this->isSuperAdmin = $isSuperAdmin;
+        $update = sprintf(
+            'UPDATE %sfaquser SET is_superadmin = %d WHERE user_id = %d',
+            Database::getTablePrefix(),
+            (int) $this->isSuperAdmin,
+            $this->userId,
+        );
+
+        $res = $this->configuration->getDb()->query($update);
+        return (bool) $res;
+    }
+
+===== phpmyfaq/src/phpMyFAQ/User.php:978-987 =====
+    public function extractUserFromResult(mixed $result): void
+    {
+        $user = $this->configuration->getDb()->fetchArray($result);
+
+        $this->userId = (int) $user['user_id'];
+        $this->login = (string) $user['login'];
+        $this->status = (string) $user['account_status'];
+        $this->isSuperAdmin = (bool) $user['is_superadmin'];
+        $this->authSource = (string) $user['auth_source'];
+    }

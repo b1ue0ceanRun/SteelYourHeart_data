@@ -1,0 +1,812 @@
+The following is a fix for a server-side request forgery (SSRF) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable server-side request forgery (SSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trestle/core/remote/cache.py b/trestle/core/remote/cache.py
+--- a/trestle/core/remote/cache.py
++++ b/trestle/core/remote/cache.py
+@@ -41,7 +41,7 @@
+ from trestle.common.err import TrestleError
+ from trestle.core import parser
+ from trestle.core.base_model import OscalBaseModel
+-from trestle.core.remote.security import PathSecurityValidator
++from trestle.core.remote.security import PathSecurityValidator, URLSecurityValidator, get_block_private_ips_config
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -236,6 +236,14 @@ def __init__(self, trestle_root: pathlib.Path, uri: str) -> None:
+         """Initialize HTTPS fetcher."""
+         logger.debug('Initializing HTTPSFetcher')
+         super().__init__(trestle_root, uri)
++
++        # Security validation: Check URL for SSRF vulnerabilities
++        # Always blocks: loopback, link-local, cloud metadata endpoints
++        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)
++        block_private = get_block_private_ips_config()
++        self._url_validator = URLSecurityValidator(block_private_ips=block_private)
++        self._url_validator.validate_url(uri)
++
+         self._username = None
+         self._password = None
+         u = parse.urlparse(self._uri)
+@@ -300,6 +308,10 @@ def __init__(self, trestle_root: pathlib.Path, uri: str) -> None:
+         PathSecurityValidator.validate_cache_path(self._cached_object_path, self._trestle_cache_path)
+ 
+     def _do_fetch(self) -> None:
++        # Re-validate URL before fetch to prevent DNS rebinding attacks
++        # This closes the TOCTOU window between init and actual request
++        self._url_validator.validate_url(self._url)
++
+         auth = None
+         verify = None
+         # This order reflects requests library behavior: REQUESTS_CA_BUNDLE comes first.
+@@ -343,6 +355,14 @@ def __init__(self, trestle_root: pathlib.Path, uri: str) -> None:
+         """
+         logger.debug(f'initialize SFTPFetcher for uri {uri}')
+         super().__init__(trestle_root, uri)
++
++        # Security validation: Check URL for SSRF vulnerabilities
++        # Always blocks: loopback, link-local, cloud metadata endpoints
++        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)
++        block_private = get_block_private_ips_config()
++        self._url_validator = URLSecurityValidator(block_private_ips=block_private)
++        self._url_validator.validate_url(uri)
++
+         # Is this a valid URI, however? Username and password are optional, of course.
+         try:
+             u = parse.urlparse(self._uri)
+@@ -384,6 +404,10 @@ def _do_fetch(self) -> None:
+         Authentication relies on the user's private key being either active via ssh-agent or
+         supplied via environment variable SSH_KEY. In the latter case, it must not require a passphrase prompt.
+         """
++        # Re-validate URL before fetch to prevent DNS rebinding attacks
++        # This closes the TOCTOU window between init and actual request
++        self._url_validator.validate_url(self._uri)
++
+         u = parse.urlparse(self._uri)
+         client = paramiko.SSHClient()
+         # Must pick up host keys from the default known_hosts on this environment:
+@@ -400,9 +424,11 @@ def _do_fetch(self) -> None:
+             look_for_keys = True
+ 
+         username = getpass.getuser() if not u.username else u.username
++        # u.hostname is guaranteed to be non-None due to earlier validation
++        hostname = u.hostname if u.hostname else 'localhost'
+         try:
+             client.connect(
+-                u.hostname,
++                hostname,
+                 username=username,
+                 password=u.password,
+                 pkey=pkey,
+diff --git a/trestle/core/remote/security.py b/trestle/core/remote/security.py
+--- a/trestle/core/remote/security.py
++++ b/trestle/core/remote/security.py
+@@ -14,18 +14,220 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ """
+-Security utilities for remote fetching operations.
++Security validation utilities for remote fetching operations.
+ 
+-Provides path validation to prevent path traversal attacks.
++This module provides security controls to prevent SSRF, path traversal,
++and arbitrary file access vulnerabilities.
+ """
+ 
++import ipaddress
+ import logging
++import os
+ import pathlib
++import socket
++from typing import Optional, Set
++from urllib import parse
+ 
+ from trestle.common.err import TrestleError
+ 
++
++def get_block_private_ips_config() -> bool:
++    """Get the TRESTLE_BLOCK_PRIVATE_IPS configuration from environment.
++
++    Returns:
++        True if private IPs should be blocked, False otherwise (default).
++
++    The environment variable can be set to:
++    - 'true', '1', 'yes', 'on' (case-insensitive) to enable blocking
++    - Any other value or unset to disable blocking (allow private IPs)
++    """
++    env_value = os.environ.get('TRESTLE_BLOCK_PRIVATE_IPS', '').lower()
++    return env_value in ('true', '1', 'yes', 'on')
++
++
+ logger = logging.getLogger(__name__)
+ 
++# Always blocked - zero legitimate use for OSCAL fetching
++# These ranges are blocked regardless of configuration
++ALWAYS_BLOCKED_NETWORKS = [
++    ipaddress.ip_network('127.0.0.0/8'),  # Loopback
++    ipaddress.ip_network('::1/128'),  # IPv6 loopback
++    ipaddress.ip_network('169.254.0.0/16'),  # Link-local (includes metadata endpoints)
++    ipaddress.ip_network('fe80::/10'),  # IPv6 link-local
++]
++
++# RFC 1918 private ranges - optionally blocked based on configuration
++# These are allowed by default to support private GitLab/internal OSCAL repositories
++PRIVATE_IP_NETWORKS = [
++    ipaddress.ip_network('10.0.0.0/8'),
++    ipaddress.ip_network('172.16.0.0/12'),
++    ipaddress.ip_network('192.168.0.0/16'),
++    ipaddress.ip_network('fc00::/7'),  # IPv6 unique local
++]
++
++# Cloud metadata endpoints that should be blocked
++# These are always blocked regardless of configuration
++METADATA_HOSTNAMES = {
++    '169.254.169.254',  # AWS, Azure, GCP
++    'metadata.google.internal',  # GCP
++    'metadata.azure.com',  # Azure (alternative)
++    '100.100.100.200',  # Alibaba Cloud
++}
++
++
++class URLSecurityValidator:
++    """Validates URLs to prevent SSRF attacks.
++
++    Implements two-tiered SSRF protection:
++    1. Always blocked: loopback, link-local, and cloud metadata endpoints
++    2. Optionally blocked: RFC 1918 private ranges (configurable via block_private_ips)
++    """
++
++    def __init__(self, block_private_ips: bool = False, allowed_domains: Optional[Set[str]] = None):
++        """Initialize URL security validator.
++
++        Args:
++            block_private_ips: If True, block RFC 1918 private IP ranges (default: False).
++                              Always-blocked ranges (loopback, link-local, metadata) are blocked regardless.
++            allowed_domains: Optional set of allowed domain names. If provided, only these domains are allowed.
++        """
++        self.block_private_ips = block_private_ips
++        self.allowed_domains = allowed_domains
++
++    def validate_url(self, url: str) -> None:
++        """Validate a URL for security issues.
++
++        This method resolves the hostname and validates all resolved IPs to prevent SSRF attacks.
++
++        To mitigate DNS rebinding attacks, this validation is called both at initialization and
++        immediately before each fetch operation, minimizing the TOCTOU window.
++
++        Args:
++            url: The URL to validate
++
++        Raises:
++            TrestleError: If the URL is deemed unsafe
++        """
++        parsed = self._parse_and_validate_url(url)
++        # hostname is guaranteed to be non-None by _parse_and_validate_url
++        hostname = parsed.hostname.lower()  # type: ignore
++
++        self._check_metadata_endpoints(hostname)
++        self._check_domain_allowlist(hostname)
++
++        ip_addresses = self._resolve_hostname(hostname)
++
++        for ip_str in ip_addresses:
++            ip_addr = self._parse_ip_address(ip_str, hostname)
++            self._check_blocked_networks(ip_addr, hostname)
++            self._check_private_networks(ip_addr, hostname)
++
++        self._check_suspicious_ports(parsed, url)
++
++    def _parse_and_validate_url(self, url: str) -> parse.ParseResult:
++        """Parse and validate basic URL structure."""
++        try:
++            parsed = parse.urlparse(url)
++        except Exception as e:
++            raise TrestleError(f'Invalid URL format: {url}') from e
++
++        if not parsed.scheme or not parsed.hostname:
++            raise TrestleError(f'URL must include scheme and hostname: {url}')
++
++        if parsed.scheme not in ['https', 'sftp']:
++            raise TrestleError(f'Only HTTPS or SFTP schemes are allowed for remote URLs, got: {parsed.scheme}')
++
++        return parsed
++
++    def _check_metadata_endpoints(self, hostname: str) -> None:
++        """Check if hostname is a blocked metadata endpoint."""
++        if hostname in METADATA_HOSTNAMES:
++            raise TrestleError(
++                f'Access to cloud metadata endpoints is not allowed: {hostname}. '
++                'This is a security restriction to prevent SSRF attacks.'
++            )
++
++    def _check_domain_allowlist(self, hostname: str) -> None:
++        """Check if hostname is in the allowed domains list."""
++        if self.allowed_domains is not None:
++            if hostname not in self.allowed_domains:
++                raise TrestleError(
++                    f'Domain {hostname} is not in the allowed domains list. '
++                    f'Allowed domains: {", ".join(sorted(self.allowed_domains))}'
++                )
++
++    def _resolve_hostname(self, hostname: str) -> list:
++        """Resolve hostname to IP addresses."""
++        try:
++            addr_info = socket.getaddrinfo(hostname, None)
++            ip_addresses = [str(info[4][0]) for info in addr_info]
++        except socket.gaierror as e:
++            raise TrestleError(f'Unable to resolve hostname {hostname}: {e}') from e
++
++        if not ip_addresses:
++            raise TrestleError(f'No IP addresses resolved for hostname {hostname}')
++
++        return ip_addresses
++
++    def _parse_ip_address(self, ip_str: str, hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
++        """Parse IP address string."""
++        try:
++            return ipaddress.ip_address(ip_str)
++        except ValueError as e:
++            raise TrestleError(f'Invalid IP address {ip_str} for hostname {hostname}: {e}') from e
++
++    def _check_blocked_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
++        """Check if IP is in always-blocked networks (Tier 1)."""
++        for network in ALWAYS_BLOCKED_NETWORKS:
++            if ip_addr in network:
++                raise TrestleError(
++                    f'Access to {network} addresses is blocked: {hostname} resolves to {ip_addr}. '
++                    f'This range includes loopback, link-local, and cloud metadata endpoints. '
++                    f'This is a security restriction to prevent SSRF attacks.'
++                )
++
++    def _check_private_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
++        """Check if IP is in private networks (Tier 2)."""
++        if self.block_private_ips:
++            self._block_private_ip(ip_addr, hostname)
++        else:
++            self._warn_private_ip(ip_addr, hostname)
++
++    def _block_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
++        """Block access to private IP addresses when configured."""
++        for network in PRIVATE_IP_NETWORKS:
++            if ip_addr in network:
++                raise TrestleError(
++                    f'Access to private IP addresses is blocked: {hostname} resolves to {ip_addr} '
++                    f'which is in private network {network}. '
++                    f'This is blocked because TRESTLE_BLOCK_PRIVATE_IPS is enabled. '
++                    f'To allow access to private networks, unset this environment variable.'
++                )
++
++    def _warn_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
++        """Log warning when accessing private IP addresses."""
++        for network in PRIVATE_IP_NETWORKS:
++            if ip_addr in network:
++                logger.warning(
++                    f'Accessing private IP address: {hostname} resolves to {ip_addr} in network {network}. '
++                    f'This is allowed by default to support private GitLab/internal OSCAL repositories. '
++                    f'To block private IPs, set TRESTLE_BLOCK_PRIVATE_IPS=true.'
++                )
++                break  # Only log once per IP
++
++    def _check_suspicious_ports(self, parsed: parse.ParseResult, url: str) -> None:
++        """Check for non-standard ports."""
++        if parsed.port is not None:
++            if (
++                parsed.scheme == 'https'
++                and parsed.port not in [443]
++                or parsed.scheme == 'sftp'
++                and parsed.port not in [22]
++            ):
++                logger.warning(
++                    f'Non-standard port {parsed.port} detected in URL {url}. This may indicate a security risk.'
++                )
++
+ 
+ class PathSecurityValidator:
+     """Validator for ensuring file paths remain within allowed boundaries."""
+
+===== trestle/core/remote/cache.py:1-47 =====
+# -*- mode:python; coding:utf-8 -*-
+
+# Copyright (c) 2021 IBM Corp. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Trestle cache operations library.
+
+Allows for using URI's to reference external directories and then expand.
+"""
+
+import datetime
+import getpass
+import logging
+import os
+import pathlib
+import platform
+import re
+from abc import ABC, abstractmethod
+from enum import Enum
+from io import StringIO
+from typing import Any, Dict, Optional, Tuple, Type, Union
+from urllib import parse
+
+import paramiko
+
+import requests
+from requests.auth import HTTPBasicAuth
+
+from trestle.common import const, file_utils
+from trestle.common.err import TrestleError
+from trestle.core import parser
+from trestle.core.base_model import OscalBaseModel
+from trestle.core.remote.security import PathSecurityValidator, URLSecurityValidator, get_block_private_ips_config
+
+logger = logging.getLogger(__name__)
+
+
+===== trestle/core/remote/cache.py:234-343 =====
+    # Use request: https://requests.readthedocs.io/en/master/
+    def __init__(self, trestle_root: pathlib.Path, uri: str) -> None:
+        """Initialize HTTPS fetcher."""
+        logger.debug('Initializing HTTPSFetcher')
+        super().__init__(trestle_root, uri)
+
+        # Security validation: Check URL for SSRF vulnerabilities
+        # Always blocks: loopback, link-local, cloud metadata endpoints
+        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)
+        block_private = get_block_private_ips_config()
+        self._url_validator = URLSecurityValidator(block_private_ips=block_private)
+        self._url_validator.validate_url(uri)
+
+        self._username = None
+        self._password = None
+        u = parse.urlparse(self._uri)
+        self._url = uri
+        # If the either the username or password is omitted in the URI, then the other becomes ''
+        # so we test for either None or ''.
+        if u.username != '' and u.username is not None:
+            # This also checks for invalid environment variable name (IEEE 1003.1)
+            if not re.match('{{[a-zA-Z_][a-zA-Z0-9_]*}}', u.username) or u.username == '{{_}}':
+                raise TrestleError(
+                    'Cache request for invalid input URI: '
+                    f'username must refer to an environment variable using moustache {self._uri}'
+                )
+            username_var = u.username[2:-2]
+            if username_var not in os.environ:
+                raise TrestleError(
+                    f'Cache request for invalid input URI: username not found in the environment {self._uri}'
+                )
+            self._username = os.environ[username_var]
+        if u.password != '' and u.password is not None:  # noqa S105
+            if not re.match('{{[a-zA-Z_][a-zA-Z0-9_]*}}', u.password) or u.password == '{{_}}':  # noqa S105
+                raise TrestleError(
+                    'Cache request for invalid input URI: '
+                    f'password must refer to an environment variable using moustache {self._uri}'
+                )
+            password_var = u.password[2:-2]
+            if password_var not in os.environ:
+                raise TrestleError(
+                    f'Cache request for invalid input URI: password not found in the environment {self._uri}'
+                )
+            self._password = os.environ[password_var]
+        if self._username and (self._password == '' or self._password is None):  # noqa S105
+            raise TrestleError(
+                f'Cache request for invalid input URI: username found '
+                f'but password not found via environment variable {self._uri}'
+            )
+        if self._password and not self._username:
+            raise TrestleError(
+                f'Cache request for invalid input URI: password found '
+                f'but username not found via environment variable {self._uri}'
+            )
+        if u.hostname is None:
+            raise TrestleError(f'Cache request for {self._uri} requires hostname')
+
+        # Validate the URL path to prevent path traversal attacks
+        PathSecurityValidator.validate_url_path_for_cache(u.path)
+
+        https_cached_dir = self._trestle_cache_path / u.hostname
+
+        # Skip any number of back- or forward slashes preceding the URI path
+        match = re.search('[^/\\\\]', u.path)
+        if match:
+            path_parent = pathlib.Path(u.path[match.span()[0] :]).parent
+        else:
+            path_parent = pathlib.Path('.')
+
+        https_cached_dir = https_cached_dir / path_parent
+        https_cached_dir.mkdir(parents=True, exist_ok=True)
+        self._cached_object_path = https_cached_dir / pathlib.Path(pathlib.Path(u.path).name)
+
+        # Validate that the resolved cache path stays within the cache directory (defense in depth)
+        PathSecurityValidator.validate_cache_path(self._cached_object_path, self._trestle_cache_path)
+
+    def _do_fetch(self) -> None:
+        # Re-validate URL before fetch to prevent DNS rebinding attacks
+        # This closes the TOCTOU window between init and actual request
+        self._url_validator.validate_url(self._url)
+
+        auth = None
+        verify = None
+        # This order reflects requests library behavior: REQUESTS_CA_BUNDLE comes first.
+        for env_var_name in ['REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE']:
+            if env_var_name in os.environ:
+                if pathlib.Path(os.environ[env_var_name]).exists():
+                    verify = os.environ[env_var_name]
+                    break
+                else:
+                    err_str = f'Env var ${env_var_name} found but path does not exist: {os.environ[env_var_name]}'
+                    logger.warning(err_str)
+                    raise TrestleError(f'Cache update failure with bad inputenv var: {err_str}')
+        if self._username is not None and self._password is not None:
+            auth = HTTPBasicAuth(self._username, self._password)
+
+        try:
+            response = requests.get(self._url, auth=auth, verify=verify, timeout=30)
+        except Exception as e:
+            raise TrestleError(f'Cache update failure to connect via HTTPS: {self._url} ({e})')
+
+        if response.status_code == 200:
+            try:
+                result = response.text
+            except Exception as err:
+                raise TrestleError(f'Cache update failure reading response via HTTPS: {self._url} ({err})')
+            else:
+                self._cached_object_path.write_text(result, encoding=const.FILE_ENCODING)
+        else:
+            raise TrestleError(f'GET returned code {response.status_code}: {self._uri}')
+
+===== trestle/core/remote/cache.py:349-399 =====
+    def __init__(self, trestle_root: pathlib.Path, uri: str) -> None:
+        """Initialize SFTP fetcher. Update the expected cache path as per caching specs.
+
+        Args:
+            trestle_root: Path of the trestle workspace, i.e., within which .trestle is to be found.
+            uri: Reference to the remote file to cache that can be fetched using the sftp:// scheme.
+        """
+        logger.debug(f'initialize SFTPFetcher for uri {uri}')
+        super().__init__(trestle_root, uri)
+
+        # Security validation: Check URL for SSRF vulnerabilities
+        # Always blocks: loopback, link-local, cloud metadata endpoints
+        # Optionally blocks: RFC 1918 private ranges (based on TRESTLE_BLOCK_PRIVATE_IPS env var)
+        block_private = get_block_private_ips_config()
+        self._url_validator = URLSecurityValidator(block_private_ips=block_private)
+        self._url_validator.validate_url(uri)
+
+        # Is this a valid URI, however? Username and password are optional, of course.
+        try:
+            u = parse.urlparse(self._uri)
+        except Exception as e:
+            logger.warning(f'SFTP fetcher unable to parse uri {self._uri} error {e}')
+            raise TrestleError(f'Unable to parse malformed url {self._uri} error {e}')
+        logger.debug(f'SFTP fetcher with parsed uri {u}')
+        if not u.hostname:
+            logger.debug('SFTP fetcher uri missing hostname')
+            logger.warning(f'Malformed URI, cannot parse hostname in URL {self._uri}')
+            raise TrestleError(f'Cache request for invalid input URI: missing hostname {self._uri}')
+        if not u.path:
+            logger.debug('SFTP fetcher uri missing path')
+            logger.warning(f'Malformed URI, cannot parse path in URL {self._uri}')
+            raise TrestleError(f'Cache request for invalid input URI: missing file path {self._uri}')
+
+        # Validate the URL path to prevent path traversal attacks
+        PathSecurityValidator.validate_url_path_for_cache(u.path)
+
+        sftp_cached_dir = self._trestle_cache_path / u.hostname
+
+        # Skip any number of back- or forward slashes preceding the URL path
+        match = re.search('[^/\\\\]', u.path)
+        if match:
+            path_parent = pathlib.Path(u.path[match.span()[0] :]).parent
+        else:
+            path_parent = pathlib.Path('.')
+
+        sftp_cached_dir = sftp_cached_dir / path_parent
+        sftp_cached_dir.mkdir(parents=True, exist_ok=True)
+        self._cached_object_path = sftp_cached_dir / pathlib.Path(pathlib.Path(u.path).name)
+
+        # Validate that the resolved cache path stays within the cache directory (defense in depth)
+        PathSecurityValidator.validate_cache_path(self._cached_object_path, self._trestle_cache_path)
+
+===== trestle/core/remote/cache.py:401-456 =====
+    def _do_fetch(self) -> None:
+        """Fetch remote object and update the cache if appropriate and possible to do so.
+
+        Authentication relies on the user's private key being either active via ssh-agent or
+        supplied via environment variable SSH_KEY. In the latter case, it must not require a passphrase prompt.
+        """
+        # Re-validate URL before fetch to prevent DNS rebinding attacks
+        # This closes the TOCTOU window between init and actual request
+        self._url_validator.validate_url(self._uri)
+
+        u = parse.urlparse(self._uri)
+        client = paramiko.SSHClient()
+        # Must pick up host keys from the default known_hosts on this environment:
+        try:
+            client.load_system_host_keys()
+        except Exception as e:
+            raise TrestleError(f'Cache update failure for {self._uri}: {e}.')
+        # Use the supplied private key file if given, or look for keys in default path.
+        if 'SSH_KEY' in os.environ:
+            pkey = paramiko.RSAKey.from_private_key(StringIO(os.environ['SSH_KEY']))
+            look_for_keys = False
+        else:
+            pkey = None
+            look_for_keys = True
+
+        username = getpass.getuser() if not u.username else u.username
+        # u.hostname is guaranteed to be non-None due to earlier validation
+        hostname = u.hostname if u.hostname else 'localhost'
+        try:
+            client.connect(
+                hostname,
+                username=username,
+                password=u.password,
+                pkey=pkey,
+                look_for_keys=look_for_keys,
+                port=22 if not u.port else u.port,
+            )
+        except Exception as e:
+            raise TrestleError(f'Cache update failure to connect via SSH: {u.hostname}: {e}.')
+
+        try:
+            sftp_client = client.open_sftp()
+        except Exception as e:
+            raise TrestleError(f'Cache update failure to open sftp for {u.hostname}: {e}.')
+
+        localpath = self._cached_object_path
+        try:
+            sftp_client.get(remotepath=u.path[1:], localpath=(localpath.__str__()))
+        except Exception as e:
+            raise TrestleError(f'Error getting remote resource {self._uri} into cache {localpath}: {e}')
+
+
+# For passing variables:
+# Do https://gist.github.com/gbaman/b3137e18c739e0cf98539bf4ec4366ad#gistcomment-2747872
+# or https://gist.github.com/gbaman/b3137e18c739e0cf98539bf4ec4366ad#gistcomment-2752081
+# or https://gist.github.com/gbaman/b3137e18c739e0cf98539bf4ec4366ad#gistcomment-2865053
+
+===== trestle/core/remote/security.py:1-233 =====
+# -*- mode:python; coding:utf-8 -*-
+
+# Copyright (c) 2026 The OSCAL Compass Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Security validation utilities for remote fetching operations.
+
+This module provides security controls to prevent SSRF, path traversal,
+and arbitrary file access vulnerabilities.
+"""
+
+import ipaddress
+import logging
+import os
+import pathlib
+import socket
+from typing import Optional, Set
+from urllib import parse
+
+from trestle.common.err import TrestleError
+
+
+def get_block_private_ips_config() -> bool:
+    """Get the TRESTLE_BLOCK_PRIVATE_IPS configuration from environment.
+
+    Returns:
+        True if private IPs should be blocked, False otherwise (default).
+
+    The environment variable can be set to:
+    - 'true', '1', 'yes', 'on' (case-insensitive) to enable blocking
+    - Any other value or unset to disable blocking (allow private IPs)
+    """
+    env_value = os.environ.get('TRESTLE_BLOCK_PRIVATE_IPS', '').lower()
+    return env_value in ('true', '1', 'yes', 'on')
+
+
+logger = logging.getLogger(__name__)
+
+# Always blocked - zero legitimate use for OSCAL fetching
+# These ranges are blocked regardless of configuration
+ALWAYS_BLOCKED_NETWORKS = [
+    ipaddress.ip_network('127.0.0.0/8'),  # Loopback
+    ipaddress.ip_network('::1/128'),  # IPv6 loopback
+    ipaddress.ip_network('169.254.0.0/16'),  # Link-local (includes metadata endpoints)
+    ipaddress.ip_network('fe80::/10'),  # IPv6 link-local
+]
+
+# RFC 1918 private ranges - optionally blocked based on configuration
+# These are allowed by default to support private GitLab/internal OSCAL repositories
+PRIVATE_IP_NETWORKS = [
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('fc00::/7'),  # IPv6 unique local
+]
+
+# Cloud metadata endpoints that should be blocked
+# These are always blocked regardless of configuration
+METADATA_HOSTNAMES = {
+    '169.254.169.254',  # AWS, Azure, GCP
+    'metadata.google.internal',  # GCP
+    'metadata.azure.com',  # Azure (alternative)
+    '100.100.100.200',  # Alibaba Cloud
+}
+
+
+class URLSecurityValidator:
+    """Validates URLs to prevent SSRF attacks.
+
+    Implements two-tiered SSRF protection:
+    1. Always blocked: loopback, link-local, and cloud metadata endpoints
+    2. Optionally blocked: RFC 1918 private ranges (configurable via block_private_ips)
+    """
+
+    def __init__(self, block_private_ips: bool = False, allowed_domains: Optional[Set[str]] = None):
+        """Initialize URL security validator.
+
+        Args:
+            block_private_ips: If True, block RFC 1918 private IP ranges (default: False).
+                              Always-blocked ranges (loopback, link-local, metadata) are blocked regardless.
+            allowed_domains: Optional set of allowed domain names. If provided, only these domains are allowed.
+        """
+        self.block_private_ips = block_private_ips
+        self.allowed_domains = allowed_domains
+
+    def validate_url(self, url: str) -> None:
+        """Validate a URL for security issues.
+
+        This method resolves the hostname and validates all resolved IPs to prevent SSRF attacks.
+
+        To mitigate DNS rebinding attacks, this validation is called both at initialization and
+        immediately before each fetch operation, minimizing the TOCTOU window.
+
+        Args:
+            url: The URL to validate
+
+        Raises:
+            TrestleError: If the URL is deemed unsafe
+        """
+        parsed = self._parse_and_validate_url(url)
+        # hostname is guaranteed to be non-None by _parse_and_validate_url
+        hostname = parsed.hostname.lower()  # type: ignore
+
+        self._check_metadata_endpoints(hostname)
+        self._check_domain_allowlist(hostname)
+
+        ip_addresses = self._resolve_hostname(hostname)
+
+        for ip_str in ip_addresses:
+            ip_addr = self._parse_ip_address(ip_str, hostname)
+            self._check_blocked_networks(ip_addr, hostname)
+            self._check_private_networks(ip_addr, hostname)
+
+        self._check_suspicious_ports(parsed, url)
+
+    def _parse_and_validate_url(self, url: str) -> parse.ParseResult:
+        """Parse and validate basic URL structure."""
+        try:
+            parsed = parse.urlparse(url)
+        except Exception as e:
+            raise TrestleError(f'Invalid URL format: {url}') from e
+
+        if not parsed.scheme or not parsed.hostname:
+            raise TrestleError(f'URL must include scheme and hostname: {url}')
+
+        if parsed.scheme not in ['https', 'sftp']:
+            raise TrestleError(f'Only HTTPS or SFTP schemes are allowed for remote URLs, got: {parsed.scheme}')
+
+        return parsed
+
+    def _check_metadata_endpoints(self, hostname: str) -> None:
+        """Check if hostname is a blocked metadata endpoint."""
+        if hostname in METADATA_HOSTNAMES:
+            raise TrestleError(
+                f'Access to cloud metadata endpoints is not allowed: {hostname}. '
+                'This is a security restriction to prevent SSRF attacks.'
+            )
+
+    def _check_domain_allowlist(self, hostname: str) -> None:
+        """Check if hostname is in the allowed domains list."""
+        if self.allowed_domains is not None:
+            if hostname not in self.allowed_domains:
+                raise TrestleError(
+                    f'Domain {hostname} is not in the allowed domains list. '
+                    f'Allowed domains: {", ".join(sorted(self.allowed_domains))}'
+                )
+
+    def _resolve_hostname(self, hostname: str) -> list:
+        """Resolve hostname to IP addresses."""
+        try:
+            addr_info = socket.getaddrinfo(hostname, None)
+            ip_addresses = [str(info[4][0]) for info in addr_info]
+        except socket.gaierror as e:
+            raise TrestleError(f'Unable to resolve hostname {hostname}: {e}') from e
+
+        if not ip_addresses:
+            raise TrestleError(f'No IP addresses resolved for hostname {hostname}')
+
+        return ip_addresses
+
+    def _parse_ip_address(self, ip_str: str, hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        """Parse IP address string."""
+        try:
+            return ipaddress.ip_address(ip_str)
+        except ValueError as e:
+            raise TrestleError(f'Invalid IP address {ip_str} for hostname {hostname}: {e}') from e
+
+    def _check_blocked_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
+        """Check if IP is in always-blocked networks (Tier 1)."""
+        for network in ALWAYS_BLOCKED_NETWORKS:
+            if ip_addr in network:
+                raise TrestleError(
+                    f'Access to {network} addresses is blocked: {hostname} resolves to {ip_addr}. '
+                    f'This range includes loopback, link-local, and cloud metadata endpoints. '
+                    f'This is a security restriction to prevent SSRF attacks.'
+                )
+
+    def _check_private_networks(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
+        """Check if IP is in private networks (Tier 2)."""
+        if self.block_private_ips:
+            self._block_private_ip(ip_addr, hostname)
+        else:
+            self._warn_private_ip(ip_addr, hostname)
+
+    def _block_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
+        """Block access to private IP addresses when configured."""
+        for network in PRIVATE_IP_NETWORKS:
+            if ip_addr in network:
+                raise TrestleError(
+                    f'Access to private IP addresses is blocked: {hostname} resolves to {ip_addr} '
+                    f'which is in private network {network}. '
+                    f'This is blocked because TRESTLE_BLOCK_PRIVATE_IPS is enabled. '
+                    f'To allow access to private networks, unset this environment variable.'
+                )
+
+    def _warn_private_ip(self, ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, hostname: str) -> None:
+        """Log warning when accessing private IP addresses."""
+        for network in PRIVATE_IP_NETWORKS:
+            if ip_addr in network:
+                logger.warning(
+                    f'Accessing private IP address: {hostname} resolves to {ip_addr} in network {network}. '
+                    f'This is allowed by default to support private GitLab/internal OSCAL repositories. '
+                    f'To block private IPs, set TRESTLE_BLOCK_PRIVATE_IPS=true.'
+                )
+                break  # Only log once per IP
+
+    def _check_suspicious_ports(self, parsed: parse.ParseResult, url: str) -> None:
+        """Check for non-standard ports."""
+        if parsed.port is not None:
+            if (
+                parsed.scheme == 'https'
+                and parsed.port not in [443]
+                or parsed.scheme == 'sftp'
+                and parsed.port not in [22]
+            ):
+                logger.warning(
+                    f'Non-standard port {parsed.port} detected in URL {url}. This may indicate a security risk.'
+                )
+
+
+class PathSecurityValidator:
+    """Validator for ensuring file paths remain within allowed boundaries."""

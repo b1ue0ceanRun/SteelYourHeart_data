@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-m675-2p33-xv9g",
+  "summary": "The first patch replaced the strings.ToLower-based matching with a byte-level ASCII loop, but it kept a golang.org/x/text/search IgnoreCase fallback for paths that contain non-ASCII bytes. That fallback brings in two bypasses. The second patch removes the fallback and treats any non-ASCII byte as a non-match.",
+  "bypass_reasons": [
+    {
+      "check": "modules/caddyhttp/reverseproxy/fastcgi/fastcgi.go, Transport.splitPos: the non-ASCII fallback uses splitSearchNonASCII = search.New(language.Und, search.IgnoreCase), which folds Unicode lookalikes onto ASCII.",
+      "bypass": "Request a path whose extension is spelled with Unicode lookalikes that the search folds onto '.php', such as '﹒php', '．php', '.ｐhp', '.ⓟⓗⓟ' or '.𝗽𝗵𝗽'. Example: /poc-search-norm.%F0%9D%97%BD%F0%9D%97%B5%F0%9D%97%BD.anything-after-payload.php/trigger. IndexString reports a match end inside the lookalike sequence, so splitPos returns that offset. SCRIPT_FILENAME then points at an attacker-uploaded non-.php file, which the FastCGI/PHP-FPM upstream executes (RCE).",
+      "fixed_by": "The second patch, in fastcgi.go Transport.splitPos, removes the search/language imports, the splitSearchNonASCII variable and both IndexString fallback calls. Matching is now a strictly ASCII byte comparison, so non-ASCII code points can never be treated as '.', 'p' or 'h'."
+    },
+    {
+      "check": "modules/caddyhttp/reverseproxy/fastcgi/fastcgi.go, Transport.splitPos, inner 'for j' loop: when it hits a byte >= utf8.RuneSelf and the IndexString fallback returns -1, it breaks without setting match = false.",
+      "bypass": "Request a path where a non-ASCII byte comes right after an ASCII prefix that fits the split entry, for example /poc-match-unset.%C2%A1.txt/trigger, where '.' is followed by U+00A1. The inner loop matches '.', reaches 0xC2, gets no fallback match and breaks with match still true. splitPos then returns i+splitLen, so the non-PHP file 'poc-match-unset.¡.' becomes SCRIPT_FILENAME and is executed by the FastCGI upstream.",
+      "fixed_by": "The second patch, in fastcgi.go Transport.splitPos, changes the inner loop so that hitting c >= utf8.RuneSelf sets match = false before it breaks. It also bounds the outer loop to i <= pathLen-splitLen and skips split entries that are empty or longer than the path."
+    }
+  ]
+}

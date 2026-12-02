@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-c4hq-vq7x-9xjf",
+  "summary": "The first patch removes uploaded icon-set files only when they sit at the top level, are not hidden, and have exactly the lowercase extension \"php\". The second patch walks the extracted folder recursively and deletes anything whose extension is not on an allowlist of icon-font and stylesheet types. That closes the extension, subdirectory and hidden-file bypasses below. One limit remains: it still skips files that have no extension at all.",
+  "bypass_reasons": [
+    {
+      "check": "classes/class-fl-builder-admin-settings.php, FLBuilderAdminSettings::save_enabled_icons(): after unzipping, files are removed only if pathinfo() returns an extension exactly equal to 'php' (a case-sensitive blocklist of one entry).",
+      "bypass": "An Administrator uploads an icon-set ZIP that contains server-executable scripts with other extensions or casings, such as shell.phtml, shell.php5, shell.php7, shell.phar, shell.pht or shell.PHP. None of these equal 'php', so they are kept in the web-accessible icon-set folder under uploads. On commonly configured servers that run these extensions as PHP, requesting the file gives remote code execution.",
+      "fixed_by": "The second patch, in the same function, swaps the blocklist for an allowlist: $good = ['json','css','scss','eot','svg','ttf','woff','woff2']. Any file whose extension is not in that list is deleted, so phtml, php5, phar, PHP and similar are all removed."
+    },
+    {
+      "check": "classes/class-fl-builder-admin-settings.php, FLBuilderAdminSettings::save_enabled_icons(): the cleanup uses glob(trailingslashit($new_path) . '*'), which lists only the top-level entries of the extracted folder and does not go into subdirectories.",
+      "bypass": "An Administrator puts the PHP payload in a subfolder of the ZIP, for example fonts/shell.php. glob() returns the fonts directory but never checks the files inside it, so shell.php stays under uploads and can be requested directly to execute code.",
+      "fixed_by": "The second patch replaces glob() with new RecursiveIteratorIterator(new RecursiveDirectoryIterator($new_path)), so every file at every depth is checked against the extension allowlist and deleted if it is not allowed."
+    },
+    {
+      "check": "classes/class-fl-builder-admin-settings.php, FLBuilderAdminSettings::save_enabled_icons(): glob('*') does not match dotfiles, so hidden files in the extracted set are never checked.",
+      "bypass": "An Administrator includes a hidden .htaccess file in the ZIP, for example one with AddType/AddHandler rules that make Apache run a harmless-looking extension (such as .css or .svg in that folder) as PHP. The .htaccess is never listed or deleted, so the payload file executes when requested.",
+      "fixed_by": "RecursiveDirectoryIterator in the second patch also lists dotfiles. pathinfo('.htaccess', PATHINFO_EXTENSION) returns 'htaccess', which is not in the allowlist, so the file is deleted."
+    }
+  ]
+}

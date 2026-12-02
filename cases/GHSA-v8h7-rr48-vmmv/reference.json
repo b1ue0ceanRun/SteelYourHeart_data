@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-v8h7-rr48-vmmv",
+  "summary": "The first patch checks the request-line tokens only in the DefaultHttpRequest constructor. The public mutators setUri and setMethod still assign values without checking them, so a request built with safe values can be changed afterwards. HttpRequestEncoder and RtspEncoder then write the changed value into the start line as-is. The second patch stores the validateRequestLine flag and runs the check again in both setters. The setMethod gap is not mentioned in the bypass report. I inferred it from the first patch's validateRequestLineTokens and the second patch's change to setMethod.",
+  "bypass_reasons": [
+    {
+      "check": "codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java, setUri(String). DefaultFullHttpRequest.setUri also uses this method. It only does checkNotNull and does not call HttpUtil.validateRequestLineTokens, which the first patch added only to the constructor.",
+      "bypass": "Build a DefaultHttpRequest or DefaultFullHttpRequest with a safe URI such as \"/safe\", then call setUri with a URI containing CR, LF or SP. For example: \"/s1 HTTP/1.1\\r\\n\\r\\nPOST /s2 HTTP/1.1\\r\\ncontent-length: 11\\r\\n\\r\\nHello WorldGET /s1\". HttpRequestEncoder or RtspEncoder writes request.uri() into the start line as-is. The peer then reads extra requests, which allows HTTP request smuggling or desync and RTSP request injection.",
+      "fixed_by": "The second patch changes DefaultHttpRequest.setUri. The constructor now saves the validateRequestLine flag in a final field. setUri then calls HttpUtil.validateRequestLineTokens(method, uri) before assigning, so the URI is rejected if it contains CR, LF or SP. DefaultFullHttpRequest uses the parent's setUri, so it is covered as well."
+    },
+    {
+      "check": "codec-http/src/main/java/io/netty/handler/codec/http/DefaultHttpRequest.java, setMethod(HttpMethod). It only does checkNotNull and does not run the method-name check that the constructor does through validateRequestLineTokens.",
+      "bypass": "Build a request with a valid method, then call setMethod with an HttpMethod subclass whose asciiName() contains CR, LF or SP. validateRequestLineTokens checks the method name only for subclasses, because subclasses can get around HttpMethod's own validation. Without that check, HttpRequestEncoder or RtspEncoder writes the method name into the start line as-is, which allows the same start-line injection or smuggling.",
+      "fixed_by": "The second patch changes DefaultHttpRequest.setMethod. When validateRequestLine is true, it calls HttpUtil.validateRequestLineTokens(method, uri) before assigning the new method, so method names that break the start line are rejected."
+    }
+  ]
+}

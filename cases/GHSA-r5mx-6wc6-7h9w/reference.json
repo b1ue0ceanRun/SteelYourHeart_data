@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-r5mx-6wc6-7h9w",
+  "summary": "The first patch only blocked '__proto__' when it was the first path segment. The second patch blocks '__proto__', 'constructor' and 'prototype' at any position, in both set() and transform().",
+  "bypass_reasons": [
+    {
+      "check": "dottie.js, Dottie.set: the guard `if (pieces[0] === '__proto__') return;` looks only at the first path segment.",
+      "bypass": "A path with '__proto__' after the first segment gets past the guard, for example dottie.set(obj, 'session.__proto__.isAdmin', true). pieces[0] is 'session'. In the traversal loop, hasOwnProp.call(current, '__proto__') is false, so the code runs `current['__proto__'] = {}`. That calls the __proto__ setter and replaces obj.session's prototype. The loop then follows current['__proto__'] and writes isAdmin onto the new prototype. The result is an inherited property, obj.session.isAdmin === true, that hasOwnProperty and Object.keys do not show. The overwritten prototype also loses Object.prototype's methods.",
+      "fixed_by": "dottie.js, Dottie.set: the pieces[0] check is replaced by `pieces.some(p => DANGEROUS_KEYS.indexOf(p) !== -1)` with DANGEROUS_KEYS = ['__proto__','constructor','prototype']. set() now returns without writing anything if any segment is a dangerous key."
+    },
+    {
+      "check": "dottie.js, Dottie.transform: the guard `if (pieces[0] === '__proto__') break;` looks only at the first segment of a delimited key.",
+      "bypass": "A flat input key with '__proto__' after the first segment gets past the guard, for example { 'user.__proto__.role': 'admin' }. Because !current.hasOwnProperty('__proto__') is true, the loop runs `current['__proto__'] = {}`, which replaces the prototype of transformed.user. It then steps into that prototype and assigns role = 'admin'. result.user.role then returns 'admin' as an inherited property.",
+      "fixed_by": "dottie.js, Dottie.transform: the pieces[0] check is replaced by a check of every segment, `pieces.some(...)`, against ['__proto__','constructor','prototype']. If any segment matches, the loop breaks before any assignment."
+    }
+  ]
+}

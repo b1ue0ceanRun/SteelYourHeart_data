@@ -1,0 +1,869 @@
+Determine whether the following code contains an exploitable authentication bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== java/org/apache/coyote/AbstractProcessor.java:275-322 =====
+    protected void parseHost(MessageBytes valueMB) {
+        if (valueMB == null || valueMB.isNull()) {
+            populateHost();
+            populatePort();
+            return;
+        } else if (valueMB.getLength() == 0) {
+            // Empty Host header so set sever name to empty string
+            request.serverName().setString("");
+            populatePort();
+            return;
+        }
+
+        ByteChunk valueBC = valueMB.getByteChunk();
+        byte[] valueB = valueBC.getBytes();
+        int valueL = valueBC.getLength();
+        int valueS = valueBC.getStart();
+        if (hostNameC.length < valueL) {
+            hostNameC = new char[valueL];
+        }
+
+        try {
+            // Validates the host name
+            int colonPos = Host.parse(valueMB);
+
+            // Extract the port information first, if any
+            if (colonPos != -1) {
+                int port = 0;
+                for (int i = colonPos + 1; i < valueL; i++) {
+                    char c = (char) valueB[i + valueS];
+                    if (c < '0' || c > '9') {
+                        response.setStatus(400);
+                        setErrorState(ErrorState.CLOSE_CLEAN, null);
+                        return;
+                    }
+                    port = port * 10 + c - '0';
+                }
+                request.setServerPort(port);
+
+                // Only need to copy the host name up to the :
+                valueL = colonPos;
+            }
+
+            // Extract the host name
+            for (int i = 0; i < valueL; i++) {
+                hostNameC[i] = (char) valueB[i + valueS];
+            }
+            request.serverName().setChars(hostNameC, 0, valueL);
+
+
+===== java/org/apache/coyote/AbstractProtocol.java:485-499 =====
+    /*
+     * Primarily for debugging and testing. Could be exposed via JMX if considered useful.
+     */
+    public int getWaitingProcessorCount() {
+        return waitingProcessors.size();
+    }
+
+
+    public boolean checkSni(String sniHostName, String protocolHostName) {
+        return getEndpoint().checkSni(sniHostName, protocolHostName);
+    }
+
+    // ----------------------------------------------- Accessors for sub-classes
+
+    protected AbstractEndpoint<S,?> getEndpoint() {
+
+===== java/org/apache/coyote/http11/Http11Processor.java:630-802 =====
+    /**
+     * After reading the request headers, we have to set up the request filters.
+     */
+    @SuppressWarnings("deprecation")
+    private void prepareRequest() throws IOException {
+
+        if (protocol.isSSLEnabled()) {
+            request.scheme().setString("https");
+        }
+
+        MimeHeaders headers = request.getMimeHeaders();
+
+        // Check connection header
+        MessageBytes connectionValueMB = headers.getValue(Constants.CONNECTION);
+        if (connectionValueMB != null && !connectionValueMB.isNull()) {
+            Set<String> tokens = new HashSet<>();
+            TokenList.parseTokenList(headers.values(Constants.CONNECTION), tokens);
+            if (tokens.contains(Constants.CLOSE)) {
+                keepAlive = false;
+            } else if (tokens.contains(Constants.KEEP_ALIVE_HEADER_VALUE_TOKEN)) {
+                keepAlive = true;
+            }
+        }
+
+        if (http11) {
+            prepareExpectation(headers);
+        }
+
+        // Check user-agent header
+        Pattern restrictedUserAgents = protocol.getRestrictedUserAgentsPattern();
+        if (restrictedUserAgents != null && (http11 || keepAlive)) {
+            MessageBytes userAgentValueMB = headers.getValue("user-agent");
+            // Check in the restricted list, and adjust the http11
+            // and keepAlive flags accordingly
+            if (userAgentValueMB != null && !userAgentValueMB.isNull()) {
+                String userAgentValue = userAgentValueMB.toString();
+                if (restrictedUserAgents.matcher(userAgentValue).matches()) {
+                    http11 = false;
+                    keepAlive = false;
+                }
+            }
+        }
+
+
+        // Check host header
+        MessageBytes hostValueMB = null;
+        try {
+            hostValueMB = headers.getUniqueValue("host");
+        } catch (IllegalArgumentException iae) {
+            // Multiple Host headers are not permitted
+            badRequest("http11processor.request.multipleHosts");
+        }
+        if (http11 && hostValueMB == null) {
+            badRequest("http11processor.request.noHostHeader");
+        }
+
+        // Check for an absolute-URI less the query string which has already
+        // been removed during the parsing of the request line
+        ByteChunk uriBC = request.requestURI().getByteChunk();
+        byte[] uriB = uriBC.getBytes();
+        if (uriBC.startsWithIgnoreCase("http", 0)) {
+            int pos = 4;
+            // Check for https
+            if (uriBC.startsWithIgnoreCase("s", pos)) {
+                pos++;
+            }
+            // Next 3 characters must be "://"
+            if (uriBC.startsWith("://", pos)) {
+                pos += 3;
+                int uriBCStart = uriBC.getStart();
+
+                // '/' does not appear in the authority so use the first
+                // instance to split the authority and the path segments
+                int slashPos = uriBC.indexOf('/', pos);
+                // '@' in the authority delimits the userinfo
+                int atPos = uriBC.indexOf('@', pos);
+                if (slashPos > -1 && atPos > slashPos) {
+                    // First '@' is in the path segments so no userinfo
+                    atPos = -1;
+                }
+
+                if (slashPos == -1) {
+                    slashPos = uriBC.getLength();
+                    // Set URI as "/". Use 6 as it will always be a '/'.
+                    // 01234567
+                    // http://
+                    // https://
+                    request.requestURI().setBytes(uriB, uriBCStart + 6, 1);
+                } else {
+                    request.requestURI().setBytes(uriB, uriBCStart + slashPos, uriBC.getLength() - slashPos);
+                }
+
+                // Skip any user info
+                if (atPos != -1) {
+                    // Validate the userinfo
+                    for (; pos < atPos; pos++) {
+                        byte c = uriB[uriBCStart + pos];
+                        if (!HttpParser.isUserInfo(c)) {
+                            // Strictly there needs to be a check for valid %nn
+                            // encoding here but skip it since it will never be
+                            // decoded because the userinfo is ignored
+                            badRequest("http11processor.request.invalidUserInfo");
+                            break;
+                        }
+                    }
+                    // Skip the '@'
+                    pos = atPos + 1;
+                }
+
+                if (http11) {
+                    // Missing host header is illegal but handled above
+                    if (hostValueMB != null) {
+                        // Any host in the request line must be consistent with
+                        // the Host header
+                        if (!hostValueMB.getByteChunk().equalsIgnoreCase(uriB, uriBCStart + pos, slashPos - pos)) {
+                            if (protocol.getAllowHostHeaderMismatch()) {
+                                // The requirements of RFC 2616 are being
+                                // applied. If the host header and the request
+                                // line do not agree, the request line takes
+                                // precedence
+                                hostValueMB = headers.setValue("host");
+                                hostValueMB.setBytes(uriB, uriBCStart + pos, slashPos - pos);
+                            } else {
+                                // The requirements of RFC 7230 are being
+                                // applied. If the host header and the request
+                                // line do not agree, trigger a 400 response.
+                                badRequest("http11processor.request.inconsistentHosts");
+                            }
+                        }
+                    }
+                } else {
+                    // Not HTTP/1.1 - no Host header so generate one since
+                    // Tomcat internals assume it is set
+                    try {
+                        hostValueMB = headers.setValue("host");
+                        hostValueMB.setBytes(uriB, uriBCStart + pos, slashPos - pos);
+                    } catch (IllegalStateException ignore) {
+                        // Edge case
+                        // If the request has too many headers it won't be
+                        // possible to create the host header. Ignore this as
+                        // processing won't reach the point where the Tomcat
+                        // internals expect there to be a host header.
+                    }
+                }
+            } else {
+                badRequest("http11processor.request.invalidScheme");
+            }
+        }
+
+        // Validate the characters in the URI. %nn decoding will be checked at
+        // the point of decoding.
+        for (int i = uriBC.getStart(); i < uriBC.getEnd(); i++) {
+            if (!httpParser.isAbsolutePathRelaxed(uriB[i])) {
+                badRequest("http11processor.request.invalidUri");
+                break;
+            }
+        }
+
+        // Input filter setup
+        prepareInputFilters(headers);
+
+        // Validate host name and extract port if present
+        parseHost(hostValueMB);
+
+        // Match host name with SNI if required
+        if (!protocol.checkSni(socketWrapper.getSniHostName(), request.serverName().toString())) {
+            badRequest("http11processor.request.sni");
+        }
+
+        if (!getErrorState().isIoAllowed()) {
+            getAdapter().log(request, response, 0);
+        }
+    }
+
+===== java/org/apache/coyote/http2/Http2UpgradeHandler.java:1931-1940 =====
+    }
+
+
+    String getSniHostName() {
+        return socketWrapper.getSniHostName();
+    }
+
+    protected class PingManager {
+
+        protected boolean initiateDisabled = false;
+
+===== java/org/apache/coyote/http2/Stream.java:497-519 =====
+    private void parseAuthority(String value, boolean host) throws HpackException {
+        int i;
+        try {
+            i = Host.parse(value);
+        } catch (IllegalArgumentException iae) {
+            // Host value invalid
+            throw new HpackException(sm.getString("stream.header.invalid", getConnectionId(), getIdAsString(),
+                    host ? "host" : ":authority", value));
+        }
+        if (i > -1) {
+            coyoteRequest.serverName().setString(value.substring(0, i));
+            coyoteRequest.setServerPort(Integer.parseInt(value.substring(i + 1)));
+        } else {
+            coyoteRequest.serverName().setString(value);
+        }
+        // Match host name with SNI if required
+        if (!handler.getProtocol().getHttp11Protocol().checkSni(handler.getSniHostName(), coyoteRequest.serverName().getString())) {
+            throw new HpackException(sm.getString("stream.host.sni", getConnectionId(), getIdAsString(), value,
+                    handler.getSniHostName()));
+        }
+    }
+
+
+
+===== java/org/apache/tomcat/util/http/parser/Host.java:42-80 =====
+    public static int parse(MessageBytes mb) {
+        return parse(new MessageBytesReader(mb));
+    }
+
+
+    /**
+     * Parse the given input as an HTTP Host header value.
+     *
+     * @param string The host header value
+     *
+     * @return The position of ':' that separates the host from the port or -1 if it is not present
+     *
+     * @throws IllegalArgumentException If the host header value is not specification compliant
+     */
+    public static int parse(String string) {
+        return parse(new StringReader(string));
+    }
+
+
+    private static int parse(Reader reader) {
+        try {
+            reader.mark(1);
+            int first = reader.read();
+            reader.reset();
+            if (HttpParser.isAlpha(first)) {
+                return HttpParser.readHostDomainName(reader);
+            } else if (HttpParser.isNumeric(first)) {
+                return HttpParser.readHostIPv4(reader, false);
+            } else if ('[' == first) {
+                return HttpParser.readHostIPv6(reader);
+            } else {
+                // Invalid
+                throw new IllegalArgumentException();
+            }
+        } catch (IOException ioe) {
+            // Should never happen
+            throw new IllegalArgumentException(ioe);
+        }
+    }
+
+===== java/org/apache/tomcat/util/http/parser/HttpParser.java:84-90 =====
+            if (i >= '0' && i <= '9') {
+                IS_NUMERIC[i] = true;
+            }
+
+            if (i >= 'a' && i <= 'z' || i >= 'A' && i <= 'Z') {
+                IS_ALPHA[i] = true;
+            }
+
+===== java/org/apache/tomcat/util/http/parser/HttpParser.java:294-302 =====
+    public static boolean isAlpha(int c) {
+        // Fast for valid alpha characters, slower for some incorrect
+        // ones
+        try {
+            return IS_ALPHA[c];
+        } catch (ArrayIndexOutOfBoundsException ex) {
+            return false;
+        }
+    }
+
+===== java/org/apache/tomcat/util/http/parser/HttpParser.java:926-941 =====
+    static int readHostDomainName(Reader reader) throws IOException {
+        DomainParseState state = DomainParseState.NEW;
+        int pos = 0;
+
+        while (state.mayContinue()) {
+            state = state.next(reader.read());
+            pos++;
+        }
+
+        if (DomainParseState.COLON == state) {
+            // State identifies the state of the previous character
+            return validatePort(reader, pos - 1);
+        } else {
+            return -1;
+        }
+    }
+
+===== java/org/apache/tomcat/util/http/parser/HttpParser.java:986-1048 =====
+    private enum DomainParseState {
+        NEW(true, false, false, false, "http.invalidCharacterDomain.atStart"),
+        ALPHA(true, true, true, true, "http.invalidCharacterDomain.afterLetter"),
+        NUMERIC(true, true, true, true, "http.invalidCharacterDomain.afterNumber"),
+        PERIOD(true, false, false, true, "http.invalidCharacterDomain.afterPeriod"),
+        HYPHEN(true, true, false, false, "http.invalidCharacterDomain.afterHyphen"),
+        COLON(false, false, false, false, "http.invalidCharacterDomain.afterColon"),
+        END(false, false, false, false, "http.invalidCharacterDomain.atEnd");
+
+        private final boolean mayContinue;
+        private final boolean allowsHyphen;
+        private final boolean allowsPeriod;
+        private final boolean allowsEnd;
+        private final String errorMsg;
+
+        DomainParseState(boolean mayContinue, boolean allowsHyphen, boolean allowsPeriod, boolean allowsEnd,
+                String errorMsg) {
+            this.mayContinue = mayContinue;
+            this.allowsHyphen = allowsHyphen;
+            this.allowsPeriod = allowsPeriod;
+            this.allowsEnd = allowsEnd;
+            this.errorMsg = errorMsg;
+        }
+
+        public boolean mayContinue() {
+            return mayContinue;
+        }
+
+        public DomainParseState next(int c) {
+            if (c == -1) {
+                if (allowsEnd) {
+                    return END;
+                } else {
+                    throw new IllegalArgumentException(sm.getString("http.invalidSegmentEndState", this.name()));
+                }
+            } else if (isAlpha(c)) {
+                return ALPHA;
+            } else if (isNumeric(c)) {
+                return NUMERIC;
+            } else if (c == '.') {
+                if (allowsPeriod) {
+                    return PERIOD;
+                } else {
+                    throw new IllegalArgumentException(sm.getString(errorMsg, Character.toString((char) c)));
+                }
+            } else if (c == ':') {
+                if (allowsEnd) {
+                    return COLON;
+                } else {
+                    throw new IllegalArgumentException(sm.getString(errorMsg, Character.toString((char) c)));
+                }
+            } else if (c == '-') {
+                if (allowsHyphen) {
+                    return HYPHEN;
+                } else {
+                    throw new IllegalArgumentException(sm.getString(errorMsg, Character.toString((char) c)));
+                }
+            } else {
+                throw new IllegalArgumentException(
+                        sm.getString("http.illegalCharacterDomain", Character.toString((char) c)));
+            }
+        }
+    }
+
+===== java/org/apache/tomcat/util/net/AbstractEndpoint.java:224-320 =====
+    /**
+     * Get a set with the current open connections.
+     *
+     * @return A set with the open socket wrappers
+     */
+    public Set<SocketWrapperBase<S>> getConnections() {
+        return new HashSet<>(connections.values());
+    }
+
+    // ----------------------------------------------------------------- Properties
+
+    private boolean strictSni = true;
+
+    public boolean getStrictSni() {
+        return strictSni;
+    }
+
+    public void setStrictSni(boolean strictSni) {
+        this.strictSni = strictSni;
+    }
+
+
+    private String defaultSSLHostConfigName = SSLHostConfig.DEFAULT_SSL_HOST_NAME;
+
+    /**
+     * @return The host name for the default SSL configuration for this endpoint - always in lower case.
+     */
+    public String getDefaultSSLHostConfigName() {
+        return defaultSSLHostConfigName;
+    }
+
+    public void setDefaultSSLHostConfigName(String defaultSSLHostConfigName) {
+        this.defaultSSLHostConfigName = defaultSSLHostConfigName.toLowerCase(Locale.ENGLISH);
+    }
+
+
+    protected ConcurrentMap<String,SSLHostConfig> sslHostConfigs = new ConcurrentHashMap<>();
+
+    /**
+     * Add the given SSL Host configuration.
+     *
+     * @param sslHostConfig The configuration to add
+     *
+     * @throws IllegalArgumentException If the host name is not valid or if a configuration has already been provided
+     *                                      for that host
+     */
+    public void addSslHostConfig(SSLHostConfig sslHostConfig) throws IllegalArgumentException {
+        addSslHostConfig(sslHostConfig, false);
+    }
+
+    /**
+     * Add the given SSL Host configuration, optionally replacing the existing configuration for the given host.
+     *
+     * @param sslHostConfig The configuration to add
+     * @param replace       If {@code true} replacement of an existing configuration is permitted, otherwise any such
+     *                          attempted replacement will trigger an exception
+     *
+     * @throws IllegalArgumentException If the host name is not valid or if a configuration has already been provided
+     *                                      for that host and replacement is not allowed
+     */
+    public void addSslHostConfig(SSLHostConfig sslHostConfig, boolean replace) throws IllegalArgumentException {
+        String key = sslHostConfig.getHostName();
+        if (key == null || key.isEmpty()) {
+            throw new IllegalArgumentException(sm.getString("endpoint.noSslHostName"));
+        }
+        if (bindState != BindState.UNBOUND && bindState != BindState.SOCKET_CLOSED_ON_STOP && isSSLEnabled()) {
+            try {
+                createSSLContext(sslHostConfig);
+            } catch (IllegalArgumentException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalArgumentException(e);
+            }
+        }
+        if (replace) {
+            SSLHostConfig previous = sslHostConfigs.put(key, sslHostConfig);
+            if (key.equals(getDefaultSSLHostConfigName())) {
+                setDefaultSslHostConfig(sslHostConfig);
+            }
+            if (previous != null) {
+                unregisterJmx(sslHostConfig);
+            }
+            registerJmx(sslHostConfig);
+
+            // Do not release any SSLContexts associated with a replaced
+            // SSLHostConfig. They may still be in used by existing connections
+            // and releasing them would break the connection at best. Let GC
+            // handle the cleanup.
+        } else {
+            SSLHostConfig duplicate = sslHostConfigs.putIfAbsent(key, sslHostConfig);
+            if (duplicate != null) {
+                releaseSSLContext(sslHostConfig);
+                throw new IllegalArgumentException(sm.getString("endpoint.duplicateSslHostName", key));
+            }
+            registerJmx(sslHostConfig);
+        }
+    }
+
+===== java/org/apache/tomcat/util/net/AbstractEndpoint.java:499-558 =====
+    /**
+     * Look up the SSLHostConfig for the given host name. Lookup order is:
+     * <ol>
+     * <li>exact match</li>
+     * <li>wild card match</li>
+     * <li>default SSLHostConfig</li>
+     * </ol>
+     *
+     * @param sniHostName Host name - must be in lower case
+     *
+     * @return The SSLHostConfig for the given host name.
+     */
+    protected SSLHostConfig getSSLHostConfig(String sniHostName) {
+        SSLHostConfig result = null;
+
+        if (sniHostName != null) {
+            // First choice - direct match
+            result = sslHostConfigs.get(sniHostName);
+            if (result != null) {
+                return result;
+            }
+            // Second choice, wildcard match
+            int indexOfDot = sniHostName.indexOf('.');
+            if (indexOfDot > -1) {
+                result = sslHostConfigs.get("*" + sniHostName.substring(indexOfDot));
+            }
+        }
+
+        // Fall-back. Use the default
+        if (result == null) {
+            result = sslHostConfigs.get(getDefaultSSLHostConfigName());
+        }
+        if (result == null) {
+            // Should never happen.
+            throw new IllegalStateException();
+        }
+        return result;
+    }
+
+
+    /**
+     * Check if two host names share the same SSLHostConfig.
+     *
+     * @param sniHostName the host name from SNI, null if SNI is not in use
+     * @param protocolHostName the host name from the protocol
+     * @return true if SNI is not checked, if the SNI host name matches the protocol host name,
+     *    if both host names use the same SSLHostConfig configuration, if there is no SNI and the
+     *    protocol host name uses the default SSLHostConfig configuration, and false otherwise
+     */
+    public boolean checkSni(String sniHostName, String protocolHostName) {
+        return (!strictSni || !isSSLEnabled()
+                || (sniHostName != null && sniHostName.equalsIgnoreCase(protocolHostName))
+                || getSSLHostConfig(sniHostName) == getSSLHostConfig(protocolHostName));
+    }
+
+
+    /**
+     * Has the user requested that send file be used where possible?
+     */
+    private boolean useSendfile = true;
+
+===== java/org/apache/tomcat/util/net/SSLHostConfig.java:58-58 =====
+    protected static final String DEFAULT_SSL_HOST_NAME = "_default_";
+
+===== java/org/apache/tomcat/util/net/SSLHostConfig.java:75-75 =====
+    private String hostName = DEFAULT_SSL_HOST_NAME;
+
+===== java/org/apache/tomcat/util/net/SSLHostConfig.java:488-499 =====
+    public void setHostName(String hostName) {
+        this.hostName = hostName.toLowerCase(Locale.ENGLISH);
+    }
+
+
+    /**
+     * @return The host name associated with this SSL configuration - always in lower case.
+     */
+    public String getHostName() {
+        return hostName;
+    }
+
+
+===== java/org/apache/tomcat/util/net/SecureNioChannel.java:244-363 =====
+    /*
+     * Peeks at the initial network bytes to determine if the SNI extension is present and, if it is, what host name has
+     * been requested. Based on the provided host name, configure the SSLEngine for this connection.
+     *
+     * @return 0 if SNI processing is complete, -1 if an error (other than an IOException) occurred, otherwise it
+     * returns a SelectionKey interestOps value
+     *
+     * @throws IOException If an I/O error occurs during the SNI processing
+     */
+    private int processSNI() throws IOException {
+        // Read some data into the network input buffer so we can peek at it.
+        int bytesRead = sc.read(netInBuffer);
+        if (bytesRead == -1) {
+            // Reached end of stream before SNI could be processed.
+            return -1;
+        }
+        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(netInBuffer);
+
+        while (extractor.getResult() == ExtractorResult.UNDERFLOW &&
+                netInBuffer.capacity() < endpoint.getSniParseLimit()) {
+            // extractor needed more data to process but netInBuffer was full so
+            // expand the buffer and read some more data.
+            int newLimit = Math.min(netInBuffer.capacity() * 2, endpoint.getSniParseLimit());
+            log.info(sm.getString("channel.nio.ssl.expandNetInBuffer", Integer.toString(newLimit)));
+
+            netInBuffer = ByteBufferUtils.expand(netInBuffer, newLimit);
+            if (sc.read(netInBuffer) < 0) {
+                return -1;
+            }
+            extractor = new TLSClientHelloExtractor(netInBuffer);
+        }
+
+        String hostName = null;
+        List<Cipher> clientRequestedCiphers = null;
+        List<String> clientRequestedApplicationProtocols = null;
+        List<Group> clientSupportedGroups = null;
+        List<SignatureScheme> clientSignatureSchemes = null;
+        switch (extractor.getResult()) {
+            case COMPLETE:
+                hostName = extractor.getSNIValue();
+                socketWrapper.setSniHostName(hostName);
+                clientRequestedApplicationProtocols = extractor.getClientRequestedApplicationProtocols();
+                //$FALL-THROUGH$ to set the client requested ciphers
+            case NOT_PRESENT:
+                clientRequestedCiphers = extractor.getClientRequestedCiphers();
+                clientSupportedGroups = extractor.getClientSupportedGroups();
+                clientSignatureSchemes = extractor.getClientSignatureSchemes();
+                break;
+            case NEED_READ:
+                return SelectionKey.OP_READ;
+            case UNDERFLOW:
+                // Unable to buffer enough data to read SNI extension data
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("channel.nio.ssl.sniDefault"));
+                }
+                hostName = endpoint.getDefaultSSLHostConfigName();
+                clientRequestedCiphers = Collections.emptyList();
+                break;
+            case NON_SECURE:
+                netOutBuffer.clear();
+                netOutBuffer.put(TLSClientHelloExtractor.USE_TLS_RESPONSE);
+                netOutBuffer.flip();
+                flushOutbound();
+                throw new IOException(sm.getString("channel.nio.ssl.foundHttp"));
+        }
+
+        if (log.isTraceEnabled()) {
+            log.trace(sm.getString("channel.nio.ssl.sniHostName", sc, hostName));
+        }
+
+        try {
+            AbstractJsseEndpoint.clientRequestedProtocolsThreadLocal.set(extractor.getClientRequestedProtocols());
+            AbstractJsseEndpoint.clientSupportedGroupsThreadLocal.set(clientSupportedGroups);
+            AbstractJsseEndpoint.clientSignatureSchemesThreadLocal.set(clientSignatureSchemes);
+            sslEngine = endpoint.createSSLEngine(hostName, clientRequestedCiphers, clientRequestedApplicationProtocols);
+        } finally {
+            AbstractJsseEndpoint.clientRequestedProtocolsThreadLocal.set(null);
+            AbstractJsseEndpoint.clientSupportedGroupsThreadLocal.set(null);
+            AbstractJsseEndpoint.clientSignatureSchemesThreadLocal.set(null);
+        }
+
+        // Populate additional TLS attributes obtained from the handshake that
+        // aren't available from the session
+        additionalTlsAttributes.put(SSLSupport.REQUESTED_PROTOCOL_VERSIONS_KEY,
+                extractor.getClientRequestedProtocols());
+        additionalTlsAttributes.put(SSLSupport.REQUESTED_CIPHERS_KEY, extractor.getClientRequestedCipherNames());
+
+        // Ensure the application buffers (which have to be created earlier) are
+        // big enough.
+        getBufHandler().expand(sslEngine.getSession().getApplicationBufferSize());
+        if (netOutBuffer.capacity() < sslEngine.getSession().getApplicationBufferSize()) {
+            // Info for now as we may need to increase DEFAULT_NET_BUFFER_SIZE
+            log.info(sm.getString("channel.nio.ssl.expandNetOutBuffer",
+                    Integer.toString(sslEngine.getSession().getApplicationBufferSize())));
+        }
+        netInBuffer = ByteBufferUtils.expand(netInBuffer, sslEngine.getSession().getPacketBufferSize());
+        netOutBuffer = ByteBufferUtils.expand(netOutBuffer, sslEngine.getSession().getPacketBufferSize());
+
+        // Set limit and position to expected values
+        netOutBuffer.position(0);
+        netOutBuffer.limit(0);
+
+        // Initiate handshake
+        sslEngine.beginHandshake();
+        handshakeStatus = sslEngine.getHandshakeStatus();
+
+        return 0;
+    }
+
+
+    /**
+     * Force a blocking handshake to take place for this key. This requires that both network and application buffers
+     * have been emptied out prior to this call taking place, or a IOException will be thrown.
+     *
+     * @param timeout - timeout in milliseconds for each socket operation
+     *
+     * @throws IOException            - if an IO exception occurs or if application or network buffers contain data
+     * @throws SocketTimeoutException - if a socket operation timed out
+     */
+    @SuppressWarnings("null") // key cannot be null
+
+===== java/org/apache/tomcat/util/net/SocketWrapperBase.java:1-115 =====
+/*
+ *  Licensed to the Apache Software Foundation (ASF) under one or more
+ *  contributor license agreements.  See the NOTICE file distributed with
+ *  this work for additional information regarding copyright ownership.
+ *  The ASF licenses this file to You under the Apache License, Version 2.0
+ *  (the "License"); you may not use this file except in compliance with
+ *  the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+package org.apache.tomcat.util.net;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.channels.CompletionHandler;
+import java.nio.channels.InterruptedByTimeoutException;
+import java.nio.channels.ReadPendingException;
+import java.nio.channels.WritePendingException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+
+import org.apache.juli.logging.Log;
+import org.apache.juli.logging.LogFactory;
+import org.apache.tomcat.util.ExceptionUtils;
+import org.apache.tomcat.util.res.StringManager;
+
+public abstract class SocketWrapperBase<E> {
+
+    private static final Log log = LogFactory.getLog(SocketWrapperBase.class);
+
+    protected static final StringManager sm = StringManager.getManager(SocketWrapperBase.class);
+
+    private E socket;
+    private final AbstractEndpoint<E,?> endpoint;
+    private final Lock lock = new ReentrantLock();
+
+    protected final AtomicBoolean closed = new AtomicBoolean(false);
+
+    // Volatile because I/O and setting the timeout values occurs on a different
+    // thread to the thread checking the timeout.
+    private volatile long readTimeout = -1;
+    private volatile long writeTimeout = -1;
+
+    protected volatile IOException previousIOException = null;
+
+    private volatile int keepAliveLeft = 100;
+    private volatile boolean upgraded = false;
+    private boolean secure = false;
+    private String negotiatedProtocol = null;
+
+    /*
+     * Following cached for speed / reduced GC
+     */
+    protected String localAddr = null;
+    protected String localName = null;
+    protected int localPort = -1;
+    protected String remoteAddr = null;
+    protected String remoteHost = null;
+    protected int remotePort = -1;
+
+    protected String sniHostName = null;
+
+    /**
+     * Used to record the first IOException that occurs during non-blocking read/writes that can't be usefully
+     * propagated up the stack since there is no user code or appropriate container code in the stack to handle it.
+     */
+    private volatile IOException error = null;
+
+    /**
+     * The buffers used for communicating with the socket.
+     */
+    protected volatile SocketBufferHandler socketBufferHandler = null;
+
+    /**
+     * The max size of the individual buffered write buffers
+     */
+    protected int bufferedWriteSize = 64 * 1024; // 64k default write buffer
+
+    /**
+     * Additional buffer used for non-blocking writes. Non-blocking writes need to return immediately even if the data
+     * cannot be written immediately but the socket buffer may not be big enough to hold all of the unwritten data. This
+     * structure provides an additional buffer to hold the data until it can be written. Not that while the Servlet API
+     * only allows one non-blocking write at a time, due to buffering and the possible need to write HTTP headers, this
+     * layer may see multiple writes.
+     */
+    protected final WriteBuffer nonBlockingWriteBuffer = new WriteBuffer(bufferedWriteSize);
+
+    /*
+     * Asynchronous operations.
+     */
+    protected final Semaphore readPending;
+    protected volatile OperationState<?> readOperation = null;
+    protected final Semaphore writePending;
+    protected volatile OperationState<?> writeOperation = null;
+
+    /**
+     * The org.apache.coyote.Processor instance currently associated with the wrapper. Only populated when required to
+     * maintain wrapper<->Processor mapping between calls to
+     * {@link AbstractEndpoint.Handler#process(SocketWrapperBase, SocketEvent)}.
+     */
+    private final AtomicReference<Object> currentProcessor = new AtomicReference<>();
+
+===== java/org/apache/tomcat/util/net/SocketWrapperBase.java:235-257 =====
+    public void setNegotiatedProtocol(String negotiatedProtocol) {
+        this.negotiatedProtocol = negotiatedProtocol;
+    }
+
+    /**
+     * @return the sniHostName
+     */
+    public String getSniHostName() {
+        return this.sniHostName;
+    }
+
+    /**
+     * @param sniHostName the SNI host name to set
+     */
+    public void setSniHostName(String sniHostName) {
+        this.sniHostName = sniHostName;
+    }
+
+    /**
+     * Set the timeout for reading. Values of zero or less will be changed to -1.
+     *
+     * @param readTimeout The timeout in milliseconds. A value of -1 indicates an infinite timeout.
+     */

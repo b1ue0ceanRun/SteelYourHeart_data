@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-v48m-jwvg-42cg",
+  "summary": "The first patch compared the current user ID with absint($_REQUEST['user_id']) and skipped the downgrade when they matched. For a guest both sides are 0, so access=private/both still went through.",
+  "bypass_reasons": [
+    {
+      "check": "includes/ajax-functions.php, the AJAX handler that loads more logs: the access downgrade only fires when get_current_user_id() !== absint($atts['user_id']). Nothing handles unauthenticated users separately.",
+      "bypass": "An unauthenticated visitor sends the public 'gamipress' nonce with access=private (or both) and user_id=0, or leaves user_id out or makes it non-numeric. get_current_user_id() is 0 and absint(user_id) is 0, so the check passes and access is not forced to 'public'. The logs shortcode query then runs with private access and no user restriction. It returns private activity log entries for all users: earnings, points changes, and integration events.",
+      "fixed_by": "The second patch, in the same handler in includes/ajax-functions.php, stores the current user ID and forces $atts['access'] = 'public' when it is 0, then still compares it with the requested user_id. Guests can never get private or both logs."
+    }
+  ]
+}

@@ -1,0 +1,1108 @@
+The following is a fix for a command injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable command injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/agentic-flow/src/agents/directApiAgent.ts b/agentic-flow/src/agents/directApiAgent.ts
+--- a/agentic-flow/src/agents/directApiAgent.ts
++++ b/agentic-flow/src/agents/directApiAgent.ts
+@@ -3,7 +3,7 @@
+ import { logger } from '../utils/logger.js';
+ import { withRetry } from '../utils/retry.js';
+ import { AgentDefinition } from '../utils/agentLoader.js';
+-import { execSync } from 'child_process';
++import { execFileSync } from 'child_process';
+ import { ModelRouter } from '../router/router.js';
+ import { ChatParams, ContentBlock, Message } from '../router/types.js';
+ 
+@@ -154,58 +154,72 @@ async
+   try {
+     logger.info('Executing tool', { toolName, input: toolInput });
+ 
++    // Helper: run npx claude-flow@alpha with safe argument array (no shell interpolation)
++    const runClaudeFlow = (args: string[]): string =>
++      execFileSync('npx', ['claude-flow@alpha', ...args], { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
++
+     switch (toolName) {
+       case 'memory_store': {
+         const { key, value, namespace = 'default', ttl } = toolInput;
+-        const cmd = `npx claude-flow@alpha memory store "${key}" "${value}" --namespace "${namespace}"${ttl ? ` --ttl ${ttl}` : ''}`;
+-        const result = execSync(cmd, { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
++        const args = ['memory', 'store', String(key), String(value), '--namespace', String(namespace)];
++        if (ttl !== undefined) args.push('--ttl', String(Number(ttl)));
++        runClaudeFlow(args);
+         logger.info('Memory stored', { key, namespace });
+-        return `✅ Stored successfully\n📝 Key: ${key}\n📦 Namespace: ${namespace}\n💾 Size: ${value.length} bytes`;
++        return `✅ Stored successfully\n📝 Key: ${key}\n📦 Namespace: ${namespace}\n💾 Size: ${String(value).length} bytes`;
+       }
+ 
+       case 'memory_retrieve': {
+         const { key, namespace = 'default' } = toolInput;
+-        const cmd = `npx claude-flow@alpha memory retrieve "${key}" --namespace "${namespace}"`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const result = runClaudeFlow(['memory', 'retrieve', String(key), '--namespace', String(namespace)]);
+         logger.info('Memory retrieved', { key });
+         return `✅ Retrieved:\n${result}`;
+       }
+ 
+       case 'memory_search': {
+         const { pattern, namespace, limit = 10 } = toolInput;
+-        const cmd = `npx claude-flow@alpha memory search "${pattern}"${namespace ? ` --namespace "${namespace}"` : ''} --limit ${limit}`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const args = ['memory', 'search', String(pattern), '--limit', String(Number(limit))];
++        if (namespace) args.push('--namespace', String(namespace));
++        const result = runClaudeFlow(args);
+         return `🔍 Search results:\n${result}`;
+       }
+ 
+       case 'swarm_init': {
+         const { topology, maxAgents = 8, strategy = 'balanced' } = toolInput;
+-        const cmd = `npx claude-flow@alpha swarm init --topology ${topology} --max-agents ${maxAgents} --strategy ${strategy}`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const result = runClaudeFlow([
++          'swarm', 'init',
++          '--topology', String(topology),
++          '--max-agents', String(Number(maxAgents)),
++          '--strategy', String(strategy),
++        ]);
+         return `🚀 Swarm initialized:\n${result}`;
+       }
+ 
+       case 'agent_spawn': {
+         const { type, capabilities, name } = toolInput;
+-        const capStr = capabilities ? ` --capabilities "${capabilities.join(',')}"` : '';
+-        const nameStr = name ? ` --name "${name}"` : '';
+-        const cmd = `npx claude-flow@alpha agent spawn --type ${type}${capStr}${nameStr}`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const args = ['agent', 'spawn', '--type', String(type)];
++        if (capabilities) args.push('--capabilities', capabilities.map(String).join(','));
++        if (name) args.push('--name', String(name));
++        const result = runClaudeFlow(args);
+         return `🤖 Agent spawned:\n${result}`;
+       }
+ 
+       case 'task_orchestrate': {
+         const { task, strategy = 'adaptive', priority = 'medium', maxAgents } = toolInput;
+-        const maxStr = maxAgents ? ` --max-agents ${maxAgents}` : '';
+-        const cmd = `npx claude-flow@alpha task orchestrate "${task}" --strategy ${strategy} --priority ${priority}${maxStr}`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const args = [
++          'task', 'orchestrate', String(task),
++          '--strategy', String(strategy),
++          '--priority', String(priority),
++        ];
++        if (maxAgents !== undefined) args.push('--max-agents', String(Number(maxAgents)));
++        const result = runClaudeFlow(args);
+         return `⚡ Task orchestrated:\n${result}`;
+       }
+ 
+       case 'swarm_status': {
+         const { verbose = false } = toolInput;
+-        const cmd = `npx claude-flow@alpha swarm status${verbose ? ' --verbose' : ''}`;
+-        const result = execSync(cmd, { encoding: 'utf-8' });
++        const args = ['swarm', 'status'];
++        if (verbose) args.push('--verbose');
++        const result = runClaudeFlow(args);
+         return `📊 Swarm status:\n${result}`;
+       }
+ 
+diff --git a/agentic-flow/src/cli/commands/hooks.ts b/agentic-flow/src/cli/commands/hooks.ts
+--- a/agentic-flow/src/cli/commands/hooks.ts
++++ b/agentic-flow/src/cli/commands/hooks.ts
+@@ -550,8 +550,11 @@ function readJson(file) {
+ }
+ 
+ function querySqlite(db, sql) {
++  // Pass db path and sql as separate arguments to avoid shell injection
+   try {
+-    return execSync(\`sqlite3 "\${db}" "\${sql}"\`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 1000 }).trim();
++    const { spawnSync } = require('child_process');
++    const result = spawnSync('sqlite3', [db, sql], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 1000 });
++    return result.stdout ? result.stdout.trim() : null;
+   } catch { return null; }
+ }
+ 
+diff --git a/agentic-flow/src/cli/mcp-manager.ts b/agentic-flow/src/cli/mcp-manager.ts
+--- a/agentic-flow/src/cli/mcp-manager.ts
++++ b/agentic-flow/src/cli/mcp-manager.ts
+@@ -12,7 +12,7 @@
+ import fs from 'fs';
+ import path from 'path';
+ import os from 'os';
+-import { execSync } from 'child_process';
++// child_process is imported dynamically where needed (spawnSync via import())
+ import { Command } from 'commander';
+ 
+ // Configuration file location
+@@ -338,7 +338,7 @@ function updateServer(name: string, options: {
+ /**
+  * Test MCP server
+  */
+-function testServer(name: string, options: { verbose?: boolean }): void {
++async function testServer(name: string, options: { verbose?: boolean }): Promise<void> {
+   const config = loadConfig();
+ 
+   if (!config.servers[name]) {
+@@ -355,21 +355,28 @@ function testServer(name: string, options: { verbose?: boolean }): void {
+     // Build environment
+     const env = { ...process.env, ...server.env };
+ 
+-    // Test if server responds (send tools/list request)
++    // Test if server responds (send tools/list request).
++    // Use spawnSync with stdio pipe instead of a shell command to avoid injection
++    // via testRequest JSON or server.command/args values.
++    const { spawnSync } = await import('child_process');
+     const testRequest = JSON.stringify({
+       jsonrpc: '2.0',
+       method: 'tools/list',
+       id: 1
+     });
+ 
+-    const cmd = `echo '${testRequest}' | ${server.command} ${server.args.join(' ')}`;
+-
+-    const result = execSync(cmd, {
++    const spawnResult = spawnSync(server.command, server.args, {
+       encoding: 'utf-8',
++      input: testRequest + '\n',
+       env,
+-      timeout: 5000
++      timeout: 5000,
+     });
+ 
++    if (spawnResult.error) {
++      throw spawnResult.error;
++    }
++    const result = spawnResult.stdout || '';
++
+     if (options.verbose) {
+       console.log('Response:', result);
+     }
+diff --git a/agentic-flow/src/intelligence/EmbeddingService.ts b/agentic-flow/src/intelligence/EmbeddingService.ts
+--- a/agentic-flow/src/intelligence/EmbeddingService.ts
++++ b/agentic-flow/src/intelligence/EmbeddingService.ts
+@@ -1006,12 +1006,12 @@       const collectFiles = (dir: string) => {
+     let skipped = 0;
+ 
+     try {
+-      const { execSync } = await import('child_process');
++      const { execFileSync } = await import('child_process');
+       const path = await import('path');
+       const fs = await import('fs');
+ 
+-      // Get changed files from git
+-      const gitOutput = execSync(`git diff --name-only ${since}`, {
++      // Get changed files from git — pass `since` as a separate arg to avoid shell injection
++      const gitOutput = execFileSync('git', ['diff', '--name-only', since], {
+         cwd: repoPath,
+         encoding: 'utf-8',
+       });
+diff --git a/agentic-flow/src/intelligence/agent-booster-enhanced.ts b/agentic-flow/src/intelligence/agent-booster-enhanced.ts
+--- a/agentic-flow/src/intelligence/agent-booster-enhanced.ts
++++ b/agentic-flow/src/intelligence/agent-booster-enhanced.ts
+@@ -1377,13 +1377,19 @@ async
+     // Baseline
+     const baseStart = Date.now();
+     try {
+-      const cmd = `npx --yes agent-booster@0.2.2 apply --language ${testCase.lang}`;
+-      const result = execSync(cmd, {
+-        encoding: 'utf-8',
+-        input: JSON.stringify({ code: testCase.code, edit: testCase.edit }),
+-        maxBuffer: 10 * 1024 * 1024,
+-        timeout: 30000
+-      });
++      // Use spawnSync with argument array to prevent shell injection from testCase.lang
++      const { spawnSync } = await import('child_process');
++      const spawnResult = spawnSync(
++        'npx',
++        ['--yes', 'agent-booster@0.2.2', 'apply', '--language', testCase.lang],
++        {
++          encoding: 'utf-8',
++          input: JSON.stringify({ code: testCase.code, edit: testCase.edit }),
++          maxBuffer: 10 * 1024 * 1024,
++          timeout: 30000
++        }
++      );
++      const result = spawnResult.stdout || '';
+       const parsed = JSON.parse(result);
+       baselineTotal += Date.now() - baseStart;
+       baselineConf += parsed.confidence || 0;
+diff --git a/agentic-flow/src/mcp/fastmcp/servers/http-sse.ts b/agentic-flow/src/mcp/fastmcp/servers/http-sse.ts
+--- a/agentic-flow/src/mcp/fastmcp/servers/http-sse.ts
++++ b/agentic-flow/src/mcp/fastmcp/servers/http-sse.ts
+@@ -4,7 +4,7 @@
+ // SSE endpoint at http://localhost:8080/sse
+ import { FastMCP } from 'fastmcp';
+ import { z } from 'zod';
+-import { execSync } from 'child_process';
++import { execSync, execFileSync } from 'child_process';
+ 
+ console.error('🚀 Starting Agentic-Flow MCP Server (HTTP/SSE transport)...');
+ console.error('📦 Loading agentic-flow tools');
+@@ -287,7 +287,8 @@
+   }),
+   execute: async ({ name }) => {
+     try {
+-      const result = execSync(`npx --yes agentic-flow agent info ${name}`, {
++      // Use execFileSync with array args to prevent shell injection from user-supplied `name`
++      const result = execFileSync('npx', ['--yes', 'agentic-flow', 'agent', 'info', name], {
+         encoding: 'utf-8',
+         maxBuffer: 5 * 1024 * 1024,
+         timeout: 30000
+diff --git a/agentic-flow/src/types/optional-modules.d.ts b/agentic-flow/src/types/optional-modules.d.ts
+new file mode 100644
+--- /dev/null
++++ b/agentic-flow/src/types/optional-modules.d.ts
+@@ -0,0 +1,48 @@
++// Declaration stubs for optional WASM/peer-to-peer packages
++// These are runtime-optional and may not be installed in all environments
++/* eslint-disable @typescript-eslint/no-explicit-any */
++
++declare module '@ruvector/tiny-dancer' {
++  const value: any;
++  export default value;
++  export = value;
++}
++declare module 'gun' {
++  const Gun: any;
++  export default Gun;
++  export = Gun;
++}
++declare module 'ruvector-onnx-embeddings-wasm' {
++  const value: any;
++  export default value;
++  export = value;
++}
++declare module '@ruvector/edge-full' {
++  const value: any;
++  export default value;
++  export = value;
++}
++declare module '@ruvector/edge-full/edge' {
++  const value: any;
++  export = value;
++}
++declare module '@ruvector/edge-full/graph' {
++  const value: any;
++  export = value;
++}
++declare module '@ruvector/edge-full/rvlite' {
++  const value: any;
++  export = value;
++}
++declare module '@ruvector/edge-full/sona' {
++  const value: any;
++  export = value;
++}
++declare module '@ruvector/edge-full/dag' {
++  const value: any;
++  export = value;
++}
++declare module '@ruvector/edge-full/onnx' {
++  const value: any;
++  export = value;
++}
+diff --git a/agentic-flow/src/utils/agentBoosterPreprocessor.ts b/agentic-flow/src/utils/agentBoosterPreprocessor.ts
+--- a/agentic-flow/src/utils/agentBoosterPreprocessor.ts
++++ b/agentic-flow/src/utils/agentBoosterPreprocessor.ts
+@@ -5,7 +5,7 @@
+  * pattern matching before falling back to LLM.
+  */
+ 
+-import { execSync } from 'child_process';
++import { spawnSync } from 'child_process';
+ import { existsSync, readFileSync, writeFileSync } from 'fs';
+ import { extname } from 'path';
+ 
+@@ -124,11 +124,11 @@ async
+     try {
+       const language = this.detectLanguage(intent.filePath);
+ 
+-      const cmd = `npx --yes agent-booster@0.2.2 apply --language ${language}`;
+-
+-      let result: string;
+-      try {
+-        result = execSync(cmd, {
++      // Use spawnSync with argument array to prevent shell injection from `language`
++      const spawnResult = spawnSync(
++        'npx',
++        ['--yes', 'agent-booster@0.2.2', 'apply', '--language', language],
++        {
+           encoding: 'utf-8',
+           input: JSON.stringify({
+             code: intent.originalCode,
+@@ -136,16 +136,16 @@ async
+           }),
+           maxBuffer: 10 * 1024 * 1024,
+           timeout: 10000
+-        });
+-      } catch (execError: any) {
+-        // execSync throws on non-zero exit, but agent-booster returns JSON even on stderr
+-        // Try to parse stdout anyway
+-        if (execError.stdout) {
+-          result = execError.stdout.toString();
+-        } else {
+-          throw new Error(`execSync failed: ${execError.message}`);
+         }
++      );
++
++      if (spawnResult.error) {
++        throw new Error(`spawnSync failed: ${spawnResult.error.message}`);
++      }
++      if (spawnResult.status !== 0 && !spawnResult.stdout) {
++        throw new Error(`agent-booster exited with code ${spawnResult.status}: ${spawnResult.stderr}`);
+       }
++      const result: string = spawnResult.stdout || spawnResult.stderr || '';
+ 
+       const parsed = JSON.parse(result);
+ 
+diff --git a/config/lint-staged.config.js b/config/lint-staged.config.js
+--- a/config/lint-staged.config.js
++++ b/config/lint-staged.config.js
+@@ -1,4 +1,9 @@
+ export default {
+-  '*.{js,jsx,ts,tsx}': ['eslint --fix --max-warnings 0'],
++  '*.{js,jsx,tsx}': ['eslint --fix --max-warnings 0'],
++  '*.ts': (filenames) => {
++    const nonDeclaration = filenames.filter((f) => !f.endsWith('.d.ts'));
++    if (nonDeclaration.length === 0) return [];
++    return [`eslint --fix --max-warnings 0 ${nonDeclaration.map((f) => `"${f}"`).join(' ')}`];
++  },
+   '*.{json,md,yml,yaml}': ['prettier --write'],
+ };
+diff --git a/scripts/validate-commit-msg.js b/scripts/validate-commit-msg.js
+new file mode 100644
+--- /dev/null
++++ b/scripts/validate-commit-msg.js
+@@ -0,0 +1,8 @@
++import { readFileSync } from 'fs';
++const msg = readFileSync(process.argv[2] || '.git/COMMIT_EDITMSG', 'utf8').trim();
++const pattern = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\(.+\))?: .{1,100}/;
++if (!pattern.test(msg.split('\n')[0])) {
++  console.error('Commit message must follow Conventional Commits format.');
++  process.exit(1);
++}
++process.exit(0);
+
+===== agentic-flow/src/agents/directApiAgent.ts:1-12 =====
+// Direct API agent with multi-provider support (Anthropic, OpenRouter, Gemini)
+import Anthropic from '@anthropic-ai/sdk';
+import { logger } from '../utils/logger.js';
+import { withRetry } from '../utils/retry.js';
+import { AgentDefinition } from '../utils/agentLoader.js';
+import { execFileSync } from 'child_process';
+import { ModelRouter } from '../router/router.js';
+import { ChatParams, ContentBlock, Message } from '../router/types.js';
+
+// Lazy initialize clients
+let anthropic: Anthropic | null = null;
+let router: ModelRouter | null = null;
+
+===== agentic-flow/src/agents/directApiAgent.ts:152-238 =====
+// Execute tool calls using claude-flow CLI
+async function executeToolCall(toolName: string, toolInput: any): Promise<string> {
+  try {
+    logger.info('Executing tool', { toolName, input: toolInput });
+
+    // Helper: run npx claude-flow@alpha with safe argument array (no shell interpolation)
+    const runClaudeFlow = (args: string[]): string =>
+      execFileSync('npx', ['claude-flow@alpha', ...args], { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
+
+    switch (toolName) {
+      case 'memory_store': {
+        const { key, value, namespace = 'default', ttl } = toolInput;
+        const args = ['memory', 'store', String(key), String(value), '--namespace', String(namespace)];
+        if (ttl !== undefined) args.push('--ttl', String(Number(ttl)));
+        runClaudeFlow(args);
+        logger.info('Memory stored', { key, namespace });
+        return `✅ Stored successfully\n📝 Key: ${key}\n📦 Namespace: ${namespace}\n💾 Size: ${String(value).length} bytes`;
+      }
+
+      case 'memory_retrieve': {
+        const { key, namespace = 'default' } = toolInput;
+        const result = runClaudeFlow(['memory', 'retrieve', String(key), '--namespace', String(namespace)]);
+        logger.info('Memory retrieved', { key });
+        return `✅ Retrieved:\n${result}`;
+      }
+
+      case 'memory_search': {
+        const { pattern, namespace, limit = 10 } = toolInput;
+        const args = ['memory', 'search', String(pattern), '--limit', String(Number(limit))];
+        if (namespace) args.push('--namespace', String(namespace));
+        const result = runClaudeFlow(args);
+        return `🔍 Search results:\n${result}`;
+      }
+
+      case 'swarm_init': {
+        const { topology, maxAgents = 8, strategy = 'balanced' } = toolInput;
+        const result = runClaudeFlow([
+          'swarm', 'init',
+          '--topology', String(topology),
+          '--max-agents', String(Number(maxAgents)),
+          '--strategy', String(strategy),
+        ]);
+        return `🚀 Swarm initialized:\n${result}`;
+      }
+
+      case 'agent_spawn': {
+        const { type, capabilities, name } = toolInput;
+        const args = ['agent', 'spawn', '--type', String(type)];
+        if (capabilities) args.push('--capabilities', capabilities.map(String).join(','));
+        if (name) args.push('--name', String(name));
+        const result = runClaudeFlow(args);
+        return `🤖 Agent spawned:\n${result}`;
+      }
+
+      case 'task_orchestrate': {
+        const { task, strategy = 'adaptive', priority = 'medium', maxAgents } = toolInput;
+        const args = [
+          'task', 'orchestrate', String(task),
+          '--strategy', String(strategy),
+          '--priority', String(priority),
+        ];
+        if (maxAgents !== undefined) args.push('--max-agents', String(Number(maxAgents)));
+        const result = runClaudeFlow(args);
+        return `⚡ Task orchestrated:\n${result}`;
+      }
+
+      case 'swarm_status': {
+        const { verbose = false } = toolInput;
+        const args = ['swarm', 'status'];
+        if (verbose) args.push('--verbose');
+        const result = runClaudeFlow(args);
+        return `📊 Swarm status:\n${result}`;
+      }
+
+      default:
+        throw new Error(`Unknown tool: ${toolName}`);
+    }
+  } catch (error: any) {
+    logger.error('Tool execution failed', { toolName, error: error.message });
+    return `❌ Tool execution failed: ${error.message}`;
+  }
+}
+
+/**
+ * Direct API agent using Anthropic SDK with native tool calling
+ * Bypasses Claude Agent SDK subprocess issues entirely
+ */
+
+===== agentic-flow/src/cli/commands/hooks.ts:550-560 =====
+}
+
+function querySqlite(db, sql) {
+  // Pass db path and sql as separate arguments to avoid shell injection
+  try {
+    const { spawnSync } = require('child_process');
+    const result = spawnSync('sqlite3', [db, sql], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 1000 });
+    return result.stdout ? result.stdout.trim() : null;
+  } catch { return null; }
+}
+
+
+===== agentic-flow/src/cli/mcp-manager.ts:1-20 =====
+#!/usr/bin/env node
+/**
+ * MCP Server Manager - CLI for adding/managing MCP servers
+ *
+ * Allows end users to add custom MCP servers without editing code:
+ * - npx agentic-flow mcp add weather --npm weather-mcp
+ * - npx agentic-flow mcp add local --local /path/to/server.js
+ * - npx agentic-flow mcp list
+ * - npx agentic-flow mcp remove weather
+ */
+
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+// child_process is imported dynamically where needed (spawnSync via import())
+import { Command } from 'commander';
+
+// Configuration file location
+const CONFIG_DIR = path.join(os.homedir(), '.agentic-flow');
+const CONFIG_FILE = path.join(CONFIG_DIR, 'mcp-config.json');
+
+===== agentic-flow/src/cli/mcp-manager.ts:338-408 =====
+/**
+ * Test MCP server
+ */
+async function testServer(name: string, options: { verbose?: boolean }): Promise<void> {
+  const config = loadConfig();
+
+  if (!config.servers[name]) {
+    console.error(`❌ MCP server '${name}' not found`);
+    process.exit(1);
+  }
+
+  const server = config.servers[name];
+
+  console.log(`Testing MCP server: ${name}`);
+  console.log(`Command: ${server.command} ${server.args.join(' ')}\n`);
+
+  try {
+    // Build environment
+    const env = { ...process.env, ...server.env };
+
+    // Test if server responds (send tools/list request).
+    // Use spawnSync with stdio pipe instead of a shell command to avoid injection
+    // via testRequest JSON or server.command/args values.
+    const { spawnSync } = await import('child_process');
+    const testRequest = JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'tools/list',
+      id: 1
+    });
+
+    const spawnResult = spawnSync(server.command, server.args, {
+      encoding: 'utf-8',
+      input: testRequest + '\n',
+      env,
+      timeout: 5000,
+    });
+
+    if (spawnResult.error) {
+      throw spawnResult.error;
+    }
+    const result = spawnResult.stdout || '';
+
+    if (options.verbose) {
+      console.log('Response:', result);
+    }
+
+    // Try to parse response
+    const response = JSON.parse(result.split('\n')[0]);
+
+    if (response.result?.tools) {
+      console.log(`✅ Server started successfully`);
+      console.log(`✅ Responds to tools/list`);
+      console.log(`✅ Found ${response.result.tools.length} tools:`);
+
+      for (const tool of response.result.tools) {
+        console.log(`   - ${tool.name}: ${tool.description || 'No description'}`);
+      }
+
+      console.log('\n✅ Server is working correctly');
+    } else {
+      console.log('⚠️  Server responded but no tools found');
+    }
+  } catch (error: any) {
+    console.error('❌ Server test failed:', error.message);
+    process.exit(1);
+  }
+}
+
+/**
+ * Show server info
+ */
+
+===== agentic-flow/src/intelligence/EmbeddingService.ts:946-1058 =====
+      // Collect files
+      const filePaths: string[] = [];
+      const collectFiles = (dir: string) => {
+        try {
+          const entries = fs.readdirSync(dir, { withFileTypes: true });
+          for (const entry of entries) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (!entry.name.startsWith('.') && entry.name !== 'node_modules' && entry.name !== 'dist') {
+                collectFiles(fullPath);
+              }
+            } else if (extensions.some(ext => entry.name.endsWith(ext))) {
+              filePaths.push(fullPath);
+            }
+          }
+        } catch {
+          // Skip unreadable
+        }
+      };
+
+      collectFiles(repoPath);
+      files = filePaths.length;
+
+      // Pretrain from collected files
+      if (filePaths.length > 0) {
+        const result = await this.pretrain(filePaths, {
+          batchSize: 16,
+          chunkSize: 512,
+          overlapSize: 64,
+        });
+        chunks = result.cached;
+      }
+    } catch (err) {
+      // Repository analysis failed
+    }
+
+    return {
+      files,
+      chunks,
+      timeMs: performance.now() - startTime,
+    };
+  }
+
+  /**
+   * Incremental pretrain - only process changed files since last run
+   * Uses git diff to detect modified files
+   */
+  async pretrainIncremental(options: {
+    since?: string;  // Git ref (commit, branch, tag) - default: HEAD~10
+    repoPath?: string;
+  } = {}): Promise<{
+    changedFiles: number;
+    newChunks: number;
+    skipped: number;
+    timeMs: number;
+  }> {
+    const { since = 'HEAD~10', repoPath = '.' } = options;
+    const startTime = performance.now();
+    let changedFiles = 0;
+    let newChunks = 0;
+    let skipped = 0;
+
+    try {
+      const { execFileSync } = await import('child_process');
+      const path = await import('path');
+      const fs = await import('fs');
+
+      // Get changed files from git — pass `since` as a separate arg to avoid shell injection
+      const gitOutput = execFileSync('git', ['diff', '--name-only', since], {
+        cwd: repoPath,
+        encoding: 'utf-8',
+      });
+
+      const changedPaths = gitOutput
+        .split('\n')
+        .filter(f => f.trim())
+        .map(f => path.join(repoPath, f))
+        .filter(f => {
+          try {
+            return fs.existsSync(f) && fs.statSync(f).isFile();
+          } catch {
+            return false;
+          }
+        });
+
+      changedFiles = changedPaths.length;
+
+      if (changedPaths.length > 0) {
+        const result = await this.pretrain(changedPaths, {
+          batchSize: 16,
+          chunkSize: 512,
+          overlapSize: 64,
+          skipCached: true,
+        });
+        newChunks = result.cached;
+        skipped = result.skipped;
+      }
+    } catch {
+      // Git not available or not a repo
+    }
+
+    return {
+      changedFiles,
+      newChunks,
+      skipped,
+      timeMs: performance.now() - startTime,
+    };
+  }
+
+  /**
+   * Smart chunking - split code by semantic boundaries
+   * (functions, classes, etc.) instead of fixed size
+   */
+
+===== agentic-flow/src/intelligence/agent-booster-enhanced.ts:1349-1433 =====
+/**
+ * Benchmark enhanced vs baseline
+ */
+export async function benchmark(iterations: number = 50): Promise<{
+  baseline: { avgLatency: number; avgConfidence: number };
+  enhanced: { avgLatency: number; avgConfidence: number; cacheHitRate: number; fuzzyHitRate: number };
+  improvement: { latency: string; confidence: string };
+}> {
+  const booster = getEnhancedBooster();
+  await booster.init();
+  await booster.pretrain();
+
+  const testCases = [
+    { code: 'var x = 1;', edit: 'const x = 1;', lang: 'javascript' },
+    { code: 'var y = 2;', edit: 'const y = 2;', lang: 'javascript' },  // Fuzzy match test
+    { code: 'var z = 3;', edit: 'const z = 3;', lang: 'javascript' },  // Fuzzy match test
+    { code: 'function foo(x) {}', edit: 'function foo(x: any) {}', lang: 'typescript' },
+    { code: 'let arr = []', edit: 'let arr: any[] = []', lang: 'typescript' },
+  ];
+
+  let baselineTotal = 0;
+  let enhancedTotal = 0;
+  let baselineConf = 0;
+  let enhancedConf = 0;
+
+  for (let i = 0; i < iterations; i++) {
+    const testCase = testCases[i % testCases.length];
+
+    // Baseline
+    const baseStart = Date.now();
+    try {
+      // Use spawnSync with argument array to prevent shell injection from testCase.lang
+      const { spawnSync } = await import('child_process');
+      const spawnResult = spawnSync(
+        'npx',
+        ['--yes', 'agent-booster@0.2.2', 'apply', '--language', testCase.lang],
+        {
+          encoding: 'utf-8',
+          input: JSON.stringify({ code: testCase.code, edit: testCase.edit }),
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: 30000
+        }
+      );
+      const result = spawnResult.stdout || '';
+      const parsed = JSON.parse(result);
+      baselineTotal += Date.now() - baseStart;
+      baselineConf += parsed.confidence || 0;
+    } catch {
+      baselineTotal += Date.now() - baseStart;
+    }
+
+    // Enhanced
+    const enhResult = await booster.apply({
+      code: testCase.code,
+      edit: testCase.edit,
+      language: testCase.lang
+    });
+    enhancedTotal += enhResult.latency;
+    enhancedConf += enhResult.confidence;
+  }
+
+  const stats = booster.getStats();
+  const baseAvgLatency = baselineTotal / iterations;
+  const enhAvgLatency = enhancedTotal / iterations;
+  const totalHits = stats.cacheHits + stats.fuzzyHits + stats.gnnHits;
+
+  return {
+    baseline: {
+      avgLatency: baseAvgLatency,
+      avgConfidence: baselineConf / iterations
+    },
+    enhanced: {
+      avgLatency: enhAvgLatency,
+      avgConfidence: enhancedConf / iterations,
+      cacheHitRate: stats.cacheHits / stats.totalEdits,
+      fuzzyHitRate: stats.fuzzyHits / stats.totalEdits
+    },
+    improvement: {
+      latency: `${((baseAvgLatency - enhAvgLatency) / baseAvgLatency * 100).toFixed(1)}% faster`,
+      confidence: `${((enhancedConf / iterations) / (baselineConf / iterations) * 100 - 100).toFixed(1)}% higher`
+    }
+  };
+}
+
+export default EnhancedAgentBooster;
+
+===== agentic-flow/src/mcp/fastmcp/servers/http-sse.ts:1-129 =====
+#!/usr/bin/env node
+// FastMCP server with HTTP/SSE transport - All agentic-flow tools
+// Accessible via HTTP at http://localhost:8080/mcp
+// SSE endpoint at http://localhost:8080/sse
+import { FastMCP } from 'fastmcp';
+import { z } from 'zod';
+import { execSync, execFileSync } from 'child_process';
+
+console.error('🚀 Starting Agentic-Flow MCP Server (HTTP/SSE transport)...');
+console.error('📦 Loading agentic-flow tools');
+
+const server = new FastMCP({
+  name: 'agentic-flow-http',
+  version: '1.1.12'
+});
+
+// Tool: Run agentic-flow agent
+server.addTool({
+  name: 'agentic_flow_agent',
+  description: 'Execute an agentic-flow agent with a specific task. Supports multiple providers (Anthropic, Gemini, OpenRouter, ONNX) and comprehensive configuration options.',
+  parameters: z.object({
+    agent: z.string().describe('Agent type (coder, researcher, analyst, etc.) - Use agentic_flow_list_agents to see all 66+ available agents'),
+    task: z.string().describe('Task description for the agent to execute'),
+
+    // Provider Configuration
+    model: z.string().optional().describe('Model to use (e.g., "claude-sonnet-4-5-20250929" for Anthropic, "meta-llama/llama-3.1-8b-instruct" for OpenRouter, or "Xenova/gpt2" for ONNX local models)'),
+    provider: z.enum(['anthropic', 'openrouter', 'onnx', 'gemini']).optional().describe('LLM provider: "anthropic" (default, highest quality, requires ANTHROPIC_API_KEY), "gemini" (free tier, requires GOOGLE_GEMINI_API_KEY), "openrouter" (99% cost savings, requires OPENROUTER_API_KEY), "onnx" (free local inference, no API key needed)'),
+
+    // API Configuration
+    anthropicApiKey: z.string().optional().describe('Anthropic API key (sk-ant-...) - overrides ANTHROPIC_API_KEY environment variable'),
+    openrouterApiKey: z.string().optional().describe('OpenRouter API key (sk-or-...) - overrides OPENROUTER_API_KEY environment variable'),
+
+    // Agent Behavior
+    stream: z.boolean().optional().default(false).describe('Enable streaming output (real-time response chunks)'),
+    temperature: z.number().min(0).max(1).optional().describe('Sampling temperature (0.0-1.0): lower = more focused/deterministic, higher = more creative/random. Default varies by agent.'),
+    maxTokens: z.number().positive().optional().describe('Maximum tokens in response (default: 4096). Controls output length.'),
+
+    // Directory Configuration
+    agentsDir: z.string().optional().describe('Custom agents directory path (default: .claude/agents) - for using custom agent definitions'),
+
+    // Output Options
+    outputFormat: z.enum(['text', 'json', 'markdown']).optional().describe('Output format: "text" (default, human-readable), "json" (structured data), "markdown" (formatted docs)'),
+    verbose: z.boolean().optional().default(false).describe('Enable verbose logging for debugging'),
+
+    // Execution Control
+    timeout: z.number().positive().optional().describe('Execution timeout in milliseconds (default: 300000 = 5 minutes)'),
+    retryOnError: z.boolean().optional().default(false).describe('Automatically retry on transient errors (rate limits, network issues)')
+  }),
+  execute: async ({
+    agent,
+    task,
+    model,
+    provider,
+    anthropicApiKey,
+    openrouterApiKey,
+    stream,
+    temperature,
+    maxTokens,
+    agentsDir,
+    outputFormat,
+    verbose,
+    timeout,
+    retryOnError
+  }) => {
+    try {
+      // Build command with all parameters
+      let cmd = `npx --yes agentic-flow --agent "${agent}" --task "${task}"`;
+
+      // Provider & Model
+      if (model) cmd += ` --model "${model}"`;
+      if (provider) cmd += ` --provider ${provider}`;
+
+      // API Keys (set as env vars)
+      const env = { ...process.env };
+      if (anthropicApiKey) env.ANTHROPIC_API_KEY = anthropicApiKey;
+      if (openrouterApiKey) env.OPENROUTER_API_KEY = openrouterApiKey;
+
+      // Agent Behavior
+      if (stream) cmd += ' --stream';
+      if (temperature !== undefined) cmd += ` --temperature ${temperature}`;
+      if (maxTokens) cmd += ` --max-tokens ${maxTokens}`;
+
+      // Directories
+      if (agentsDir) cmd += ` --agents-dir "${agentsDir}"`;
+
+      // Output
+      if (outputFormat) cmd += ` --output ${outputFormat}`;
+      if (verbose) cmd += ' --verbose';
+
+      // Execution
+      if (timeout) cmd += ` --timeout ${timeout}`;
+      if (retryOnError) cmd += ' --retry';
+
+      const result = execSync(cmd, {
+        encoding: 'utf-8',
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: timeout || 300000,
+        env
+      });
+
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            agent,
+            provider: provider || 'anthropic',
+            output: result,
+            timestamp: new Date().toISOString()
+          }, null, 2)
+        }]
+      };
+    } catch (error: any) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: false,
+            agent,
+            error: error.message,
+            stderr: error.stderr?.toString(),
+            timestamp: new Date().toISOString()
+          }, null, 2)
+        }],
+        isError: true
+      };
+    }
+  }
+});
+
+===== agentic-flow/src/mcp/fastmcp/servers/http-sse.ts:280-301 =====
+
+// Tool: Get agent info
+server.addTool({
+  name: 'agentic_flow_agent_info',
+  description: 'Get detailed information about a specific agent including source, description, and system prompt preview',
+  parameters: z.object({
+    name: z.string().describe('Agent name to get information about')
+  }),
+  execute: async ({ name }) => {
+    try {
+      // Use execFileSync with array args to prevent shell injection from user-supplied `name`
+      const result = execFileSync('npx', ['--yes', 'agentic-flow', 'agent', 'info', name], {
+        encoding: 'utf-8',
+        maxBuffer: 5 * 1024 * 1024,
+        timeout: 30000
+      });
+
+      return {
+        content: [{
+          type: 'text',
+          text: result
+        }]
+
+===== agentic-flow/src/types/optional-modules.d.ts:1-48 =====
+// Declaration stubs for optional WASM/peer-to-peer packages
+// These are runtime-optional and may not be installed in all environments
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+declare module '@ruvector/tiny-dancer' {
+  const value: any;
+  export default value;
+  export = value;
+}
+declare module 'gun' {
+  const Gun: any;
+  export default Gun;
+  export = Gun;
+}
+declare module 'ruvector-onnx-embeddings-wasm' {
+  const value: any;
+  export default value;
+  export = value;
+}
+declare module '@ruvector/edge-full' {
+  const value: any;
+  export default value;
+  export = value;
+}
+declare module '@ruvector/edge-full/edge' {
+  const value: any;
+  export = value;
+}
+declare module '@ruvector/edge-full/graph' {
+  const value: any;
+  export = value;
+}
+declare module '@ruvector/edge-full/rvlite' {
+  const value: any;
+  export = value;
+}
+declare module '@ruvector/edge-full/sona' {
+  const value: any;
+  export = value;
+}
+declare module '@ruvector/edge-full/dag' {
+  const value: any;
+  export = value;
+}
+declare module '@ruvector/edge-full/onnx' {
+  const value: any;
+  export = value;
+}
+
+===== agentic-flow/src/utils/agentBoosterPreprocessor.ts:1-11 =====
+/**
+ * Agent Booster Pre-Processor
+ *
+ * Detects code editing intents in agent tasks and attempts Agent Booster
+ * pattern matching before falling back to LLM.
+ */
+
+import { spawnSync } from 'child_process';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { extname } from 'path';
+
+
+===== agentic-flow/src/utils/agentBoosterPreprocessor.ts:112-184 =====
+  /**
+   * Try to apply edit using Agent Booster
+   */
+  public async tryApply(intent: EditIntent): Promise<PreprocessorResult> {
+    if (!intent.filePath || !intent.originalCode || !intent.targetCode) {
+      return {
+        success: false,
+        method: 'llm_required',
+        reason: 'Missing file path or code'
+      };
+    }
+
+    try {
+      const language = this.detectLanguage(intent.filePath);
+
+      // Use spawnSync with argument array to prevent shell injection from `language`
+      const spawnResult = spawnSync(
+        'npx',
+        ['--yes', 'agent-booster@0.2.2', 'apply', '--language', language],
+        {
+          encoding: 'utf-8',
+          input: JSON.stringify({
+            code: intent.originalCode,
+            edit: intent.targetCode
+          }),
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: 10000
+        }
+      );
+
+      if (spawnResult.error) {
+        throw new Error(`spawnSync failed: ${spawnResult.error.message}`);
+      }
+      if (spawnResult.status !== 0 && !spawnResult.stdout) {
+        throw new Error(`agent-booster exited with code ${spawnResult.status}: ${spawnResult.stderr}`);
+      }
+      const result: string = spawnResult.stdout || spawnResult.stderr || '';
+
+      const parsed = JSON.parse(result);
+
+      if (parsed.success && parsed.confidence >= this.confidenceThreshold) {
+        // High confidence - use Agent Booster result
+        writeFileSync(intent.filePath, parsed.output);
+
+        return {
+          success: true,
+          method: 'agent_booster',
+          output: parsed.output,
+          latency: parsed.latency,
+          confidence: parsed.confidence,
+          strategy: parsed.strategy
+        };
+      } else {
+        // Low confidence - require LLM
+        return {
+          success: false,
+          method: 'llm_required',
+          confidence: parsed.confidence,
+          reason: `Agent Booster confidence too low (${(parsed.confidence * 100).toFixed(1)}%). Using LLM for complex edit.`
+        };
+      }
+    } catch (error: any) {
+      return {
+        success: false,
+        method: 'llm_required',
+        reason: `Agent Booster error: ${error.message}`
+      };
+    }
+  }
+
+  /**
+   * Extract file path from task description
+   */
+
+===== config/lint-staged.config.js:1-9 =====
+export default {
+  '*.{js,jsx,tsx}': ['eslint --fix --max-warnings 0'],
+  '*.ts': (filenames) => {
+    const nonDeclaration = filenames.filter((f) => !f.endsWith('.d.ts'));
+    if (nonDeclaration.length === 0) return [];
+    return [`eslint --fix --max-warnings 0 ${nonDeclaration.map((f) => `"${f}"`).join(' ')}`];
+  },
+  '*.{json,md,yml,yaml}': ['prettier --write'],
+};
+
+===== scripts/validate-commit-msg.js:1-8 =====
+import { readFileSync } from 'fs';
+const msg = readFileSync(process.argv[2] || '.git/COMMIT_EDITMSG', 'utf8').trim();
+const pattern = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\(.+\))?: .{1,100}/;
+if (!pattern.test(msg.split('\n')[0])) {
+  console.error('Commit message must follow Conventional Commits format.');
+  process.exit(1);
+}
+process.exit(0);

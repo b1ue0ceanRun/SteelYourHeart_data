@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-75h4-c557-j89r",
+  "summary": "The first patch added symlink-escape checking to FileDir::makeCorrectDir(), but the check only runs when the caller passes $fixed_homedir. DataDump.add() never passed it. The second patch passes it in DataDump.add() and also adds a symlink check in ExportCron before the root `chown -R`.",
+  "bypass_reasons": [
+    {
+      "check": "lib/Froxlor/Api/Commands/DataDump.php, DataDump::add(): calls FileDir::makeCorrectDir($customer['documentroot'] . '/' . $path) without the $fixed_homedir argument, so the symlink-walk and within-homedir checks the first patch added to makeCorrectDir() never run for export destinations.",
+      "bypass": "A customer with FTP/SSH access creates a symlink inside their docroot (e.g. `steal -> /var/customers/webs/victim` or `-> /etc`). They then call DataDump.add with path=\"steal\". The path passes the validation, which only rejects control characters, and makeSecurePath(). It is stored as destdir in a CREATE_CUSTOMER_DATADUMP task. ExportCron::handle() runs as root, follows the symlink with mkdir/mv, and finally runs `chown -R uid:gid destdir`. This recursively hands the symlink target (another customer's files, or /etc including passwd/shadow) to the attacker's UID/GID.",
+      "fixed_by": "lib/Froxlor/Api/Commands/DataDump.php, DataDump::add(): now calls FileDir::makeCorrectDir($customer['documentroot'] . '/' . $path, $customer['documentroot']). makeCorrectDir() therefore walks each path component and throws if any symlink points outside the customer's documentroot."
+    },
+    {
+      "check": "lib/Froxlor/Cron/System/ExportCron.php, ExportCron::handle(): runs `chown -R` as root on $data['destdir'] without checking whether destdir is a symlink at execution time. The first patch only validates in the API layer, at the time the task is scheduled.",
+      "bypass": "Even with API-side validation, a customer can schedule an export to a path that is not a symlink when DataDump.add runs (e.g. it doesn't exist yet). Before the hourly cron runs, they replace that path with a symlink to a victim directory or /etc. The cron then follows the symlink and recursively chowns the target to the attacker (a time-of-check/time-of-use race).",
+      "fixed_by": "lib/Freoxlor/Cron/System/ExportCron.php, ExportCron::handle(): before the final chown, it checks is_link(rtrim($data['destdir'], '/')). If destdir is a symlink, it logs an error and skips the `chown -R`."
+    }
+  ]
+}

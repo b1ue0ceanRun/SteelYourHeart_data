@@ -1,0 +1,2313 @@
+Determine whether the following code contains an exploitable authentication bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== class/class-mainwp-child-back-wp-up.php:1077-1181 =====
+    /**
+     * Verify nonce without session.
+     *
+     * @param string $nonce Nonce to verify.
+     * @param int    $action Action to perform.
+     *
+     * @return bool|int FALSE on failure. 1 or 2 on success.
+     */
+    protected function verify_nonce_without_session( $nonce, $action = - 1 ) { //phpcs:ignore -- NOSONAR - multi return 3rd compatible.
+        $nonce = (string) $nonce;
+        $user  = wp_get_current_user();
+        $uid   = (int) $user->ID;
+        if ( ! $uid ) {
+            $uid = apply_filters( 'nonce_user_logged_out', $uid, $action );
+        }
+
+        if ( empty( $nonce ) ) {
+            return false;
+        }
+
+        $i = wp_nonce_tick();
+
+        $result = false;
+
+        $expected = substr( wp_hash( $i . '|' . $action . '|' . $uid, 'nonce' ), - 12, 10 );
+        if ( hash_equals( $expected, $nonce ) ) {
+            $result = 1;
+        }
+
+        $expected = substr( wp_hash( ( $i - 1 ) . '|' . $action . '|' . $uid, 'nonce' ), - 12, 10 );
+        if ( hash_equals( $expected, $nonce ) ) {
+            $result = 2;
+        }
+
+        return $result;
+    }
+
+     /**
+     * MainWP BackWPup WP Die ajax handler.
+     *
+     * @param string $message Error message container.
+     * @return string Error message.
+     */
+    public static function mainwp_backwpup_wp_die_ajax_handler() {
+        return '__return_true';
+    }
+
+    /**
+     * BackWPup Ajax Working.
+     *
+     * @uses MainWP_Child_Back_WP_Up::wp_list_table_dependency()
+     * @uses \BackWPup_Page_Jobs::ajax_working()
+     *
+     * @return array Return success array[ success, response ]
+     */
+    protected function ajax_working() {
+
+        if ( ! isset( $_POST['settings'] ) || ! is_array( $_POST['settings'] ) || ! isset( $_POST['settings']['logfile'] ) || ! isset( $_POST['settings']['logpos'] ) ) {
+            return array( 'error' => esc_html__( 'Missing logfile or logpos.', 'mainwp-child' ) );
+        }
+
+        $_GET['logfile']      = isset( $_POST['settings']['logfile'] ) ? wp_unslash( $_POST['settings']['logfile'] ) : '';
+        $_GET['logpos']       = isset( $_POST['settings']['logpos'] ) ? wp_unslash( $_POST['settings']['logpos'] ) : '';
+        $_REQUEST['_wpnonce'] = wp_create_nonce( 'backwpupworking_ajax_nonce' );
+
+        $this->wp_list_table_dependency();
+
+        // We do this in order to not die when using wp_die.
+        if ( ! defined( 'DOING_AJAX' ) ) {
+
+            /**
+             * Checks whether ajax job is in progress.
+             *
+             * @const ( bool ) Default: true
+             * @source https://code-reference.mainwp.com/classes/MainWP.Child.MainWP_Child_Back_WP_Up.html
+             */
+            define( 'DOING_AJAX', true );
+        }
+
+        add_filter( 'wp_die_ajax_handler', array( __CLASS__ , 'mainwp_backwpup_wp_die_ajax_handler' ) );
+        remove_filter( 'wp_die_ajax_handler', '_ajax_wp_die_handler' );
+
+        ob_start();
+        \BackWPup_Page_Jobs::ajax_working();
+
+        $output = ob_get_contents();
+
+        ob_end_clean();
+
+        return array(
+            'success'  => 1,
+            'response' => $output,
+        );
+    }
+
+    /**
+     * Backup now.
+     *
+     * @uses MainWP_Child_Back_WP_Up::wp_list_table_dependency()
+     * @uses MainWP_Child_Back_WP_Up::check_backwpup_messages()
+     * @uses \BackWPup_Page_Jobs::load()
+     * @uses \BackWPup_Job::get_working_data()
+     *
+     * @return array Response array[ success, response, logfile ] or array[ error ]
+     */
+
+===== class/class-mainwp-child-back-wp-up.php:1742-1879 =====
+    /**
+     * Insert or update jobs.
+     *
+     * @uses BackWPup_Option::get_job_ids()
+     * @uses BackWPup_Option::get()
+     * @uses BackWPup_Option::update()
+     * @uses BackWPup_Admin::get_messages()
+     * @uses BackWPup_Admin::message()
+     * @uses BackWPup_Job::get_jobrun_url()
+     * @uses BackWPup_Page_Editjob::save_post_form()
+     * @uses MainWP_Child_Back_WP_Up::edit_form_post_save()
+     * @uses MainWP_Child_Back_WP_Up::check_backwpup_messages()
+     *
+     * @return array Response array containing job_id, changes & message array.
+     */
+    protected function insert_or_update_jobs() { // phpcs:ignore -- NOSONAR - complex.
+
+        $settings = isset( $_POST['settings'] ) ? wp_unslash( $_POST['settings'] ) : array();
+
+        if ( ! is_array( $settings ) || ! isset( $settings['value'] ) ) {
+            return array( 'error' => esc_html__( 'Missing array settings', 'mainwp-child' ) );
+        }
+
+        if ( ! isset( $settings['tab'] ) ) {
+            return array( 'error' => esc_html__( 'Missing tab', 'mainwp-child' ) );
+        }
+
+        if ( ! isset( $settings['job_id'] ) ) {
+            return array( 'error' => esc_html__( 'Missing job_id', 'mainwp-child' ) );
+        }
+
+        if ( ! class_exists( '\BackWPup' ) ) {
+            return array( 'error' => esc_html__( 'Install BackWPup on child website', 'mainwp-child' ) );
+        }
+
+        if ( $settings['job_id'] > 0 ) {
+            $job_id = intval( $settings['job_id'] );
+        } else {
+            // generate jobid if not exists.
+            $newjobid = \BackWPup_Option::get_job_ids();
+            sort( $newjobid );
+            $job_id = end( $newjobid ) + 1;
+        }
+
+        update_site_option( 'backwpup_messages', array() );
+
+        if ( isset( $settings['value']['backupdir'] ) && empty( $settings['value']['backupdir'] ) ) {
+            $backupdir = \BackWPup_Option::get( (int) $job_id, 'backupdir' );
+            if ( ! empty( $backupdir ) ) {
+                $settings['value']['backupdir'] = $backupdir;
+            }
+        }
+
+        // this assign not work with filter_input - INPUT_POST.
+        foreach ( $settings['value'] as $key => $val ) {
+            $_POST[ $key ] = $val;
+        }
+
+        if ( 'jobtype-FILE' === $settings['tab'] ) {
+            $this->edit_form_post_save( $settings['value'], $job_id );
+            $messages = \BackWPup_Admin::get_messages();
+            if ( empty( $messages['error'] ) ) {
+                $url = \BackWPup_Job::get_jobrun_url( 'runnowlink', $job_id );
+                \BackWPup_Admin::message( sprintf( esc_html__( 'Changes for job <i>%s</i> saved.', 'mainwp-child' ), \BackWPup_Option::get( $job_id, 'name' ) ) . ' <a href="' . network_admin_url( 'admin.php' ) . '?page=backwpupjobs">' . esc_html__( 'Jobs overview', 'mainwp-child' ) . '</a> | <a href="' . $url['url'] . '">' . esc_html__( 'Run now', 'mainwp-child' ) . '</a>' );
+            }
+        } elseif ( 'dest-DROPBOX' === $settings['tab'] ) {
+            unset( $settings['value'] );
+            if ( isset( $_POST['settings']['value']['dropboxdir'] ) ) {
+                $val = wp_unslash( $_POST['settings']['value']['dropboxdir'] );
+                if ( '%do-not-update%' === $val || '%do-not-update%/' === $val ) {
+                    $_POST['settings']['value']['dropboxdir'] = \BackWPup_Option::get( $job_id, 'dropboxdir' );
+                }
+            }
+        } else {
+            \BackWPup_Page_Editjob::save_post_form( $settings['tab'], $job_id );
+        }
+
+        $return = $this->check_backwpup_messages();
+
+        if ( isset( $return['error'] ) ) {
+            return array(
+                'success'       => 1,
+                'error_message' => esc_html__( 'Cannot save jobs: ' . $return['error'], 'mainwp-child' ),
+            );
+        }
+
+        if ( isset( $settings['value']['sugarrefreshtoken'] ) ) {
+            \BackWPup_Option::update( $job_id, 'sugarrefreshtoken', $settings['value']['sugarrefreshtoken'] );
+        }
+
+        if ( isset( $settings['value']['gdriverefreshtoken'] ) ) {
+            \BackWPup_Option::update( $job_id, 'gdriverefreshtoken', $settings['value']['gdriverefreshtoken'] );
+        }
+
+        if ( isset( $settings['value']['dbdumpspecialsetalltables'] ) && $settings['value']['dbdumpspecialsetalltables'] ) {
+            \BackWPup_Option::update( $job_id, 'dbdumpexclude', array() );
+        }
+
+        if ( isset( $settings['value']['dropboxtoken'] ) && isset( $settings['value']['dropboxroot'] ) ) {
+            \BackWPup_Option::update( $job_id, 'dropboxtoken', $settings['value']['dropboxtoken'] );
+            \BackWPup_Option::update( $job_id, 'dropboxroot', $settings['value']['dropboxroot'] );
+        }
+
+        $changes_array = array();
+
+        foreach ( $settings['value'] as $key => $val ) {
+            $temp_value = \BackWPup_Option::get( $job_id, $key );
+            if ( is_string( $temp_value ) ) {
+                if ( isset( $this->exclusions[ $settings['tab'] ] ) ) {
+                    if ( ! in_array( $key, $this->exclusions[ $settings['tab'] ] ) && strcmp( $temp_value, $val ) !== 0 ) {
+                        $changes_array[ $key ] = $temp_value;
+                    }
+                } elseif ( strcmp( $temp_value, $val ) !== 0 ) {
+                    $changes_array[ $key ] = $temp_value;
+                }
+            }
+        }
+
+        return array(
+            'success' => 1,
+            'job_id'  => $job_id,
+            'changes' => $changes_array,
+            'message' => $return['message'],
+        );
+    }
+
+
+    /**
+     * Update settings.
+     *
+     * @uses BackWPup_Page_Settings()
+     * @uses BackWPup_Page_Settings::save_post_form()
+     * @uses BackWPup_Pro_Settings_APIKeys::get_instance()
+     * @uses BackWPup_Pro_Settings_APIKeys::save_form()
+     * @uses MainWP_Child_Back_WP_Up::check_backwpup_messages()
+     *
+     * @return array Response array success, changes, message[].
+     */
+
+===== class/class-mainwp-child-callable.php:1046-1111 =====
+    /**
+     * Method disconnect()
+     *
+     * Disconnect the child site from the current MainWP Dashboard.
+     *
+     * @uses \MainWP\Child\MainWP_Helper::write()
+     */
+    public function disconnect() {
+
+        /**
+         * MainWP Child instance.
+         *
+         * @global object
+         */
+        global $mainWPChild;
+
+        $mainWPChild->delete_connection_data();
+
+        MainWP_Helper::write( array( 'result' => 'success' ) );
+    }
+
+
+    /**
+     * Method deactivate()
+     *
+     * Deactivate the MainWP Child plugin in the site.
+     *
+     * @uses \MainWP\Child\MainWP_Helper::errpr()
+     * @uses \MainWP\Child\MainWP_Helper::write()
+     */
+    public function deactivate() {
+
+        /**
+         * MainWP Child instance.
+         *
+         * @global object
+         */
+        global $mainWPChild;
+
+        include_once ABSPATH . 'wp-admin/includes/plugin.php'; // NOSONAR -- WP compatible.
+        deactivate_plugins( $mainWPChild->plugin_slug, true );
+        $information = array();
+        if ( is_plugin_active( $mainWPChild->plugin_slug ) ) {
+            MainWP_Helper::instance()->error( 'Plugin still active' );
+        }
+
+        /**
+         * MainWP Child instance.
+         *
+         * @global object
+         */
+        global $mainWPChild;
+
+        $mainWPChild->delete_connection_data();
+        $information['deactivated'] = true;
+        MainWP_Helper::write( $information );
+    }
+
+    /**
+     * Method api_backups_mysqldump()
+     *
+     * Fire off the action() function.
+     *
+     * @uses MainWP_Child_Api_Backups::action()
+     * @used-by \MainWP\Extensions\ApiBackups\MainWP_API_Backups_3rd_Party::api_backups_mysqldump()
+     */
+
+===== class/class-mainwp-child-ithemes-security.php:74-175 =====
+    /**
+     * Sync other data from $data[] and merge with $information[]
+     *
+     * @param array $information Returned response array for MainWP BackWPup Extension actions.
+     * @param array $data Other data to sync to $information array.
+     * @return array $information Returned information array with both sets of data.
+     *
+     * @throws Exception Catch Error.
+     */
+    public function sync_others_data( $information, $data = array() ) { //phpcs:ignore -- NOSONAR - complex ok.
+        if ( is_array( $data ) && isset( $data['ithemeExtActivated'] ) && ( 'yes' === $data['ithemeExtActivated'] ) ) {
+            try {
+                $information['syncIThemeData'] = array(
+                    'users_and_roles' => $this->get_available_admin_users_and_roles(),
+                );
+
+                global $itsec_lockout;
+
+                if ( $itsec_lockout ) {
+                    $lockout_query = array(
+                        'limit'   => 100,
+                        'current' => true,
+                        'order'   => 'DESC',
+                        'orderby' => 'lockout_start',
+                    );
+                    $lockouts = $itsec_lockout->get_lockouts( 'all', $lockout_query );
+                    if ( $lockouts ) {
+                        $information['syncIThemeData']['lockout_count'] = count( $lockouts );
+                    }
+                }
+
+
+                $request = new \WP_REST_Request( 'GET', '/ithemes-security/v1/site-scanner/scans' );
+
+                $range1 = \ITSEC_Core::get_current_time_gmt();
+                $range0 = strtotime( '-30 days', $range1 );
+
+
+                $request->set_query_params( [
+                    'after'  => \ITSEC_Lib::to_rest_date( $range0 ),
+                    'before' => \ITSEC_Lib::to_rest_date( $range1 ),
+                ] );
+
+                $response = rest_do_request( $request );
+                $scans = rest_get_server()->response_to_data( $response, true );
+
+
+                if ( is_array( $scans ) && count( $scans ) > 0 ) {
+                    $scan = current( $scans );
+                    if( is_array($scan ) && isset( $scan['time'] ) ){ // to fix error: "you cannot view site scans".
+                        $information['syncIThemeData']['scan_info'] = array(
+                            'time' => $scan['time'],
+                            'description' => $scan['description'],
+                            'status' => $scan['status'],
+                        );
+                    }
+                }
+
+
+                if ( class_exists( '\iThemesSecurity\Ban_Users\Database_Repository' ) ) {
+                    try{
+                        $repository = \ITSEC_Modules::get_container()->get( \iThemesSecurity\Ban_Users\Database_Repository::class );
+                        $information['syncIThemeData']['count_bans'] = $repository->count_bans( new \iThemesSecurity\Ban_Hosts\Filters() );
+                    } catch(\Exception $ex){ // NOSONAR - to catch 3r Exception.
+                        $information['syncIThemeData']['count_bans'] = 0;
+                    }
+                }
+
+                $information['syncIThemeData']['lockouts_host'] = $this->get_lockouts( 'host', true );
+                $information['syncIThemeData']['lockouts_user'] = $this->get_lockouts( 'user', true );
+                $information['syncIThemeData']['lockouts_username'] = $this->get_lockouts( 'username', true );
+
+
+            } catch ( MainWP_Exception $e ) {
+                error_log( $e->getMessage() ); // phpcs:ignore -- debug mode only.
+            }
+        }
+        return $information;
+    }
+
+    /**
+     * MainWP iThemes Security Extension actions.
+     *
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::set_showhide()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::save_settings()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::whitelist_release()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::backup_db()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::admin_user()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::change_database_prefix()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::reset_api_key()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::malware_scan()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::>purge_logs()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::file_change()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::release_lockout()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::update_module_status()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::wordpress_salts()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::file_permissions()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::reload_backup_exclude()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::security_site()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::activate_network_brute_force()
+     * @uses \MainWP\Child\MainWP_Helper::write()
+     */
+
+===== class/class-mainwp-child-jetpack-protect.php:255-287 =====
+    /**
+     * Get scan status.
+     *
+     * @return array $return scan result.
+     */
+    public function get_scan_status() {
+        $version_error = false;
+        try {
+            MainWP_Helper::instance()->check_classes_exists( '\Automattic\Jetpack\Protect\Status' );
+            MainWP_Helper::instance()->check_methods( '\Automattic\Jetpack\Protect\Status', 'get_status' );
+            return array(
+                'status' => \Automattic\Jetpack\Protect\Status::get_status(),
+            );
+        } catch ( MainWP_Exception $e ) {
+            $version_error = true;
+        }
+
+        if ( $version_error ) {
+            MainWP_Helper::instance()->check_classes_exists( '\Automattic\Jetpack\Protect_Status\Status' );
+            MainWP_Helper::instance()->check_methods( '\Automattic\Jetpack\Protect_Status\Status', 'get_status' );
+            return array(
+                'status' => \Automattic\Jetpack\Protect_Status\Status::get_status(),
+            );
+        }
+        return array();
+    }
+
+    /**
+     * Get list of all plugins except WPStaging.
+     *
+     * @param array $plugins All installed plugins.
+     * @return mixed Returned array of plugins without WPStaging included.
+     */
+
+===== class/class-mainwp-child-server-information.php:1227-1303 =====
+    /**
+     * Render the connection details page content.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::get_branding_title()
+     */
+    public static function render_connection_details() {
+        $branding_title = MainWP_Child_Branding::instance()->get_branding_title();
+        if ( '' === $branding_title ) {
+            $branding_title = 'MainWP';
+        }
+
+        /**
+         * Current user global.
+         *
+         * @global string
+         */
+        global $current_user;
+
+        $uniqueId = MainWP_Helper::get_site_unique_id();
+        $details  = array(
+            'siteurl'       => array(
+                'title' => esc_html__( 'Site URL', 'mainwp-child' ),
+                'value' => get_bloginfo( 'url' ),
+                'desc'  => get_bloginfo( 'url' ),
+            ),
+            'adminuser'     => array(
+                'title' => esc_html__( 'Administrator name', 'mainwp-child' ),
+                'value' => $current_user->user_login,
+                'desc'  => esc_html__( 'This is your Administrator username, however, you can use any existing Administrator username.', 'mainwp-child' ),
+            ),
+            'friendly_name' => array(
+                'title' => esc_html__( 'Friendly site name', 'mainwp-child' ),
+                'value' => get_bloginfo( 'name' ),
+                'desc'  => esc_html__( 'For the friendly site name, you can use any name, this is just a suggestion.', 'mainwp-child' ),
+            ),
+            'uniqueid'      => array(
+                'title' => esc_html__( 'Child unique security id', 'mainwp-child' ),
+                'value' => ! empty( $uniqueId ) ? $uniqueId : esc_html__( 'Leave the field blank', 'mainwp-child' ),
+                'desc'  => sprintf( esc_html__( 'Child unique security id is not required, however, since you have enabled it, you need to add it to your %s dashboard.', 'mainwp-child' ), stripslashes( $branding_title ) ),
+            ),
+            'verify_ssl'    => array(
+                'title' => esc_html__( 'Verify certificate', 'mainwp-child' ),
+                'value' => esc_html__( 'Yes', 'mainwp-child' ),
+                'desc'  => esc_html__( 'If there is an issue with SSL certificate on this site, try to set this option to No.', 'mainwp-child' ),
+            ),
+            'ssl_version'   => array(
+                'title' => esc_html__( 'SSL version', 'mainwp-child' ),
+                'value' => esc_html__( 'Auto Detect', 'mainwp-child' ),
+                'desc'  => esc_html__( 'Auto Detect', 'mainwp-child' ),
+            ),
+
+        );
+        // phpcs:disable WordPress.Security.EscapeOutput
+        ?>
+        <div class="connection-detail-info" id="connection_detail">
+            <h3><?php esc_html_e( 'Connection details', 'mainwp-child' ); ?></h3>
+            <p><?php printf( esc_html__( 'If you are trying to connect this child site to your %s Dashboard, you can use following details to do that. Please note that these are only suggested values.', 'mainwp-child' ), esc_html( stripslashes( $branding_title ) ) ); ?></p>
+            <table class="wp-list-table widefat" style="border: 0;border-spacing:0;">
+                <tbody>
+                    <?php
+                    foreach ( $details as $row ) {
+                        ?>
+                        <tr>
+                            <th style="width: 20%"><strong><?php echo esc_html( $row['title'] ); ?></strong></th>
+                            <td style="width: 20%"><strong><?php echo esc_html( $row['value'] ); ?></strong></td>
+                            <td><?php echo esc_html( $row['desc'] ); ?></td>
+                        </tr>
+                        <?php
+                    }
+                    ?>
+                </tbody>
+            </table>
+        </div>
+        <?php
+        // phpcs:enable
+    }
+}
+
+===== class/class-mainwp-child-stats.php:134-340 =====
+    /**
+     * Get Child Site Stats.
+     *
+     * @param array $information Holder for return array.
+     * @param bool  $exit_done Whether or not to exit the method. Default: true.
+     *
+     * @return array $information Child Site Stats.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Stats::update_external_settings()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_get_info()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_wp_update()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_plugin_update()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_theme_update()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_translation_updates()
+     * @uses \MainWP\Child\MainWP_Child_Stats::get_recent_number()
+     * @uses \MainWP\Child\MainWP_Child_Stats::scan_dir()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_get_categories()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_get_total_size()
+     * @uses \MainWP\Child\MainWP_Child_Stats::get_all_plugins_int()
+     * @uses \MainWP\Child\MainWP_Child_Stats::get_all_themes_int()
+     * @uses \MainWP\Child\MainWP_Child_Stats::get_health_check_site_status()
+     * @uses \MainWP\Child\MainWP_Child_Stats::stats_others_data()
+     * @uses \MainWP\Child\MainWP_Child_Stats::check_premium_updates()
+     * @uses \MainWP\Child\MainWP_Child_Branding::save_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Plugins_Check::may_outdate_number_change()
+     * @uses \MainWP\Child\MainWP_Child_Comments::get_recent_comments()
+     * @uses \MainWP\Child\MainWP_Child_Posts::get_recent_posts()
+     * @uses \MainWP\Child\MainWP_Child_DB::get_size()
+     * @uses \MainWP\Child\MainWP_Child_Users:::get_all_users_int()
+     * @uses \MainWP\Child\MainWP_Child_Plugins_Check::get_plugins_outdate_info()
+     * @uses \MainWP\Child\MainWP_Child_Themes_Check::get_themes_outdate_info()
+     * @uses \MainWP\Child\MainWP_Security::get_stats_security()
+     * @uses \MainWP\Child\MainWP_Connect::instance()::get_max_history()
+     * @uses \MainWP\Child\MainWP_Utility::get_lasttime_backup()
+     * @uses \MainWP\Child\MainWP_Utility::validate_mainwp_dir()
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     * @uses \MainWP\Child\MainWP_Helper::set_limit()
+     * @uses \MainWP\Child\MainWP_Helper::log_debug()
+     * @uses \MainWP\Child\MainWP_Helper::write()
+     * @uses \MainWP\Child\MainWP_Child_Branding::save_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Comments::get_recent_comments()
+     * @uses \MainWP\Child\MainWP_Child_DB::get_size()
+     * @uses \MainWP\Child\MainWP_Child_Misc::get_security_stats()
+     * @uses \MainWP\Child\MainWP_Child_Plugins_Check::may_outdate_number_change()
+     * @uses \MainWP\Child\MainWP_Child_Plugins_Check::get_plugins_outdate_info()
+     * @uses \MainWP\Child\MainWP_Child_Posts::get_all_posts()
+     * @uses \MainWP\Child\MainWP_Child_Themes_Check::get_themes_outdate_info()
+     * @uses \MainWP\Child\MainWP_Child_Users::get_all_users_int()
+     * @uses \MainWP\Child\MainWP_Connect::get_max_history()
+     */
+    public function get_site_stats( $information = array(), $exit_done = true ) { //phpcs:ignore -- NOSONAR - complex.
+
+        if ( $exit_done ) {
+            $this->update_external_settings();
+        }
+        // phpcs:disable WordPress.Security.NonceVerification
+        MainWP_Child_Branding::instance()->save_branding_options( 'branding_disconnected', '' );
+        if ( isset( $_POST['server'] ) ) {
+            $current_url = MainWP_Child_Keys_Manager::get_encrypted_option( 'mainwp_child_server' );
+            if ( $current_url !== $_POST['server'] ) {
+                MainWP_Child_Keys_Manager::update_encrypted_option( 'mainwp_child_server', ! empty( $_POST['server'] ) ? sanitize_text_field( wp_unslash( $_POST['server'] ) ) : '' );
+            }
+        }
+
+        MainWP_Child_Plugins_Check::may_outdate_number_change();
+
+        if ( isset( $_POST['child_actions_saved_days_number'] ) ) {
+            $days_number = intval( $_POST['child_actions_saved_days_number'] );
+            MainWP_Helper::update_option( 'mainwp_child_actions_saved_number_of_days', $days_number );
+        }
+
+        $others_sync = null;
+
+        if ( isset( $_POST['othersData'] ) ) {
+            $others_sync = isset( $_POST['othersData'] ) ? json_decode( stripslashes( wp_unslash( $_POST['othersData'] ) ), true ) : array(); //phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+            if ( ! is_array( $others_sync ) ) {
+                $others_sync = array();
+            }
+            $this->stats_before_sync_data( $others_sync );
+        }
+
+        $this->stats_get_info( $information );
+
+        include_once ABSPATH . '/wp-admin/includes/update.php'; // NOSONAR -- WP compatible.
+
+        $timeout = 3 * 60 * 60;
+        MainWP_Helper::set_limit( $timeout );
+
+        // Check for new versions.
+        $information['wp_updates'] = $this->stats_wp_update();
+
+        add_filter( 'default_option_active_plugins', array( &$this, 'default_option_active_plugins' ) );
+        add_filter( 'option_active_plugins', array( &$this, 'default_option_active_plugins' ) );
+
+        $premiumPlugins = array();
+        $premiumThemes  = array();
+
+        // First check for new premium updates.
+        $this->check_premium_updates( $information, $premiumPlugins, $premiumThemes );
+
+        remove_filter( 'default_option_active_plugins', array( &$this, 'default_option_active_plugins' ) );
+        remove_filter( 'option_active_plugins', array( &$this, 'default_option_active_plugins' ) );
+
+        $information['plugin_updates'] = $this->stats_plugin_update( $premiumPlugins );
+
+        $information['theme_updates'] = $this->stats_theme_update( $premiumThemes );
+
+        $information['translation_updates'] = $this->stats_translation_updates();
+
+        $information['recent_comments'] = MainWP_Child_Comments::get_instance()->get_recent_comments( array( 'approve', 'hold' ), 5 );
+
+        $recent_number = $this->get_recent_number();
+
+        $information['recent_posts']   = MainWP_Child_Posts::get_instance()->get_recent_posts( array( 'publish', 'draft', 'pending', 'trash', 'future' ), $recent_number );
+        $information['recent_pages']   = MainWP_Child_Posts::get_instance()->get_recent_posts( array( 'publish', 'draft', 'pending', 'trash', 'future' ), $recent_number, 'page' );
+        $information['securityIssues'] = MainWP_Security::get_stats_security();
+        $information['securityStats']  = MainWP_Child_Misc::get_instance()->get_security_stats( true );
+
+        // Directory listings!
+        $information['directories']     = isset( $_POST['scan_dir'] ) && ! empty( $_POST['scan_dir'] ) ? $this->scan_dir( ABSPATH, 3 ) : '';
+        $information['categories']      = $this->stats_get_categories( false ); // to compatible.
+        $information['categories_list'] = $this->stats_get_categories();
+
+        $totalsize = $this->stats_get_total_size();
+        if ( ! empty( $totalsize ) ) {
+            $information['totalsize'] = $totalsize;
+        }
+
+        $information['dbsize'] = MainWP_Child_DB::get_size();
+
+        $max_his                = MainWP_Connect::instance()->get_max_history();
+        $auths                  = get_option( 'mainwp_child_auth' );
+        $information['extauth'] = ( is_array( $auths ) && isset( $auths[ $max_his ] ) ? $auths[ $max_his ] : null );
+
+        $information['plugins'] = $this->get_all_plugins_int( false );
+        $information['themes']  = $this->get_all_themes_int( false );
+
+        if ( isset( $_POST['optimize'] ) && ( 1 === (int) $_POST['optimize'] ) ) {
+            $information['users'] = MainWP_Child_Users::get_instance()->get_all_users_int( 500 );
+        }
+
+        if ( ! empty( $_POST['primaryBackup'] ) ) {
+            $primary_bk = ! empty( $_POST['primaryBackup'] ) ? sanitize_text_field( wp_unslash( $_POST['primaryBackup'] ) ) : '';
+            $last_time  = MainWP_Utility::get_lasttime_backup( $primary_bk );
+            if ( false !== $last_time ) {
+                $information['primaryLasttimeBackup'] = $last_time; // to fix overwrite other last time primary backup.
+            }
+        }
+
+        $last_post = wp_get_recent_posts( array( 'numberposts' => absint( '1' ) ) );
+        if ( isset( $last_post[0] ) ) {
+            $last_post = $last_post[0];
+        }
+        if ( isset( $last_post ) && isset( $last_post['post_modified_gmt'] ) ) {
+            $information['last_post_gmt'] = strtotime( $last_post['post_modified_gmt'] );
+        }
+        $information['mainwpdir']               = ( MainWP_Utility::validate_mainwp_dir() ? 1 : - 1 );
+        $information['uniqueId']                = MainWP_Helper::get_site_unique_id();
+        $information['plugins_outdate_info']    = MainWP_Child_Plugins_Check::instance()->get_plugins_outdate_info();
+        $information['themes_outdate_info']     = MainWP_Child_Themes_Check::instance()->get_themes_outdate_info();
+        $information['health_site_status']      = $this->get_health_check_site_status();
+        $information['child_site_actions_data'] = MainWP_Child_Actions::get_actions_data();
+
+        if ( isset( $_POST['user'] ) ) {
+            $user = get_user_by( 'login', sanitize_text_field( wp_unslash( $_POST['user'] ) ) );
+            if ( $user && property_exists( $user, 'ID' ) && $user->ID ) {
+                $information['admin_nicename']  = $user->data->user_nicename;
+                $information['admin_useremail'] = $user->data->user_email;
+            }
+        }
+
+        try {
+            do_action( 'mainwp_child_site_stats' );
+        } catch ( MainWP_Exception $e ) {
+            MainWP_Helper::log_debug( $e->getMessage() );
+        }
+
+        if ( isset( $_POST['othersData'] ) ) {
+            $this->stats_others_data( $information );
+        }
+
+        if ( isset( $_POST['pingnonce'] ) ) {
+            $nonce   = sanitize_text_field( wp_unslash( $_POST['pingnonce'] ) );
+            $current = get_option( 'mainwp_child_pingnonce' );
+            if ( 0 !== strcmp( $nonce, $current ) ) {
+                MainWP_Helper::update_option( 'mainwp_child_pingnonce', $nonce );
+            }
+        }
+
+
+        // still generate if regverify the connect user disabled pw auth.
+        if ( ! empty( $_POST['sync_regverify'] ) ) {
+            $information['regverify_info'] = MainWP_Connect::instance()->validate_register( false, 'generate' );
+        }
+
+        if ( $exit_done ) {
+            MainWP_Helper::write( $information );
+        }
+        // phpcs:enable WordPress.WP.AlternativeFunctions
+        return $information;
+    }
+
+    /**
+     * Process before sync data.
+     *
+     * @param array $others_data Others sync data.
+     */
+
+===== class/class-mainwp-child-wp-cli-command.php:1-86 =====
+<?php
+/**
+ * MainWP-Child-CLI
+ *
+ * This file extends the WP-CLI and provides a set of SubCommands to Control your
+ * Child Sites that are added to the MainWP Child.
+ *
+ * @package     MainWP/Child
+ */
+
+namespace MainWP\Child;
+
+// Exit if access directly.
+if ( ! defined( 'WP_CLI' ) ) {
+    return; // Nconstant_name: OSONAR - jump to avoid CLI.
+}
+
+/**
+ * Class MainWP_Child_WP_CLI_Command
+ *
+ * @package MainWP\Child
+ */
+class MainWP_Child_WP_CLI_Command extends \WP_CLI_Command { // phpcs:ignore Generic.Classes.OpeningBraceSameLine.ContentAfterBrace -- NOSONAR.
+
+    /**
+     * Method init()
+     *
+     * Initiate the MainWP CLI after all Plugins have loaded.
+     */
+    public static function init() {
+        add_action( 'plugins_loaded', array( static::class, 'init_wpcli_commands' ), 99999 );
+    }
+
+    /**
+     * Method init_wpcli_commands
+     *
+     * Adds the MainWP WP CLI Commands via WP_CLI::add_command
+     */
+    public static function init_wpcli_commands() {
+        \WP_CLI::add_command( 'mainwp-child', static::class );
+    }
+
+    /**
+     * Settings.
+     *
+     * ## OPTIONS
+     *
+     * [--disable-pwd-auth]
+     *  : Disable connect passwd authentication
+     *
+     *
+     * ## EXAMPLES
+     *
+     *     wp mainwp-child settings --disable-pwd-auth [<username>] [<disabled>].
+     *
+     * ## Synopsis [--disable-pwd-auth] [<username>] [<disabled>].
+     *
+     * @param array $args Function arguments.
+     * @param array $assoc_args Function associate arguments.
+     */
+    public function settings( $args, $assoc_args ) {
+
+        if ( isset( $assoc_args['disable-pwd-auth'] ) ) {
+            if ( empty( $args ) || empty( $args[0] ) ) {
+                \WP_CLI::error( 'Please enter the username to apply this setting. A valid username is required to proceed.' );
+                 return true;
+            } else {
+                $user_name = $args[0];
+                $user      = get_user_by( 'login', $user_name );
+
+                if ( ! $user || empty( $user->ID ) ) {
+                    \WP_CLI::error( 'The username you entered does not match any account. Please verify the username and try again.' );
+                    return true;
+                }
+
+                $disabled = ! isset( $args[1] ) || '1' === $args[1] ? true : false;
+
+                update_user_option( $user->ID, 'mainwp_child_user_enable_passwd_auth_connect', $disabled ? 0 : 1 );
+                \WP_CLI::success( 'Your changes have been saved successfully!' );
+            	return true;
+            }
+        }
+
+        \WP_CLI::error( 'Invalid arguments. Please try again, or contact support if the issue persists.' );
+    }
+}
+
+===== class/class-mainwp-child.php:21-142 =====
+/**
+ * Class MainWP_Child
+ *
+ * Manage all MainWP features.
+ */
+class MainWP_Child {
+
+    /**
+     * Public static variable containing the latest MainWP Child plugin version.
+     *
+     * @var string MainWP Child plugin version.
+     */
+    public static $version = '5.3-RC1'; // NOSONAR - not IP.
+
+    /**
+     * Private variable containing the latest MainWP Child update version.
+     *
+     * @var string MainWP Child update version.
+     */
+    private $update_version = '1.6';
+
+    /**
+     * Public variable containing the MainWP Child plugin slug.
+     *
+     * @var string MainWP Child plugin slug.
+     */
+    public $plugin_slug;
+
+    /**
+     * MainWP_Child constructor.
+     *
+     * Run any time class is called.
+     *
+     * @param resource $plugin_file MainWP Child plugin file.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::save_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Plugins_Check::instance()
+     * @uses \MainWP\Child\MainWP_Child_Themes_Check::instance()
+     * @uses \MainWP\Child\MainWP_Child_Updates::get_instance()
+     * @uses \MainWP\Child\MainWP_Client_Report::init()
+     * @uses \MainWP\Child\MainWP_Clone::init()
+     * @uses \MainWP\Child\MainWP_Connect::check_other_auth()
+     * @uses \MainWP\Child\MainWP_Pages::init()
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     * @uses \MainWP\Child\MainWP_Utility::run_saved_snippets()
+     * @uses \MainWP\Child\MainWP_Utility::get_class_name()
+     */
+    public function __construct( $plugin_file ) {
+        $this->update();
+        $this->load_all_options();
+
+        $this->plugin_slug = plugin_basename( $plugin_file );
+
+        add_action( 'template_redirect', array( $this, 'template_redirect' ) );
+        add_action( 'activated_plugin', array( $this, 'hook_activated_plugin' ) );
+        add_action( 'init', array( &$this, 'init_check_login' ), 1 );
+        add_action( 'init', array( &$this, 'parse_init' ), 9999 );
+        add_action( 'init', array( &$this, 'localization' ), 33 );
+        add_action( 'admin_init', array( &$this, 'admin_init' ) );
+        add_action( 'plugin_action_links_mainwp-child/mainwp-child.php', array( &$this, 'plugin_settings_link' ) );
+
+        // support for better detection for premium plugins.
+        add_action( 'pre_current_active_plugins', array( MainWP_Child_Updates::get_instance(), 'detect_premium_themesplugins_updates' ) );
+
+        // support for better detection for premium themes.
+        add_action( 'core_upgrade_preamble', array( MainWP_Child_Updates::get_instance(), 'detect_premium_themesplugins_updates' ) );
+
+        MainWP_Pages::get_instance()->init();
+
+        // Initiate MainWP Cache Control class.
+        MainWP_Child_Cache_Purge::instance();
+
+        // Initiate MainWP Child API Backups class.
+        MainWP_Child_Api_Backups::instance();
+
+        if ( is_admin() ) {
+            MainWP_Helper::update_option( 'mainwp_child_plugin_version', static::$version, 'yes' );
+        }
+
+        MainWP_Connect::instance()->check_other_auth();
+
+        MainWP_Clone::instance()->init();
+        MainWP_Client_Report::instance()->init();
+        MainWP_Child_Plugins_Check::instance();
+        MainWP_Child_Themes_Check::instance();
+        MainWP_Utility::instance()->run_saved_snippets();
+
+        if ( defined( 'WP_CLI' ) && WP_CLI ) {
+            MainWP_Child_WP_CLI_Command::init();
+        }
+
+        /**
+         * Initiate Branding Options.
+         */
+        if ( ! get_option( 'mainwp_child_pubkey' ) ) {
+            MainWP_Child_Branding::instance()->save_branding_options( 'branding_disconnected', 'yes' );
+        }
+
+        if ( defined( 'DOING_CRON' ) && DOING_CRON && isset( $_GET['mainwp_child_run'] ) && ! empty( $_GET['mainwp_child_run'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification
+            add_action( 'init', array( MainWP_Utility::get_class_name(), 'cron_active' ), PHP_INT_MAX );
+        }
+
+        /**
+         * Action to response data result.
+         *
+         * @since 4.3
+         */
+        add_action( 'mainwp_child_write', array( MainWP_Helper::class, 'write' ) );
+
+        add_filter( 'mainwp_child_create_action_nonce', array( MainWP_Utility::class, 'hook_create_nonce_action' ), 10, 2 );
+        add_filter( 'mainwp_child_verify_authed_acion_nonce', array( MainWP_Utility::class, 'hook_verify_authed_action_nonce' ), 10, 2 );
+        add_filter( 'mainwp_child_get_ping_nonce', array( MainWP_Utility::class, 'hook_get_ping_nonce' ), 10, 2 );
+        add_filter( 'mainwp_child_get_encrypted_option', array( MainWP_Child_Keys_Manager::class, 'hook_get_encrypted_option' ), 10, 3 );
+    }
+
+    /**
+     * Method load_all_options()
+     *
+     * Load all MainWP Child plugin options.
+     *
+     * @return array|bool Return array of options or false on failure.
+     */
+
+===== class/class-mainwp-child.php:254-320 =====
+    /**
+     * Method template_redirect()
+     *
+     * Handle the template redirect for 404 maintenance alerts.
+     */
+    public function template_redirect() {
+        MainWP_Utility::instance()->send_maintenance_alert();
+    }
+
+    /**
+     * Method hook_activated_plugin()
+     *
+     * @param  mixed $plugin
+     * @return void
+     */
+    public function hook_activated_plugin( $plugin ) {
+        if ( $plugin === plugin_basename( MAINWP_CHILD_FILE ) && ( ! defined( 'DOING_CRON' ) || ! DOING_CRON ) ) {
+            $branding = MainWP_Child_Branding::instance()->is_branding();
+            if ( ! $branding ) {
+                wp_safe_redirect( 'options-general.php?page=mainwp_child_tab' );
+                exit();
+            }
+        }
+    }
+
+    /**
+     * Method parse_init()
+     *
+     * Parse the init hook.
+     *
+     * @return void
+     *
+     * @uses \MainWP\Child\MainWP_Child_Callable::init_call_functions()
+     * @uses \MainWP\Child\MainWP_Clone::request_clone_funct()
+     * @uses \MainWP\Child\MainWP_Connect::parse_login_required()
+     * @uses \MainWP\Child\MainWP_Connect::register_site()
+     * @uses \MainWP\Child\MainWP_Connect::auth()
+     * @uses \MainWP\Child\MainWP_Connect::parse_init_auth()
+     * @uses \MainWP\Child\MainWP_Security::fix_all()
+     * @uses \MainWP\Child\MainWP_Utility::fix_for_custom_themes()
+     */
+    public function parse_init() {
+        // phpcs:disable WordPress.Security.NonceVerification
+        if ( isset( $_REQUEST['cloneFunc'] ) ) {
+            $valid_clone = MainWP_Clone::instance()->request_clone_funct();
+            if ( ! $valid_clone ) {
+                return;
+            }
+        }
+
+        // if login required.
+        if ( isset( $_REQUEST['login_required'] ) && ( '1' === $_REQUEST['login_required'] ) && isset( $_REQUEST['user'] ) ) {
+            $valid_login_required = MainWP_Connect::instance()->parse_login_required();
+            // return if login required are not valid, if login is valid will redirect to admin side.
+            if ( ! $valid_login_required ) {
+                return;
+            }
+        }
+
+        MainWP_Security::fix_all();
+
+        // Register does not require auth, so we register here.
+        if ( isset( $_POST['function'] ) && 'register' === $_POST['function'] ) {
+            MainWP_Helper::maybe_set_doing_cron();
+            MainWP_Utility::fix_for_custom_themes();
+            MainWP_Connect::instance()->register_site(); // register the site and exit.
+        }
+
+===== class/class-mainwp-child.php:364-509 =====
+    /**
+     * Method admin_init()
+     *
+     * If the current user is administrator initiate the admin ajax.
+     *
+     * @uses \MainWP\Child\MainWP_Clone::init_ajax()
+     */
+    public function admin_init() {
+        if ( MainWP_Helper::is_admin() && is_admin() ) {
+            MainWP_Clone::instance()->init_ajax();
+        }
+        MainWP_Child_Actions::get_instance()->init_hooks();
+
+        if ( empty( get_option( 'mainwp_child_pubkey' ) ) ) {
+            $ttl_pubkey = (int) get_option( 'mainwp_child_ttl_active_unconnected_site', 20 );
+            if ( ! empty( $ttl_pubkey ) ) {
+                $lasttime_active = get_option( 'mainwp_child_lasttime_not_connected' );
+                if ( empty( $lasttime_active ) ) {
+                    MainWP_Helper::update_option( 'mainwp_child_lasttime_not_connected', time() );
+                } elseif ( $lasttime_active < time() - $ttl_pubkey * MINUTE_IN_SECONDS ) {
+                    include_once ABSPATH . '/wp-admin/includes/plugin.php'; // NOSONAR -- WP compatible.
+                    delete_option( 'mainwp_child_lasttime_not_connected' );
+                    deactivate_plugins( $this->plugin_slug, true );
+                }
+            }
+        }
+    }
+
+    /**
+     * Method parse_init_extensions()
+     *
+     * Parse MainWP Extension initiations.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::branding_init()
+     * @uses \MainWP\Child\MainWP_Client_Report::creport_init()
+     * @uses \MainWP\Child\MainWP_Child_IThemes_Security::ithemes_init()
+     * @uses \MainWP\Child\MainWP_Child_Updraft_Plus_Backups::updraftplus_init()
+     * @uses \MainWP\Child\MainWP_Child_Back_Up_WordPress::init()
+     * @uses \MainWP\Child\MainWP_Child_WP_Rocket::init()
+     * @uses \MainWP\Child\MainWP_Child_Back_WP_Up::init()
+     * @uses \MainWP\Child\MainWP_Child_Back_Up_Buddy::instance()
+     * @uses \MainWP\Child\MainWP_Child_Wordfence::wordfence_init()
+     * @uses \MainWP\Child\MainWP_Child_Timecapsule::init()
+     * @uses \MainWP\Child\MainWP_Child_Staging::init()
+     * @uses \MainWP\Child\MainWP_Child_Pagespeed::init()
+     * @uses \MainWP\Child\MainWP_Child_Links_Checker::init()
+     * @uses \MainWP\Child\MainWP_Child_WPvivid_BackupRestore::init()
+     */
+    private function parse_init_extensions() {
+        MainWP_Child_Branding::instance()->branding_init();
+        MainWP_Client_Report::instance()->creport_init();
+        MainWP_Child_IThemes_Security::instance()->ithemes_init();
+        MainWP_Child_Updraft_Plus_Backups::instance()->updraftplus_init();
+        MainWP_Child_Back_Up_WordPress::instance()->init();
+        MainWP_Child_WP_Rocket::instance()->init();
+        MainWP_Child_Back_WP_Up::instance()->init();
+        MainWP_Child_Back_Up_Buddy::instance();
+        MainWP_Child_Wordfence::instance()->wordfence_init();
+        MainWP_Child_Timecapsule::instance()->init();
+        MainWP_Child_Staging::instance()->init();
+        MainWP_Child_Pagespeed::instance()->init();
+        MainWP_Child_Links_Checker::instance()->init();
+        MainWP_Child_WPvivid_BackupRestore::instance()->init();
+        MainWP_Child_DB_Updater::instance();
+        MainWP_Child_Jetpack_Protect::instance();
+        MainWP_Child_Jetpack_Scan::instance();
+        MainWP_Custom_Post_Type::instance();
+    }
+
+
+    /**
+     * Method activation()
+     *
+     * Activate the MainWP Child plugin and delete unwanted data.
+     *
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     */
+    public function activation() {
+        delete_option( 'mainwp_child_lasttime_not_connected' ); // delete if existed.
+    }
+
+    /**
+     * Method deactivation()
+     *
+     * Deactivate the MainWP Child plugin.
+     *
+     * @param bool $deact Whether or not to deactivate pugin. Default: true.
+     */
+    public function deactivation( $deact = true ) {
+
+        delete_option( 'mainwp_child_lasttime_not_connected' ); // delete if existed.
+
+        $mu_plugin_enabled = apply_filters( 'mainwp_child_mu_plugin_enabled', false );
+        if ( $mu_plugin_enabled ) {
+            return;
+        }
+
+        if ( $deact ) {
+            do_action( 'mainwp_child_deactivation' );
+        }
+    }
+
+    /**
+     * Method delete_connection_data()
+     *
+     * Delete connection data.
+     *
+     * @param bool $check_must_use Check must use before delete data.
+     */
+    public function delete_connection_data( $check_must_use = true ) {
+
+        if ( $check_must_use ) {
+            $mu_plugin_enabled = apply_filters( 'mainwp_child_mu_plugin_enabled', false );
+            if ( $mu_plugin_enabled ) {
+                return;
+            }
+        }
+
+        $to_delete   = array(
+            'mainwp_child_pubkey',
+            'mainwp_child_nonce',
+            'mainwp_security',
+            'mainwp_child_server',
+            'mainwp_child_connected_admin',
+        );
+        $to_delete[] = 'mainwp_ext_snippets_enabled';
+        $to_delete[] = 'mainwp_ext_code_snippets';
+        $to_delete[] = 'mainwp_child_openssl_sign_algo';
+
+        foreach ( $to_delete as $delete ) {
+            if ( get_option( $delete ) ) {
+                delete_option( $delete );
+                wp_cache_delete( $delete, 'options' );
+            }
+        }
+    }
+
+    /**
+     * Method plugin_settings_link()
+     *
+     * On the plugins page add a link to the MainWP settings page.
+     *
+     * @param array $actions An array of plugin action links. Should include `deactivate`.
+     *
+     * @return array
+     */
+
+===== class/class-mainwp-connect.php:12-41 =====
+/**
+ * Class MainWP_Connect
+ *
+ * Manage connection between MainWP Dashboard and the child site.
+ */
+class MainWP_Connect { //phpcs:ignore -- NOSONAR - multi methods.
+
+    /**
+     * Public static variable to hold the single instance of the class.
+     *
+     * @var mixed Default null
+     */
+    public static $instance = null;
+
+    private $connect_user = null;
+
+    /**
+     * Private variable to hold the max history value.
+     *
+     * @var int $maxHistory Max history.
+     */
+    private $maxHistory = 5;
+
+    /**
+     * Method get_class_name()
+     *
+     * Get class name.
+     *
+     * @return string __CLASS__ Class name.
+     */
+
+===== class/class-mainwp-connect.php:60-387 =====
+    /**
+     * Method register_site()
+     *
+     * Register the current WordPress site thus generating teh public key.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::save_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Stats::get_site_stats()
+     * @uses \MainWP\Child\MainWP_Helper::instance()->error()
+     * @uses \MainWP\Child\MainWP_Helper::is_ssl_enabled()
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     */
+    public function register_site() { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+
+        /**
+         * Current user global.
+         *
+         * @global string
+         */
+        global $current_user;
+
+        $information = array();
+        // phpcs:disable WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+        // Check if the user is valid & login.
+        if ( ! isset( $_POST['user'] ) || ! isset( $_POST['pubkey'] ) ) {
+            MainWP_Helper::instance()->error( sprintf( esc_html__( 'Public key could not be set. Please make sure that the OpenSSL library has been configured correctly on your MainWP Dashboard. For additional help, please check this %1$shelp document%2$s.', 'mainwp-child' ), '<strong><a href="https://kb.mainwp.com/docs/cant-connect-website-getting-the-invalid-request-error-message/" target="_blank">', '</a></strong>' ) );
+        }
+
+        // Already added - can't readd. Deactivate plugin.
+        if ( get_option( 'mainwp_child_pubkey' ) ) {
+
+            // Set disconnect status to yes here, it will empty after reconnected.
+            MainWP_Child_Branding::instance()->save_branding_options( 'branding_disconnected', 'yes' );
+            MainWP_Helper::instance()->error( esc_html__( 'Public key already set. Please deactivate & reactivate the MainWP Child plugin on the child site and try again.', 'mainwp-child' ) );
+        }
+
+        $uniqueId = MainWP_Helper::get_site_unique_id();
+        // Check the Unique Security ID.
+        if ( '' !== $uniqueId ) {
+            if ( ! isset( $_POST['uniqueId'] ) || ( '' === $_POST['uniqueId'] ) ) {
+                MainWP_Helper::instance()->error( esc_html__( 'This child site is set to require a unique security ID. Please enter it before the connection can be established.', 'mainwp-child' ) );
+            } elseif ( $uniqueId !== $_POST['uniqueId'] ) {
+                MainWP_Helper::instance()->error( esc_html__( 'The unique security ID mismatch! Please correct it before the connection can be established.', 'mainwp-child' ) );
+            }
+        }
+
+        // Check SSL Requirement.
+        if ( ! MainWP_Helper::is_ssl_enabled() && ( ! defined( 'MAINWP_ALLOW_NOSSL_CONNECT' ) || ! MAINWP_ALLOW_NOSSL_CONNECT ) ) {
+            MainWP_Helper::instance()->error( esc_html__( 'OpenSSL library is required on the child site to set up a secure connection.', 'mainwp-child' ) );
+        }
+
+        // Check Curl SSL Requirement.
+        if ( ! MainWP_Child_Server_Information_Base::get_curl_support() ) {
+            MainWP_Helper::instance()->error( esc_html__( 'cURL Extension not enabled on the child site server. Please contact your host support and have them enabled it for you.', 'mainwp-child' ) );
+        }
+
+        if ( ! empty( $_POST['user'] ) && ! $this->is_verified_register( wp_unslash( $_POST['user'] ) ) ) {
+            if ( isset( $_POST['regverify'] ) ) {
+                MainWP_Helper::instance()->error( esc_html__( 'Failed to reconnect to the site. Please remove the site and add it again.', 'mainwp-child' ), 'reconnect_failed' );
+            } else {
+                MainWP_Helper::instance()->error( esc_html__( 'Unable to connect to the site. Please verify that your Admin Username and Password are correct and try again.', 'mainwp-child' ) );
+            }
+        }
+
+        // Check if the user exists and if yes, check if it's Administartor user.
+        if ( empty( $_POST['user'] ) || ! $this->login( wp_unslash( $_POST['user'] ) ) ) {
+            MainWP_Helper::instance()->error( esc_html__( 'Unexisting administrator user. Please verify that it is an existing administrator.', 'mainwp-child' ) );
+        }
+        if ( ! MainWP_Helper::is_admin() ) {
+            MainWP_Helper::instance()->error( esc_html__( 'User is not an administrator. Please use an administrator user to establish the connection.', 'mainwp-child' ) );
+        }
+
+        // Update the mainwp_child_pubkey option.
+        MainWP_Helper::update_option( 'mainwp_child_pubkey', ( isset( $_POST['pubkey'] ) ? base64_encode( wp_unslash( $_POST['pubkey'] ) ) : '' ), 'yes' ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions -- base64_encode function is used for the backwards compatibility.
+
+        // Save the server.
+        MainWP_Child_Keys_Manager::update_encrypted_option( 'mainwp_child_server', ! empty( $_POST['server'] ) ? wp_unslash( $_POST['server'] ) : '' );
+
+        // Save the nonce.
+        MainWP_Helper::update_option( 'mainwp_child_nonce', 0 );
+
+        MainWP_Helper::update_option( 'mainwp_child_connected_admin', $current_user->user_login, 'yes' );
+
+        // register success.
+        $new_verify = $this->may_be_generate_register_verify();
+        if ( ! empty( $new_verify ) ) {
+            $information['regverify'] = $new_verify; // get reg verify value.
+        }
+
+        $information['register'] = 'OK';
+        $information['uniqueId'] = MainWP_Helper::get_site_unique_id();
+        $information['user']     = isset( $_POST['user'] ) ? sanitize_text_field( wp_unslash( $_POST['user'] ) ) : '';
+
+         // phpcs:enable WordPress.Security.NonceVerification, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+        MainWP_Child_Stats::get_instance()->get_site_stats( $information ); // get stats and exit.
+    }
+
+
+    /**
+     * Method validate_register().
+     *
+     * @param  string $key_value Key & value.
+     * @param  string $act Action.
+     * @param  string $user_name.
+     *
+     * @return mixed
+     */
+    public function validate_register( $key_value, $act = 'verify', $user_name = false  ) { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+
+        $user_id = 0;
+
+        if ( ! empty( $user_name ) ) {
+            $user    = get_user_by( 'login', $user_name );
+            $user_id = $user ? $user->ID : false;
+        } else {
+            $user    = $this->get_connected_user();
+            $user_id = $user ? $user->ID : false;
+        }
+
+        if ( empty( $user_id ) ) {
+            return false;
+        }
+
+        $_values = get_user_option( 'mainwp_child_user_verified_registers', $user_id );
+
+        $saved_values = ! empty( $_values ) ? json_decode( $_values, true ) : array();
+
+        if ( ! is_array( $saved_values ) ) {
+            $saved_values = array();
+        }
+
+        $verify_key     = '';
+        $verify_secrect = '';
+
+        if ( ! empty( $key_value ) && false !== strpos( $key_value, '-' ) ) {
+            list( $verify_key, $verify_secrect ) = explode( '-', $key_value );
+        }
+
+        $gen_verify = '';
+
+        if ( 'verify' === $act ) {
+            $found_secure = '';
+            $hash_key     = hash_hmac( 'sha256', $verify_key, 'register-verify' );
+            foreach ( $saved_values as $info ) {
+                if ( is_array( $info ) && ! empty( $info['hash_key'] ) && $hash_key === $info['hash_key'] ) {
+                    $found_secure = $info['secure'];
+                    break;
+                }
+            }
+            return ! empty( $found_secure ) && hash_equals( $found_secure, $verify_secrect );
+        } elseif ( 'generate' === $act ) {
+            $gen_values     = $this->generate_verify_hash();
+            $saved_values[] = array(
+                'hash_key' => $gen_values['hash_key'],
+                'secure'   => $gen_values['secure'],
+                'date'     => gmdate( 'Y-m-d H:i:s' ),
+            );
+            $gen_verify     = $gen_values['key'] . '-' . $gen_values['secure'];
+        } elseif ( 'remove' === $act ) {
+            if ( ! empty( $saved_values ) ) {
+                array_pop( $saved_values );
+            }
+        } else {
+            return false;
+        }
+
+        if ( 5 < count( $saved_values ) ) {
+            array_shift( $saved_values );
+        }
+
+        update_user_option( $user_id, 'mainwp_child_user_verified_registers', wp_json_encode( $saved_values ) );
+
+        if ( ! empty( $gen_verify ) ) {
+            return $gen_verify;
+        }
+    }
+
+    /**
+     * Method is_verified_register().
+     *
+     * @param  string $user_name User name.
+     *
+     * @return bool
+     */
+    public function is_verified_register( $user_name ) { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+
+        if ( ! $this->is_enabled_user_passwd_auth( $user_name ) ) {
+            return true; // not enable passwd auth, then return true.
+        }
+
+        $user_pwd = isset( $_POST['userpwd'] ) ? trim( rawurldecode( $_POST['userpwd'] ) ) : ''; //phpcs:ignore -- NOSONAR - ok.
+        $reg_verify = isset( $_POST['regverify'] ) ? sanitize_text_field(wp_unslash( $_POST['regverify'] )) : ''; //phpcs:ignore -- NOSONAR - ok.
+
+        $is_valid_pwd = -1;
+
+        if ( ! empty( $user_pwd ) ) {
+            $is_valid_pwd = $this->is_valid_user_pwd( $user_name, $user_pwd );
+            return $is_valid_pwd ? true : false;
+        }
+
+        $is_dash_version_older_than_ver53 = empty( $_POST['mainwpver'] ) || version_compare( $_POST['mainwpver'], '5.3', '<' ) ? true : false;
+
+        if ( empty( $reg_verify ) && $this->is_never_verify_register( $user_name ) && $is_dash_version_older_than_ver53 ) {
+            // set it is valid one time.
+            return true;
+        }
+
+        $is_valid_regis = $this->validate_register( $reg_verify, 'verify', $user_name );
+
+        return $is_valid_regis ? true : false;
+    }
+
+
+    /**
+     * Method is_enabled_user_passwd_auth().
+     *
+     * @param  string $user_name User name.
+     *
+     * @return bool
+     */
+    public function is_enabled_user_passwd_auth( $user_name ) {
+        $user = get_user_by( 'login', $user_name );
+        if ( ! $user ) {
+            return true;
+        }
+        $enable_pwd_auth_connect = get_user_option( 'mainwp_child_user_enable_passwd_auth_connect', $user->ID );
+        if ( false === $enable_pwd_auth_connect || '1' === $enable_pwd_auth_connect ) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Method may_be_generate_register_verify().
+     *
+     * @return string
+     */
+    private function may_be_generate_register_verify() { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+
+        $is_dash_version_older_than_ver53 = empty( $_POST['mainwpver'] ) || version_compare( $_POST['mainwpver'], '5.3', '<' ) ? true : false;
+
+        if ( $is_dash_version_older_than_ver53 ) {
+            return false; // not genereate verify registers for dashboard version before 5.2.
+        }
+
+        $reg_verify = isset( $_POST['regverify'] ) ? sanitize_text_field(wp_unslash( $_POST['regverify'] )) : ''; //phpcs:ignore -- NOSONAR - ok.
+
+        if ( empty( $reg_verify ) ) {
+            return $this->validate_register( false, 'generate' );
+        }
+
+        $is_valid_regis = $this->validate_register( $reg_verify );
+
+        if ( $is_valid_regis ) { // do not need to generate.
+            return false;
+        }
+
+        // generate a new one, in case connection was validated.
+        return $this->validate_register( $reg_verify, 'generate' );
+    }
+
+    /**
+     * Method is_valid_user_pwd()
+     *
+     * Parse inistial authentication.
+     *
+     * @param  string $username Admin login name.
+     * @param  string $pwd Admin password.
+     *
+     * @return bool ture|false.
+     */
+    public function is_valid_user_pwd( $username, $pwd ) { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+        $user = get_user_by( 'login', $username );
+        if ( $user && ! empty( $user->user_pass ) ) {
+            return wp_check_password( $pwd, $user->user_pass, $user->ID );
+        }
+        return false;
+    }
+
+
+    /**
+     * Method generate_verify_hash()
+     *
+     * Generates a random hash to be used when generating the key and secret.
+     *
+     * @return array Returns.
+     */
+    private function generate_verify_hash() {
+        $key = MainWP_Helper::rand_str_key();
+        return array(
+            'key'      => $key,
+            'secure'   => MainWP_Helper::rand_str_key(),
+            'hash_key' => hash_hmac( 'sha256', $key, 'register-verify' ),
+        );
+    }
+
+    /**
+     * Method is_never_verify_register()
+     *
+     * @param  string $username Admin login name.
+     *
+     * @return bool ture|false.
+     */
+    public function is_never_verify_register( $user_name ) { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+        $user = get_user_by( 'login', $user_name );
+        if ( $user && ! empty( $user->ID ) ) {
+            $_values      = get_user_option( 'mainwp_child_user_verified_registers', $user->ID );
+            $saved_values = ! empty( $_values ) ? json_decode( $_values, true ) : array();
+            if ( ! is_array( $saved_values ) ) {
+                $saved_values = array();
+            }
+            return empty( $saved_values ) ? true : false;
+        }
+        return false;
+    }
+
+    /**
+     * Method parse_init_auth()
+     *
+     * Parse inistial authentication.
+     *
+     * @param  bool $auth True is authenticated, false if not.
+     *
+     * @return bool ture|false.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Callable::is_callable_function()
+     * @uses \MainWP\Child\MainWP_Child_Callable::is_callable_function_no_auth()
+     * @uses \MainWP\Child\MainWP_Helper::instance()->error()
+     */
+
+===== class/class-mainwp-connect.php:916-920 =====
+    public function check_login() { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+    // phpcs:disable WordPress.Security.NonceVerification
+        if ( ! isset( $_POST['mainwpsignature'] ) || empty( $_POST['mainwpsignature'] ) ) {
+            return false;
+        }
+
+===== class/class-mainwp-connect.php:1011-1088 =====
+    /**
+     * Method login()
+     *
+     * The login process handler.
+     *
+     * @param  string $username Contains the account username.
+     * @param  bool   $doAction If true, run 'wp_login' action aftr the login.
+     *
+     * @used-by MainWP_Child::check_login() Auto-login user to the child site when the Open WP Admin feature from the MainWP Dashboard is used.
+     *
+     * @return bool true|false
+     */
+    public function login( $username, $doAction = false ) { // phpcs:ignore -- NOSONAR - multi return.
+
+        /**
+         * Current user global.
+         *
+         * @global string
+         */
+        global $current_user;
+
+        // Logout if required.
+        if ( isset( $current_user->user_login ) ) {
+            if ( $current_user->user_login === $username ) {
+
+                // to fix issue multi user session.
+                $user_id = wp_validate_auth_cookie();
+                if ( $user_id && $user_id === $current_user->ID ) {
+                    $this->check_compatible_connect_info();
+                    return true;
+                }
+
+                wp_set_auth_cookie( $current_user->ID );
+
+                $this->check_compatible_connect_info();
+                return true;
+            }
+            do_action( 'wp_logout' );
+        }
+
+        $user = get_user_by( 'login', $username );
+        if ( $user ) {
+            wp_set_current_user( $user->ID );
+            wp_set_auth_cookie( $user->ID );
+            if ( $doAction ) {
+                do_action( 'wp_login', $user->user_login );
+            }
+
+            $logged_in = ( is_user_logged_in() && $current_user->user_login === $username );
+
+            if ( $logged_in ) {
+                $this->check_compatible_connect_info();
+            }
+
+            $this->connect_user = $user;
+
+            return $logged_in;
+        }
+
+        return false;
+    }
+
+    /**
+     * Method get_connected_user()
+     */
+
+    public function get_connected_user() {
+        return $this->connect_user;
+    }
+
+    /**
+     * Method check_other_auth()
+     *
+     * Check other authentication methods.
+     *
+     * @uses \MainWP\Child\MainWP_Helper::rand_string()
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     */
+
+===== class/class-mainwp-connect.php:1147-1163 =====
+    /**
+     * Method check_compatible_connect_info()
+     *
+     * Check check compatible connected info.
+     */
+    public function check_compatible_connect_info() {
+        global $current_user;
+        $con_username = isset( $_POST['user'] ) ? wp_unslash( $_POST['user'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput,InputNotSanitized,WordPress.Security.NonceVerification
+        if ( ! empty( $con_username ) && $current_user->user_login === $con_username ) {
+            $connected_admin = get_option( 'mainwp_child_connected_admin', '' );
+            if ( empty( $connected_admin ) ) {
+                // to comparable.
+                MainWP_Helper::update_option( 'mainwp_child_connected_admin', $con_username, 'yes' );
+            }
+        }
+    }
+}
+
+===== class/class-mainwp-helper.php:524-564 =====
+    /**
+     * Method rand_string()
+     *
+     * Generate random string.
+     *
+     * @param int $length Contains the string lenghts.
+     *
+     * @return string $str Generated random string.
+     */
+    public static function rand_string( $length ) {
+        if ( ! function_exists( '\wp_generate_password' ) ) {
+            include_once ABSPATH . WPINC . '/pluggable.php'; // NOSONAR -- WP compatible.
+        }
+        return \wp_generate_password( $length, false );
+    }
+
+    /**
+     * Method rand_str_key()
+     *
+     * Generates a random string to be used when generating the consumer key and secret.
+     *
+     * @return string Returns.
+     */
+    public static function rand_str_key() {
+
+        if ( ! function_exists( 'openssl_random_pseudo_bytes' ) ) {
+            return sha1( wp_rand() ); // NOSONAR - safe for keys.
+        }
+
+        return bin2hex( openssl_random_pseudo_bytes( 20 ) ); // @codingStandardsIgnoreLine
+    }
+
+    /**
+     * Method return_bytes()
+     *
+     * Convert value to bytes.
+     *
+     * @param string $val Contains the value to convert to bytes.
+     *
+     * @return string $val Value converted to bytes.
+     */
+
+===== class/class-mainwp-helper.php:829-843 =====
+    public static function is_admin( $user = null ) {
+
+        if ( null === $user ) {
+            $user = wp_get_current_user();
+        }
+
+        if ( empty( $user ) || empty( $user->ID ) ) {
+            return false;
+        }
+        if ( ( property_exists( $user, 'wp_user_level' ) && 10 === (int) $user->wp_user_level ) || ( isset( $user->user_level ) && 10 === (int) $user->user_level ) || static::current_user_has_role( 'administrator', $user ) ) {
+            return true;
+        }
+
+        return false;
+    }
+
+===== class/class-mainwp-pages.php:81-177 =====
+    /**
+     * Initiate actions and filters.
+     */
+    public function init() {
+        add_action( 'admin_init', array( &$this, 'admin_init' ) );
+        add_action( 'admin_menu', array( &$this, 'admin_menu' ) );
+        add_action( 'admin_notices', array( &$this, 'admin_notice' ) );
+        add_filter( 'plugin_row_meta', array( &$this, 'plugin_row_meta' ), 10, 2 );
+    }
+
+
+    /**
+     * Show disconnected admin notice.
+     *
+     * Show the Warning notice in case the site is not connected to MainWP Dashboard.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::get_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Branding::is_branding()
+     */
+    public function admin_notice() {
+        // Admin Notice...
+        if ( ! get_option( 'mainwp_child_pubkey' ) && MainWP_Helper::is_admin() && is_admin() ) {
+            $branding_opts  = MainWP_Child_Branding::instance()->get_branding_options();
+            $child_name     = ( '' === $branding_opts['branding_preserve_title'] ) ? 'MainWP Child' : $branding_opts['branding_preserve_title'];
+            $dashboard_name = ( '' === $branding_opts['branding_preserve_title'] ) ? 'MainWP Dashboard' : $branding_opts['branding_preserve_title'] . ' Dashboard';
+
+            $msg = '<div style="background:#ffffff;padding:20px;margin:20px 20px 20px 2px;border:1px solid #f4f4f4;">';
+            if ( ! MainWP_Child_Branding::instance()->is_branding() ) {
+                $msg .= '<div style="width:105px;float:left;margin-right:20px">';
+                $msg .= '<img alt="MainWP Icon" style="max-width:105px" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4NCjwhLS0gR2VuZXJhdG9yOiBBZG9iZSBJbGx1c3RyYXRvciAyNi4zLjEsIFNWRyBFeHBvcnQgUGx1Zy1JbiAuIFNWRyBWZXJzaW9uOiA2LjAwIEJ1aWxkIDApICAtLT4NCjxzdmcgdmVyc2lvbj0iMS4xIiBpZD0iTGF5ZXJfMSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgeD0iMHB4IiB5PSIwcHgiDQoJIHZpZXdCb3g9IjAgMCAxNzAgMTcwIiBzdHlsZT0iZW5hYmxlLWJhY2tncm91bmQ6bmV3IDAgMCAxNzAgMTcwOyIgeG1sOnNwYWNlPSJwcmVzZXJ2ZSI+DQo8c3R5bGUgdHlwZT0idGV4dC9jc3MiPg0KCS5zdDB7ZmlsbDojN0ZCMTAwO30NCgkuc3Qxe2ZpbGw6I0ZGRkZGRjt9DQo8L3N0eWxlPg0KPGc+DQoJPGNpcmNsZSBjbGFzcz0ic3QwIiBjeD0iODUiIGN5PSI4NSIgcj0iNzguNjciLz4NCgk8Zz4NCgkJPGNpcmNsZSBjbGFzcz0ic3QxIiBjeD0iODUiIGN5PSIzNy44IiByPSIxNS43MyIvPg0KCQk8cG9seWdvbiBjbGFzcz0ic3QxIiBwb2ludHM9IjExMS43NSwxMzIuMiA4NSwxNDcuOTQgNTguMjUsMTMyLjIgODUsMjIuMDYgCQkiLz4NCgk8L2c+DQo8L2c+DQo8L3N2Zz4NCg==" />';
+                $msg .= '</div>';
+            }
+            $msg .= '<div style="font-size:1.5em;font-weight:bolder;margin-bottom:16px;">' . esc_html( $child_name ) . esc_html__( ' Plugin is Actived', 'mainwp-child' ) . '</div>';
+            $msg .= '<div style="font-size:1.2em;margin-bottom:8px">' . esc_html__( 'This site is now ready for connection. Please proceed with the connection process from your ', 'mainwp-child' ) . esc_html( $dashboard_name ) . ' ' . esc_html__( 'to start managing the site. ', 'mainwp-child' ) . '</div>';
+            $msg .= '<div style="font-size:1.2em;margin-bottom:8px">' . sprintf( esc_html__( 'If you need assistance, refer to our %1$sdocumentation%2$s.', 'mainwp-child' ), '<a href="https://kb.mainwp.com/docs/add-site-to-your-dashboard/" target="_blank">', '</a>' ) . '</div>';
+            if ( ! MainWP_Child_Branding::instance()->is_branding() ) {
+                $msg .= '<div style="font-size:1.2em;">' . esc_html__( 'For additional security options, visit the ', 'mainwp-child' ) . esc_html( $child_name ) . sprintf( esc_html__( ' %1$splugin settings%2$s. ', 'maiwnip-child' ), '<a href="admin.php?page=mainwp_child_tab">', '</a>' ) . '</div>';
+                $msg .= '<div style="clear:both"></div>';
+            }
+            $msg .= '</div>';
+            echo $msg; //phpcs:ignore -- NOSONAR - ok
+        }
+
+        if ( isset( $_GET['page'] ) && 'mainwp_child_tab' === $_GET['page'] && isset( $_GET['message'] ) ) {
+
+            $message = '';
+
+            if ( '1' === wp_unslash( $_GET['message'] ) ) {
+                $message = __( 'Disconnected the Site from Dashboard.', 'mainwp-child' );
+            } elseif ( '2' === wp_unslash( $_GET['message'] ) ) {
+                $message = __( 'Settings have been saved successfully.', 'mainwp-child' );
+            }
+
+            if ( ! empty( $message ) ) {
+                ?>
+                <div>
+                <div class="notice notice-success settings-error is-dismissible">
+                    <p><?php echo esc_html( $message ); ?></p><button type="button" class="notice-dismiss">
+                    <span class="screen-reader-text"><?php esc_html_e( 'Dismiss this notice.', 'mainwp-child' ); ?></span></button>
+                </div>
+                <?php
+            }
+        }
+    }
+
+    /**
+     * Method admin_init().
+     */
+    public function admin_init() { //phpcs:ignore -- NOSONAR - complex method.
+
+        if ( isset( $_POST['nonce-disconnect'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nonce-disconnect'] ) ), 'child-settings-disconnect' ) ) {
+            global $mainWPChild;
+            $mainWPChild->delete_connection_data( false );
+            delete_option( 'mainwp_child_lasttime_not_connected' ); // reset.
+            wp_safe_redirect( 'options-general.php?page=mainwp_child_tab&message=1' );
+        }
+
+        // phpcs:disable WordPress.Security.NonceVerification
+        if ( isset( $_POST['submit'] ) && isset( $_POST['nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nonce'] ) ), 'child-settings' ) ) {
+            if ( isset( $_POST['requireUniqueSecurityId'] ) ) {
+                MainWP_Helper::update_option( 'mainwp_child_uniqueId', MainWP_Helper::rand_string( 12 ) );
+            } else {
+                MainWP_Helper::update_option( 'mainwp_child_uniqueId', '' );
+            }
+            MainWP_Helper::update_option( 'mainwp_child_ttl_active_unconnected_site', ! empty( $_POST['mainwp_child_active_time_for_unconnected_site'] ) ? intval( $_POST['mainwp_child_active_time_for_unconnected_site'] ) : 0 );
+            update_user_option( get_current_user_id(), 'mainwp_child_user_enable_passwd_auth_connect', ! empty( $_POST['mainwp_child_user_enable_pwd_auth_connect'] ) ? 1 : 0 );
+            wp_safe_redirect( 'options-general.php?page=mainwp_child_tab&message=2' );
+        }
+        // phpcs:enable
+    }
+
+
+    /**
+     * Add and remove Admin Menu Items dependant upon Branding settings.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::get_branding_options()
+     */
+
+===== class/class-mainwp-pages.php:295-327 =====
+    /**
+     * MainWP Child Plugin meta data.
+     *
+     * @param array  $plugin_meta Plugin meta.
+     * @param string $plugin_file Plugin file.
+     *
+     * @return mixed The filtered value after all hooked functions are applied to it.
+     */
+    public function plugin_row_meta( $plugin_meta, $plugin_file ) {
+
+        /**
+         * MainWP Child instance.
+         *
+         * @global object
+         */
+        global $mainWPChild;
+
+        if ( ! $mainWPChild || $mainWPChild->plugin_slug !== $plugin_file ) {
+            return $plugin_meta;
+        }
+        return apply_filters( 'mainwp_child_plugin_row_meta', $plugin_meta, $plugin_file, $mainWPChild->plugin_slug );
+    }
+
+    /**
+     * Render MainWP Child Plugin pages.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::get_branding_options()
+     * @uses \MainWP\Child\MainWP_Child_Server_Information::render_page()
+     * @uses \MainWP\Child\MainWP_Child_Server_Information::render_connection_details()
+     * @uses \MainWP\Child\MainWP_Clone_Page::render()
+     * @uses \MainWP\Child\MainWP_Clone_Page::render_normal_restore()
+     * @uses \MainWP\Child\MainWP_Clone_Page::render_restore()
+     */
+
+===== class/class-mainwp-pages.php:399-775 =====
+    /**
+     * Render page header.
+     *
+     * @param string $shownPage Page shown.
+     * @param bool   $subpage Whether or not a subpage. Default: true.
+     * @param bool   $show_clone_funcs Whether or not to show clone tabs.
+     *
+     * @uses \MainWP\Child\MainWP_Child_Branding::get_branding_options()
+     */
+    public static function render_header( $shownPage, $subpage = true, &$show_clone_funcs = true ) { // phpcs:ignore -- NOSONAR - Current complexity is the only way to achieve desired results, pull request solutions appreciated.
+        $tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+
+        if ( ! empty( $tab ) ) {
+            $shownPage = $tab;
+        }
+
+        if ( empty( $shownPage ) ) {
+            $shownPage = 'settings';
+        }
+
+        $branding_opts = MainWP_Child_Branding::instance()->get_branding_options();
+
+        $hide_settings          = isset( $branding_opts['remove_setting'] ) && $branding_opts['remove_setting'] ? true : false;
+        $hide_restore           = isset( $branding_opts['remove_restore'] ) && $branding_opts['remove_restore'] ? true : false;
+        $hide_server_info       = isset( $branding_opts['remove_server_info'] ) && $branding_opts['remove_server_info'] ? true : false;
+        $hide_connection_detail = isset( $branding_opts['remove_connection_detail'] ) && $branding_opts['remove_connection_detail'] ? true : false;
+
+        $sitesToClone = get_option( 'mainwp_child_clone_sites' );
+
+        // put here to support hooks to show header.
+        $is_connected_admin = false;
+        $connected          = ! empty( get_option( 'mainwp_child_pubkey' ) ) ? true : false;
+        if ( $connected ) {
+            $current_user = wp_get_current_user();
+            if ( $current_user ) {
+                $is_connected_admin = get_option( 'mainwp_child_connected_admin' ) === $current_user->user_login ? true : false;
+            }
+        }
+        $show_clone_funcs = $connected && $is_connected_admin ? true : false;
+
+        ?>
+        <style type="text/css">
+            .settings_page_mainwp_child_tab #wpwrap,
+            .settings_page_mainwp-reports-settings #wpwrap {
+
+            }
+
+            #mainwp-child-settings-page-content {
+                margin: 20px 20px 0 0;
+                background: #FFFFFF;
+                border: 1px solid #E7EEF6;
+            }
+
+            #mainwp-child-settings-page-content p {
+                font-size: 15px;
+            }
+            #mainwp-child-settings-page-content h4 {
+                font-size: 1.2em;
+            }
+
+            #mainwp-child-settings-page-navigation {
+                background: #2D3B44;
+            }
+
+            #mainwp-child-settings-page-tabs {
+                padding: 20px;
+            }
+
+            #mainwp-child-settings-page-navigation .nav-tab {
+                background: #2D3B44;
+                color: #FFFFFF;
+                border: none;
+                margin: 0;
+                padding: 1em;
+            }
+
+            #mainwp-child-settings-page-navigation .nav-tab:hover {
+                background: #3a4c58;
+            }
+
+            #mainwp-child-settings-page-navigation .nav-tab-active {
+                background: #4682b4;
+            }
+
+            .mainwp-hidden {
+                display: none;
+            }
+
+            /* The switch - the box around the slider */
+            .mainwp-toggle {
+                position: relative;
+                display: inline-block;
+                width: 49px;
+                height: 21px;
+                margin-right: 1em;
+            }
+
+            /* Hide default HTML checkbox */
+            .mainwp-toggle input {
+                opacity: 0;
+                width: 0;
+                height: 0;
+            }
+
+            /* The slider */
+            .mainwp-slider {
+                position: absolute;
+                cursor: pointer;
+                top: 0;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                background-color: rgba(0, 0, 0, 0.05);
+                -webkit-transition: .4s;
+                transition: .4s;
+                border-radius: 11px;
+            }
+
+            .mainwp-slider:before {
+                position: absolute;
+                content: "";
+                height: 21px;
+                width: 21px;
+                background: #fff linear-gradient(transparent, rgba(0, 0, 0, 0.05));
+                box-shadow: 0 1px 2px 0 rgba(34, 36, 38, 0.15), 0 0 0 1px rgba(34, 36, 38, 0.15) inset;
+                -webkit-transition: .4s;
+                transition: .4s;
+                border-radius: 11px;
+            }
+
+            .mainwp-toggle input:checked + .mainwp-slider {
+                background: #7fb100;
+            }
+
+            .mainwp-toggle input:checked + .mainwp-slider:before {
+                -webkit-transform: translateX(28px);
+                -ms-transform: translateX(28px);
+                transform: translateX(28px);
+            }
+
+            .mainwp-button {
+                background-color: #7fb100;
+                border: none;
+                color: #ffffff !important;
+                border-radius: 15px;
+                padding: 0.78571429em 1.5em 0.78571429em;
+                cursor: pointer;
+                font-weight: bolder;
+                font-size:1em;
+            }
+
+            .mainwp-basic-button {
+                background-color: #4682b4;
+                border: none;
+                color: #ffffff !important;
+                border-radius: 15px;
+                padding: 0.78571429em 1.5em 0.78571429em;
+                cursor: pointer;
+                font-weight: bolder;
+                font-size:1em;
+            }
+            .mainwp-basic-button:disabled {
+                background-color: #4682b4;
+                opacity: 0.45;
+            }
+
+            .mainwp-number-field {
+                margin: 0;
+                outline: none;
+                -webkit-appearance: none;
+                -webkit-tap-highlight-color: rgba(255, 255, 255, 0);
+                line-height: 1.21428571em !important;
+                padding: 0.67857143em 1em !important;
+                font-size: 1em !important;
+                background: #fff;
+                border: 1px solid rgba(34, 36, 38, 0.15) !important;
+                color: rgba(0, 0, 0, 0.87);
+                border-radius: 0.28571429rem !important;
+            }
+
+        </style>
+
+        <div class="" id="mainwp-child-settings-page">
+            <h1><?php echo esc_html( null === static::$brandingTitle ? 'MainWP Child' : static::$brandingTitle ); ?></h1>
+            <div class="" id="mainwp-child-settings-page-content">
+                <div class="" id="mainwp-child-settings-page-navigation">
+                    <?php if ( ! $hide_settings ) : ?>
+                        <a class="nav-tab pos-nav-tab <?php echo ( 'settings' === $shownPage ) ? 'nav-tab-active' : ''; ?>" tab-slug="settings" href="<?php echo $subpage ? 'options-general.php?page=mainwp_child_tab&tab=settings' : '#'; ?>"><?php esc_html_e( 'Settings', 'mainwp-child' ); ?></a>
+                    <?php endif; ?>
+                    <?php if ( ! $hide_restore && $show_clone_funcs ) : ?>
+                        <a class="nav-tab pos-nav-tab <?php echo ( 'restore-clone' === $shownPage ) ? 'nav-tab-active' : ''; ?>" tab-slug="restore-clone" href="<?php echo $subpage ? 'options-general.php?page=mainwp_child_tab&tab=restore-clone' : '#'; ?>"><?php echo esc_html__( 0 !== (int) $sitesToClone ? 'Restore / Clone' : 'Restore', 'mainwp-child' ); ?></a>
+                    <?php endif; ?>
+                    <?php if ( ! $hide_server_info ) : ?>
+                        <a class="nav-tab pos-nav-tab <?php echo ( 'server-info' === $shownPage ) ? 'nav-tab-active' : ''; ?>" tab-slug="server-info" href="<?php echo $subpage ? 'options-general.php?page=mainwp_child_tab&tab=server-info' : '#'; ?>"><?php esc_html_e( 'Server Information', 'mainwp-child' ); ?></a>
+                    <?php endif; ?>
+                    <?php if ( ! $hide_connection_detail ) : ?>
+                        <a class="nav-tab pos-nav-tab <?php echo ( 'connection-detail' === $shownPage ) ? 'nav-tab-active' : ''; ?>" tab-slug="connection-detail" href="<?php echo $subpage ? 'options-general.php?page=mainwp_child_tab&tab=connection-detail' : '#'; ?>"><?php esc_html_e( 'Connection Details', 'mainwp-child' ); ?></a>
+                    <?php endif; ?>
+                    <?php if ( isset( static::$subPages ) && is_array( static::$subPages ) ) : ?>
+                        <?php foreach ( static::$subPages as $subPage ) : ?>
+                            <a class="nav-tab pos-nav-tab <?php echo ( $shownPage === $subPage['slug'] ) ? 'nav-tab-active' : ''; ?>" tab-slug="<?php echo esc_attr( $subPage['slug'] ); ?>" href="options-general.php?page=<?php echo esc_html( rawurlencode( $subPage['page'] ) ); ?>"><?php echo esc_html( $subPage['title'] ); ?></a>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    <div style="clear:both"></div>
+                </div>
+                <div style="clear:both"></div>
+                <div class="" id="mainwp-child-settings-page-tabs">
+
+        <script type="text/javascript">
+            jQuery( document ).ready( function () {
+                $hideMenu = jQuery( '#menu-settings li a .mainwp-hidden' );
+                $hideMenu.each( function() {
+                    jQuery( this ).closest( 'li' ).hide();
+                } );
+
+                var $tabs = jQuery( '#mainwp-child-settings-page-navigation' );
+
+                $tabs.on( 'click', 'a', function () {
+                    if ( jQuery( this ).attr( 'href' ) !=='#' )
+                        return true;
+
+                    jQuery( '#mainwp-child-settings-page-navigation > a' ).removeClass( 'nav-tab-active' );
+                    jQuery( this ).addClass( 'nav-tab-active' );
+                    jQuery( '.mainwp-child-setting-tab' ).hide();
+                    var _tab = jQuery( this ).attr( 'tab-slug' );
+                    jQuery( '.mainwp-child-setting-tab.' + _tab ).show();
+                    return false;
+                } );
+            } );
+        </script>
+
+        <?php
+    }
+
+    /**
+     * Render page footer.
+     */
+    public static function render_footer() {
+        ?>
+                </div>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * Render connection settings sub page.
+     *
+     * @uses \MainWP\Child\MainWP_Helper::update_option()
+     */
+    public function render_settings() {
+        $branding_title = MainWP_Child_Branding::instance()->get_branding_title();
+        if ( '' === $branding_title ) {
+            $branding_title = 'MainWP';
+        } else {
+            $branding_title = stripslashes( $branding_title );
+        }
+
+        $uniqueId   = MainWP_Helper::get_site_unique_id();
+        $time_limit = get_option( 'mainwp_child_ttl_active_unconnected_site', 20 );
+
+        $enable_pwd_auth_connect = get_user_option( 'mainwp_child_user_enable_passwd_auth_connect' );
+
+        if ( false === $enable_pwd_auth_connect ) {
+            $enable_pwd_auth_connect = 1;
+            update_user_option( get_current_user_id(), 'mainwp_child_user_enable_passwd_auth_connect', 1 );
+        }
+
+        ?>
+        <h2 style="font-size:1.5em"><?php esc_html_e( 'Connection Security Settings', 'mainwp-child' ); ?></h2>
+        <p><?php esc_html_e( 'Configure the plugin to best suit your security and connection needs.', 'mainwp-child' ); ?></p>
+        <br/>
+        <form method="post" action="options-general.php?page=mainwp_child_tab">
+            <header class="section-header">
+                <h3><?php esc_html_e( 'Password Authentication - Initial Connection Security', 'mainwp-child' ); ?></h3>
+                <hr/>
+            </header>
+            <p><?php esc_html_e( $branding_title . ' requests that you connect using an admin account and password for the initial setup. Rest assured, your password is never stored by your Dashboard and never sent to ' . $branding_title . '.com. Once this initial connection is complete, your ' . $branding_title . ' Dashboard generates a secure Public and Private key pair (2048 bits) using OpenSSL, allowing future connections without needing your password again. For added security, you can even change this admin password once connected just be sure not to delete the admin account, as this would disrupt the connection.', 'mainwp-child' ); ?></p>
+            <h4><strong><?php esc_html_e( 'Dedicated ' . $branding_title . ' Admin Account', 'mainwp-child' ); ?></strong></h4>
+            <p><?php esc_html_e( 'For further security, we recommend creating a dedicated admin account specifically for ' . $branding_title . '. This \'' . $branding_title . ' Admin\' account can be used exclusively by ' . $branding_title . ', allowing you to easily track any actions performed by the plugin. To set this up, go to Users to create the account, then return to your Dashboard to connect it.', 'mainwp-child' ); ?></p>
+            <h4><strong><?php esc_html_e( 'Disabling Password Security', 'mainwp-child' ); ?></strong></h4>
+            <p><?php esc_html_e( 'If you prefer not to use password security, you can disable it by unchecking the box below. Make sure this child site is ready to connect before turning off this feature.', 'mainwp-child' ); ?></p>
+            <p>
+            <?php
+            if ( MainWP_Child_Branding::instance()->is_branding() ) {
+                esc_html_e( 'If you have additional questions, please refer to this Knowledge Base article or contact ' . $branding_title . ' Support.', 'mainwp-child' );
+            } else {
+                printf(  esc_html__( 'If you have additional questions, please %srefer to this Knowledge Base article%s or %scontact MainWP Support%s.', 'mainwp-child' ), '<a href="https://kb.mainwp.com/docs/mainwp-connection-security/#password-authentication" target="_blank">', '</a>', '<a href="https://mainwp.com/mainwp-support/" target="_blank">', '</a>' );
+            }
+            ?>
+            </p>
+            <table class="form-table">
+                <tbody>
+                    <tr>
+                        <th scope="row" style="width:300px"><?php esc_html_e( 'Require Password Authentication', 'mainwp-child' ); ?></th>
+                        <td>
+                        <label for="mainwp_child_user_enable_pwd_auth_connect" class="mainwp-toggle">
+                            <input type="checkbox" name="mainwp_child_user_enable_pwd_auth_connect" id="mainwp_child_user_enable_pwd_auth_connect" value="1" <?php echo $enable_pwd_auth_connect ? 'checked' : ''; ?> />
+                            <span class="mainwp-slider"></span>
+                        </label><?php esc_html_e( 'Enable this option to require password authentication on initial site connection.', 'mainwp-child' ); ?>
+                        </td>
+                    <tr>
+                </tbody>
+            </table>
+
+            <header class="section-header">
+                <h3><?php esc_html_e( 'Unique Security ID', 'mainwp-child' ); ?></h3>
+                <hr/>
+            </header>
+            <p><?php printf( esc_html__( 'Add an extra layer of security for connecting this site to your %s Dashboard.', 'mainwp-child' ), esc_html( stripslashes( $branding_title ) ) ); ?></p>
+            
+            <table class="form-table">
+                <tbody>
+                    <tr>
+                        <th scope="row" style="width:300px"><?php esc_html_e( 'Require Unique Secuirty ID', 'mainwp-child' ); ?></th>
+                        <td>
+                            <label for="requireUniqueSecurityId" class="mainwp-toggle">
+                                <input name="requireUniqueSecurityId" type="checkbox" id="requireUniqueSecurityId" <?php echo ( ! empty( $uniqueId ) ) ? 'checked' : ''; ?> />
+                                <span class="mainwp-slider"></span>
+                            </label><?php esc_html_e( 'Enable this option for an added layer of protection when connecting this site.', 'mainwp-child' ); ?>
+                        </td>
+                    <tr>
+                </tbody>
+            </table>
+            
+            <div>
+            <?php if ( ! empty( $uniqueId ) ) : ?>
+                <table class="form-table">
+                    <tbody>
+                        <tr>
+                            <th scope="row" style="width:300px"><?php esc_html_e( 'Your unique security ID is:', 'mainwp-child' ); ?></th>
+                            <td><?php echo '<code>' . esc_html( get_option( 'mainwp_child_uniqueId' ) ) . '</code>'; ?></td>
+                        <tr>
+                    </tbody>
+                </table>
+            <?php endif; ?>
+            </div>
+            <header class="section-header">
+                <h3><?php esc_html_e( 'Connection Timeout', 'mainwp-child' ); ?></h3>
+                <hr/>
+            </header>
+            <p><?php esc_html_e( 'Define how long the plugin will remain active if no connection is established. After this period, the plugin will automatically deactivate for security.', 'mainwp-child' ); ?></p>
+            <table class="form-table">
+                <tbody>
+                    <tr>
+                        <th scope="row" style="width:300px"><?php esc_html_e( 'Set Connection Timeout', 'mainwp-child' ); ?></th>
+                        <td>
+                            <input type="number" name="mainwp_child_active_time_for_unconnected_site" id="mainwp_child_active_time_for_unconnected_site" class="mainwp-number-field" placeholder="" min="0" max="999" step="1" value="<?php echo intval( $time_limit ); ?>">
+                            <label for="mainwp_child_active_time_for_unconnected_site"><?php esc_html_e( 'Specify how long the plugin should stay active if a connection isn\'t established. Enter a value in minutes.', 'mainwp-child' ); ?></label>
+                        </td>
+                    <tr>
+                </tbody>
+            </table>
+            
+            <div>
+                
+            </div>
+            <p class="submit">
+                <input type="submit" name="submit" id="submit" class="mainwp-button" value="<?php esc_attr_e( 'Save Settings', 'mainwp-child' ); ?>">
+            </p>
+            <input type="hidden" name="nonce" value="<?php echo esc_attr( wp_create_nonce( 'child-settings' ) ); ?>">
+        </form>
+        <br/>
+        <header class="section-header">
+            <h3><?php esc_html_e( 'Site Connection Management', 'mainwp-child' ); ?></h3>
+            <hr/>
+        </header>
+        <form method="post" onsubmit="return confirm('<?php echo esc_js( __( 'Are you sure you want to Disconnect Site from your ' . $branding_title . ' Dashboard?', 'mainwp-child' ) ); ?>');"  action="options-general.php?page=mainwp_child_tab">
+            <p><?php printf( esc_html__( 'Click this button to disconnect this site from your %s Dashboard.', 'mainwp-child' ), esc_html( stripslashes( $branding_title ) ) ); ?></p>
+            <p class="submit">
+                <input <?php echo empty( get_option( 'mainwp_child_pubkey' ) ) ? ' disabled="disabled" ' : ''; ?> type="submit" name="submit" id="submit" class="mainwp-basic-button" value="<?php esc_attr_e( 'Clear Connection Data', 'mainwp-child' ); ?>">
+            </p>
+            <input type="hidden" name="nonce-disconnect" value="<?php echo esc_attr( wp_create_nonce( 'child-settings-disconnect' ) ); ?>">
+        </form>
+        <?php
+    }
+}
+
+===== class/class-mainwp-wordpress-seo.php:60-81 =====
+    /**
+     * MainWP_WordPress_SEO constructor.
+     *
+     * Run any time class is called.
+     */
+    public function __construct() {
+
+        /**
+         * Object, providing access to the WordPress database.
+         *
+         * @global object $wpdb WordPress Database instance.
+         */
+        global $wpdb;
+        $this->import_error = __( 'Settings could not be imported.', 'mainwp-child' );
+    }
+
+    /**
+     * Fire off certain Yoast SEP plugin actions.
+     *
+     * @uses MainWP_Helper::write() Write response data to be sent to the MainWP Dashboard.
+     * @uses MainWP_WordPress_SEO::import_settings() Import the Yoast SEO plugin settings.
+     */
+
+===== mainwp-child.php:1-71 =====
+<?php
+/**
+ * MainWP Child Plugin
+ *
+ * @package MainWP\Child
+ */
+
+/**
+ * Plugin Name: MainWP Child
+ * Description: Provides a secure connection between your MainWP Dashboard and your WordPress sites. MainWP allows you to manage WP sites from one central location. Plugin documentation and options can be found here https://kb.mainwp.com/.
+ * Plugin URI: https://mainwp.com/
+ * Author: MainWP
+ * Author URI: https://mainwp.com
+ * Text Domain: mainwp-child
+ * Version: 5.3-RC1
+ * Requires at least: 5.4
+ * Requires PHP: 7.4
+ */
+
+require_once ABSPATH . 'wp-includes' . DIRECTORY_SEPARATOR . 'version.php'; // NOSONAR - WP compatible. Version information from WordPress.
+
+/**
+ * Define MainWP Child Plugin Debug Mode.
+ *
+ * @const ( bool ) Whether or not MainWP Child is in debug mode. Default: false.
+ * @source https://code-reference.mainwp.com/classes/MainWP.Child.MainWP_Child.html
+ */
+if ( ! defined( 'MAINWP_CHILD_DEBUG' ) ) {
+    define( 'MAINWP_CHILD_DEBUG', false );
+}
+
+if ( ! defined( 'MAINWP_CHILD_FILE' ) ) {
+
+    /**
+     * Define MainWP Child Plugin absolute full path and filename of this file.
+     *
+     * @const ( string ) Defined MainWP Child file path.
+     * @source https://github.com/mainwp/mainwp-child/blob/master/mainwp-child.php
+     */
+    define( 'MAINWP_CHILD_FILE', __FILE__ );
+}
+
+if ( ! defined( 'MAINWP_CHILD_PLUGIN_DIR' ) ) {
+
+    /**
+     * Define MainWP Child Plugin Directory.
+     *
+     * @const ( string ) Defined MainWP Child Plugin Directory.
+     * @source https://github.com/mainwp/mainwp-child/blob/master/mainwp-child.php
+     */
+    define( 'MAINWP_CHILD_PLUGIN_DIR', plugin_dir_path( MAINWP_CHILD_FILE ) );
+}
+
+if ( ! defined( 'MAINWP_CHILD_URL' ) ) {
+
+    /**
+     * Define MainWP Child Plugin URL.
+     *
+     * @const ( string ) Defined MainWP Child Plugin URL.
+     * @source https://github.com/mainwp/mainwp-child/blob/master/mainwp-child.php
+     */
+    define( 'MAINWP_CHILD_URL', plugin_dir_url( MAINWP_CHILD_FILE ) );
+}
+
+/**
+ * MainWP Child Plugin Autoloader to load all other class files.
+ *
+ * @param string $class_name Name of the class to load.
+ *
+ * @uses \MainWP\Child\MainWP_Child()
+ */
+
+===== mainwp-child.php:93-93 =====
+$mainWPChild = new MainWP\Child\MainWP_Child( WP_PLUGIN_DIR . DIRECTORY_SEPARATOR . plugin_basename( __FILE__ ) );

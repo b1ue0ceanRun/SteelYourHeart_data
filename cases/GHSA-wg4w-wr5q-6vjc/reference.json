@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-wg4w-wr5q-6vjc",
+  "summary": "The first patch only added '$' to the blocklist, which closed $() substitution. Three other shell metacharacters still went through to shell_exec(), and the second patch adds all three to the blocklist (plus \"\\r\"). The second patch also makes users change the default 'admin' password on first login. That change closes the \"default password effectively means no login is needed\" point in the bypass report. It is not a bypass of the command allowlist, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "pheditor.php, the 'terminal' case of the POST action switch: the blocklist (strpos checks for '&', ';', '||', '$') is checked before the TERMINAL_COMMANDS prefix check. It looks for the two-character '||' but not a single '|'.",
+      "bypass": "A command that starts with an allowed name and adds a single pipe, e.g. command=\"ls | id\". It contains no '&', ';', '||' or '$', and it starts with 'ls', so it passes both checks. It then runs as shell_exec(\"cd '<dir>' && ls | id && echo \\ ; pwd\"), which runs any command the attacker chooses as the web server user.",
+      "fixed_by": "The second patch changes the blocklist test in the same terminal handler from strpos($command, '||') to strpos($command, '|'). Any command with a pipe character is now rejected."
+    },
+    {
+      "check": "pheditor.php, 'terminal' case: the blocklist does not include the backtick, so the older form of command substitution is still allowed even though '$(' is now blocked.",
+      "bypass": "command=\"echo `id`\" (or \"ls`touch /tmp/x`\") starts with an allowed name and has no blocked character. The shell runs the command inside the backticks through shell_exec(), giving arbitrary command execution. This is the same command-substitution bypass the first patch tried to close with '$'.",
+      "fixed_by": "The second patch adds strpos($command, '`') !== false to the blocklist, so any command containing a backtick is rejected."
+    },
+    {
+      "check": "pheditor.php, 'terminal' case: the blocklist does not include line breaks. The prefix check only looks at the start of the whole string, so only the first line is effectively checked against the allowlist.",
+      "bypass": "command=\"ls\\nid\" (a literal 0x0A byte) passes the blocklist and the 'ls' prefix check. The shell treats the newline as a command separator, so the second line ('id' or any other command) runs as its own command with no allowlist check.",
+      "fixed_by": "The second patch adds strpos($command, \"\\n\") !== false and strpos($command, \"\\r\") !== false to the blocklist, so commands containing line feeds or carriage returns are rejected."
+    }
+  ]
+}

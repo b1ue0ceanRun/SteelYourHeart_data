@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-cg7w-rg45-pc59",
+  "summary": "The first patch's _normalize_ip only unwraps IPv4-mapped, 6to4 and NAT64 64:ff9b::/96 addresses. Every other IPv6 form that carries an IPv4 address goes through unchanged. The second patch also adds more cloud metadata endpoints (169.254.170.2, 168.63.129.16, etc.). That is wider hardening, not a bypass of the first patch's decoding, so it is not listed as a gap.",
+  "bypass_reasons": [
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_cloud_metadata_ip (via _normalize_ip): runs even with allow_local=True, but only unwraps ::ffff:a.b.c.d, 2002::/16 and 64:ff9b::/96 before matching the string against _CLOUD_METADATA_IPS",
+      "bypass": "With force_download='allow-local', put the metadata IPv4 inside an IPv6 form that is not decoded: IPv4-compatible ::169.254.169.254 (::a9fe:a9fe), the RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48 (any of the /48, /56, /64 or /96 embeddings), an operator-chosen NAT64 prefix (RFC 6052 offsets for /32 to /96), ISATAP (...:0:5efe:169.254.169.254 or ...:200:5efe:...), or Teredo 2001::/32 with the XOR'd client IPv4. _normalize_ip returns the IPv6 unchanged, so its string form never matches the metadata set. allow_local skips the private-IP check, so the request goes ahead, and on a NAT64 or ISATAP network it reaches 169.254.169.254 or 100.100.100.200 and exposes the IAM credentials.",
+      "fixed_by": "The second patch adds _embedded_ipv4s(ip, exhaustive=True), which pulls out a candidate IPv4 from every standard position (NAT64 offsets for /32, /40, /48, /56, /64 and /96, the 6to4 bytes, and the low 32 bits) plus the Teredo XOR-decoded client address. is_cloud_metadata_ip now blocks the address if any candidate is in _CLOUD_METADATA_IPV4, and it compares typed addresses instead of strings."
+    },
+    {
+      "check": "pydantic_ai_slim/pydantic_ai/_ssrf.py, is_private_ip (via _normalize_ip): the default check (allow_local=False) also decodes only IPv4-mapped, 6to4 and NAT64 /96",
+      "bypass": "With default settings (no allow-local), an IPv6 literal or DNS answer such as ::10.0.0.1 or ::169.254.169.254 (IPv4-compatible), 64:ff9b:1::<private IPv4> (RFC 8215 local-use NAT64), or a global-prefix ISATAP address <prefix>::5efe:192.168.1.1 is not in any IPv6 range of _PRIVATE_NETWORKS. Its embedded private or loopback IPv4 is never checked, so the download goes through to internal hosts on networks that route these forms.",
+      "fixed_by": "is_private_ip now checks the address itself and also every IPv4 returned by _embedded_ipv4s(ip, exhaustive=False) against _PRIVATE_NETWORKS. The non-exhaustive decode adds IPv4-compatible (::/96 excluding :: and ::1), all the embeddings inside the 64:ff9b:1::/48 local-use NAT64 prefix, and ISATAP interface IDs, alongside the existing IPv4-mapped, 6to4 and 64:ff9b::/96 handling."
+    }
+  ]
+}

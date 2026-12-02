@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-29hq-23m2-2j47",
+  "summary": "The first patch added a dummy bcrypt compare to comparePassword() for a missing hash. But the login paths skip comparePassword() when the account is unknown, ineligible, or has no matching app password, so a timing difference still remains. The second patch sends all these paths through UsersManager.validateLocalPasswordForUser and adds dummy compares in validateAppPassword.",
+  "bypass_reasons": [
+    {
+      "check": "backend/src/authentication/providers/mysql/auth-provider-mysql.service.ts, AuthProviderMySQL.validateUser: when findUser() returns null, the function returns null right away. It never calls comparePassword(), so the dummy-hash branch the first patch added to common/functions.ts comparePassword() never runs.",
+      "bypass": "An unauthenticated attacker sends POST /api/auth/login (AuthLocalGuard / Passport local strategy) with a candidate login or email and any password. A login that doesn't exist is rejected almost instantly. A login that exists runs a real bcrypt compare in UsersManager.logUser (about 100 ms). Timing the responses tells the attacker which accounts exist.",
+      "fixed_by": "The second patch makes AuthProviderMySQL.validateUser delegate to the new UsersManager.validateLocalPasswordByLogin, which calls validateLocalPasswordForUser. For a missing user, that function now runs await comparePassword(password, null), and a second dummy compare when a scope is set, before returning null."
+    },
+    {
+      "check": "backend/src/authentication/providers/oidc/auth-provider-oidc.service.ts, AuthProviderOIDC.validateUser: it returns null with no bcrypt work when the user is not found. It also returns null with no bcrypt work when the user exists but may not use a local password (not a guest or admin, no scope, and enablePasswordAuth is off).",
+      "bypass": "On instances using OIDC, the local password login endpoint answers fast for unknown accounts and for regular users who can't use password auth. Guests and admins always get a real bcrypt compare, so they answer slowly. The timing shows which accounts exist, and also which ones are admins or guests.",
+      "fixed_by": "AuthProviderOIDC.validateUser now calls UsersManager.validateLocalPasswordByLogin and passes the eligibility rule as the canAuthenticate callback. validateLocalPasswordForUser does dummy comparePassword(password, null) calls both when the user is missing and when canAuthenticate rejects the user."
+    },
+    {
+      "check": "backend/src/authentication/providers/ldap/auth-provider-ldap.service.ts, AuthProviderLDAP.validateUser, in the fallback branch when LDAP is unavailable (entry === false): logUser (with its bcrypt compare) runs only when the user exists and is an admin, or when the fallback is enabled. Missing users and users who don't qualify skip bcrypt.",
+      "bypass": "When LDAP fails to bind or is unreachable, a local account that qualifies for the fallback (for example an admin) answers slowly because of bcrypt. Missing or non-qualifying accounts answer quickly. This lets an attacker find which accounts exist and which are admins.",
+      "fixed_by": "The LDAP fallback now always calls UsersManager.validateLocalPasswordForUser(user, localLogin, ..., canUseLocalFallback). That function does a dummy bcrypt compare for a missing or rejected user. The guest and scope path also goes through validateLocalPasswordForUser."
+    },
+    {
+      "check": "backend/src/applications/users/services/users-manager.service.ts, UsersManager.validateAppPassword (reached from logUser when a scope is set): it returns false with no bcrypt work if the user lacks the USER role, has no appPasswords array, or has no app password matching the scope that hasn't expired. When the user has a matching app password, an extra bcrypt compare runs.",
+      "bypass": "With scoped authentication (app passwords, e.g. WebDAV or another app scope), the number of bcrypt compares depends on the account: 0 for a missing user, 1 for an existing user with no matching app password, and 2 for an existing user with a valid app password for that scope. Timing scoped login attempts therefore still shows whether an account exists and whether it has app passwords.",
+      "fixed_by": "validateAppPassword now runs comparePassword(password, null) when the user lacks the role, when there is no appPasswords array, and when no app password was actually compared (tracked by hasComparedAppPassword). validateLocalPasswordForUser also adds a second dummy compare when a scope is set, so the missing-user and rejected-user paths match the two-compare scoped wrong-password path."
+    }
+  ]
+}

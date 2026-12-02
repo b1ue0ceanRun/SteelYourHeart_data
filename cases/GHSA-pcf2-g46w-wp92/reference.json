@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-pcf2-g46w-wp92",
+  "summary": "The first patch fixed the double decrement of the object reference count by removing the explicit obj->use-- and relying on nft_set_elem_destroy(..., true). That same call also releases the element's data. For a verdict map that means a jump/goto chain loses a reference there, and loses it again at err_parse_data. The chain double-decrement survived the first patch; the second patch closes it.",
+  "bypass_reasons": [
+    {
+      "check": "net/netfilter/nf_tables_api.c, nft_add_set_elem() error path at err_elem_free: after the first patch it calls nft_set_elem_destroy(set, elem.priv, true). That call releases the element's NFT_SET_EXT_DATA (including verdict chain references) and the object reference. Execution then falls through to err_parse_data, which calls nft_data_release(&elem.data.val, desc.type) on the same verdict data. The first patch only removed the duplicate object decrement; the duplicate chain decrement remains.",
+      "bypass": "An unprivileged-userns user with CAP_NET_ADMIN adds an element to a verdict map whose data is NFT_JUMP/NFT_GOTO to a chain, and makes the insert fail after the element is allocated. Ways to do this: a clashing duplicate key (or NLM_F_EXCL) leading to err_element_clash, a full set (err_set_full), a failing userdata ext check, or a failed trans allocation. The target chain's use counter is decremented twice, once in nft_set_elem_destroy and once in nft_data_release. Repeating this underflows chain->use, so the chain can be deleted while rules or map elements still reference it. The result is a use-after-free of the nft_chain.",
+      "fixed_by": "net/netfilter/nf_tables_api.c, nft_add_set_elem(): at err_elem_free, nft_set_elem_destroy(set, elem.priv, true) is replaced by nf_tables_set_elem_destroy(ctx, set, elem.priv), which only destroys expressions and frees the element without releasing data or the object. The explicit 'if (obj) obj->use--;' is restored, so the object is decremented once, and the chain reference is released only once by nft_data_release() at err_parse_data."
+    }
+  ]
+}

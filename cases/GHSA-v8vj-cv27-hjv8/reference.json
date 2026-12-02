@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-v8vj-cv27-hjv8",
+  "summary": "The first patch only added \"__import__\" to the list of blocked call names. Code can still reach builtins or os functions by reading dunder attributes. The second patch blocks reads of those attributes.",
+  "bypass_reasons": [
+    {
+      "check": "libs/experimental/langchain_experimental/pal_chain/base.py, PALChain.validate_code: when allow_command_exec is false, the AST walk only rejects ast.Call nodes whose func.id or func.attr is in COMMAND_EXECUTION_FUNCTIONS (system, exec, execfile, eval, __import__). It does not inspect attribute access, so dunder introspection attributes are never checked.",
+      "bypass": "PAL-generated code walks the object hierarchy through attributes that are not on the list, e.g. `().__class__.__bases__[0].__subclasses__()[i].__init__.__globals__['system']('id')`, or reaches `__import__` through `f.__globals__['__builtins__']` / `__getattribute__` / `__mro__` / `__base__`. The only named calls are __subclasses__ and __init__, which are not on the list. The final call goes through a subscript, so it has no func.id or func.attr to compare. Validation passes and the code runs arbitrary OS commands or imports modules even though command execution and imports are disabled.",
+      "fixed_by": "Second patch, pal_chain/base.py: adds COMMAND_EXECUTION_ATTRIBUTES (__import__, __subclasses__, __builtins__, __globals__, __getattribute__, __bases__, __mro__, __base__). In PALChain.validate_code, when allow_command_exec is false, any ast.Attribute node whose .attr is in that list now raises ValueError, whether or not it is called. This blocks the introspection chains used to escape."
+    }
+  ]
+}

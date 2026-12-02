@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-48p8-g2fx-3wwm",
+  "summary": "The first patch added a top-level field allow-list, but it allows `ArtifactGC` as a whole and never checks the fields inside it. The second patch rejects three of those inner fields in validation and removes them in sanitization: `PodSpecPatch`, `ServiceAccountName` and `PodMetadata`.",
+  "bypass_reasons": [
+    {
+      "check": "workflow/util/merge.go ValidateUserOverrides and SanitizeUserWorkflowSpec, called from workflow/controller/operator.go setExecWorkflow and setStoredWfSpec. Both walk only the top-level WorkflowSpec fields by reflection. ArtifactGC is in allowedUserOverrideFields, so the WorkflowLevelArtifactGC struct is skipped by validation and its pointer is copied unchanged by sanitization.",
+      "bypass": "Under templateReferencing Strict or Secure, a user submits a Workflow with workflowTemplateRef and spec.artifactGC set to {strategy: OnWorkflowCompletion, podSpecPatch: <privileged/hostPath/hostNetwork/attacker image patch>}. Validation passes and sanitization keeps the field. JoinWorkflowSpec merges it into the stored spec. If the referenced template has any output artifact, getArtifactGCPodInfo copies execWf.Spec.ArtifactGC.PodSpecPatch into the pod info. createArtifactGCPod then passes it to util.ApplyPodSpecPatch, which overrides MinimalCtrSC on the artifact-GC pod. That pod runs the attacker's image with privileged mode, hostNetwork and a hostPath / mount. This is the same sink the first patch closed for the top-level WorkflowSpec.PodSpecPatch.",
+      "fixed_by": "workflow/util/merge.go: a new artifactGCOverrideViolations function, called from ValidateUserOverrides, rejects a non-empty ArtifactGC.PodSpecPatch. A new sanitizeArtifactGC function, called from SanitizeUserWorkflowSpec, deep-copies ArtifactGC and clears PodSpecPatch as a second line of defense."
+    },
+    {
+      "check": "workflow/util/merge.go ValidateUserOverrides and SanitizeUserWorkflowSpec. The nested ArtifactGC.ServiceAccountName (from the embedded ArtifactGC struct) is not checked, while the top-level ServiceAccountName is blocked.",
+      "bypass": "A Strict or Secure mode user sets spec.artifactGC.serviceAccountName to a more privileged service account in the namespace. It passes the allow-list and is merged into the stored spec. The controller then creates the artifact-GC pod under that service account, with AutomountServiceAccountToken set to true. This brings back the service-account override that the first patch blocks at the top level.",
+      "fixed_by": "workflow/util/merge.go: artifactGCOverrideViolations rejects a non-empty ArtifactGC.ServiceAccountName, and sanitizeArtifactGC clears it on the copied struct."
+    },
+    {
+      "check": "workflow/util/merge.go ValidateUserOverrides and SanitizeUserWorkflowSpec. The nested ArtifactGC.PodMetadata is not checked, while the top-level PodMetadata is blocked.",
+      "bypass": "A Strict or Secure mode user sets spec.artifactGC.podMetadata with arbitrary labels or annotations. The allow-list lets them through, and they are applied to the artifact-GC pod. Those labels and annotations could, for example, select network policies or trigger admission or webhook behavior that the referenced template did not approve.",
+      "fixed_by": "workflow/util/merge.go: artifactGCOverrideViolations rejects a non-nil ArtifactGC.PodMetadata, and sanitizeArtifactGC sets it to nil on the copied struct."
+    }
+  ]
+}

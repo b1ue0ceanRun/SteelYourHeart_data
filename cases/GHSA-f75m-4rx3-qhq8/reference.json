@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-f75m-4rx3-qhq8",
+  "summary": "The first patch hardened the admin-ajax.php handlers but missed the separate wp_ajax_zita-wxr-import handler (xml_data_import) that performs the actual WXR import. The second patch gates it with a nonce that is only issued via the capability-checked import_xml_data path.",
+  "bypass_reasons": [
+    {
+      "check": "importer/wxr-importer.php, Zita_Site_Library_WXR_Importer::xml_data_import() (AJAX action 'zita-wxr-import'): after the first patch it still has no nonce verification and no current_user_can check. The first patch only changed the handlers in inc/admin-ajax.php.",
+      "bypass": "Any authenticated user, including a subscriber, sends a request to admin-ajax.php?action=zita-wxr-import&xml_url=<attacker-controlled WXR URL> with no zita_nonce. The handler goes straight to get_importer()->import($xml_url), which imports posts, pages, terms and attachments from the attacker's file. This skips the customize-capability checks the first patch added to import_xml_data and the other handlers.",
+      "fixed_by": "The second patch, in importer/wxr-importer.php xml_data_import(), wraps the whole body in `if ( isset($_REQUEST['zita_nonce']) && wp_verify_nonce($_REQUEST['zita_nonce'], 'zita_sl_nonce') )`, so no import happens without a valid nonce. In get_xml_data() it adds 'zita_nonce' => wp_create_nonce('zita_sl_nonce') to the event-stream URL. That nonce is only handed out through import_xml_data, which requires the customize capability since the first patch."
+    }
+  ]
+}

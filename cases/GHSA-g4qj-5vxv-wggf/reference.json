@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-g4qj-5vxv-wggf",
+  "summary": "The first patch made only the dict walk in _redact unbounded. Lists, tuples and sets past max_depth were still returned as-is, so sensitive keys inside them were never checked. The second patch moves the iterable walk above the depth cutoff.",
+  "bypass_reasons": [
+    {
+      "check": "shared/secrets_masker/src/airflow_shared/secrets_masker/secrets_masker.py, SecretsMasker._redact: after the first patch, the `if depth > max_depth: return item` cutoff still comes before the tuple/set and list branches, so only dicts are walked without a depth limit.",
+      "bypass": "A Variable whose JSON value puts a list, tuple or set past MAX_RECURSION_DEPTH (5), with a dict under a sensitive key inside it. Example: {\"a\":{\"b\":{\"c\":{\"d\":{\"e\":[{\"password\":\"s3cr3t\"}]}}}}}. The list at depth 6 hits the depth cutoff and is returned unchanged, so the inner dict is never walked, should_hide_value_for_key('password') never runs, and the secret is shown unmasked in the Variables UI.",
+      "fixed_by": "Second patch, same file, SecretsMasker._redact: moves the tuple/set and list recursion above the `depth > max_depth` check. Iterables are now always walked, like dicts, so nested sensitive keys are redacted at any depth. Self-referential iterables hit Python's recursion limit, and the except clause then returns '<redaction-failed>'."
+    }
+  ]
+}

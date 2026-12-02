@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-vpfx-pxqw-2w79",
+  "summary": "The first patch (d9cdc7024) changed only objects/users.json.php. objects/mention.json.php makes the same call, User::getAllUsers() with $ignoreAdmin = true, and anyone can reach it without logging in. The second patch closes that sibling endpoint. Its SSRF DNS-pinning changes (ssrfPinnedFetch in aVideoEncoder.json.php, aVideoEncoderReceiveImage.json.php and BulkEmbed/save.json.php) have nothing to do with this fix.",
+  "bypass_reasons": [
+    {
+      "check": "objects/mention.json.php (top-level script): it never calls User::loginCheck(), User::isLogged() or canSearchUsers(), and it sets $ignoreAdmin = true unconditionally before calling User::getAllUsers(). The first patch removed this pattern from objects/users.json.php only.",
+      "bypass": "An unauthenticated GET/POST to objects/mention.json.php?term=@<probe> passes the only entry check, preg_match('/^@/'), and sets $ignoreAdmin = true. That skips the admin-only guard in User::getAllUsers(), which then searches active users by name, email, user and channelName. The response returns each match's id, identification (display name) and channel-link HTML, 10 rows per request. Changing the search phrase, including email fragments or domains, lets the attacker enumerate every active account without logging in. This is the same disclosure CVE-2026-43881 was meant to stop.",
+      "fixed_by": "The second patch adds a gate at the top of objects/mention.json.php: if (!User::isLogged() && !canSearchUsers()) it returns 403 with an empty JSON response and exits, so anonymous callers never reach User::getAllUsers(). A follow-up commit also drops 'email' from the getAllUsers() searchFields, so even logged-in callers can no longer search accounts by email or email domain."
+    }
+  ]
+}

@@ -1,0 +1,1384 @@
+The following is a fix for a server-side request forgery (SSRF) vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable server-side request forgery (SSRF) vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/trunk/includes/classes/import/downloader/download.php b/trunk/includes/classes/import/downloader/download.php
+--- a/trunk/includes/classes/import/downloader/download.php
++++ b/trunk/includes/classes/import/downloader/download.php
+@@ -3,34 +3,41 @@
+ 
+ namespace wpie\import\Downloader;
+ 
+-defined( 'ABSPATH' ) || exit;
++defined('ABSPATH') || exit;
+ 
+-class Download {
++class Download
++{
+ 
+-        private $url         = "";
+-        private $sslverify   = false;
++        private $url = "";
++        private $sslverify = false;
+         private $redirection = 5;
+-        private $timeout     = 3000;
++        private $timeout = 3000;
++
++        public function __construct()
++        {
+ 
+-        public function __construct() {
+-                
+         }
+ 
+-        public function download_file( $url = "" ) {
++        public function download_file($url = "")
++        {
++
++                if (empty($url)) {
++                        return new \WP_Error('wpie_import_error', __('File Download Error : File URL is empty', 'wp-import-export-lite'));
++                }
+ 
+-                $this->url = $url;
++                $this->url = \wp_http_validate_url($url);
+ 
+-                if ( empty( $this->url ) ) {
+-                        return new \WP_Error( 'wpie_import_error', __( 'File Download Error : File URL is empty', 'wp-import-export-lite' ) );
++                if (false === $this->url) {
++                        return new \WP_Error('wpie_import_error', __('File Download Error : File URL is not valid', 'wp-import-export-lite'));
+                 }
+ 
+                 $wp_file = $this->wp_download();
+ 
+-                if ( is_wp_error( $wp_file ) ) {
++                if (is_wp_error($wp_file)) {
+ 
+                         $guzzle_file = $this->guzzle_download();
+ 
+-                        if ( !is_wp_error( $guzzle_file ) ) {
++                        if (!is_wp_error($guzzle_file)) {
+                                 $wp_file = $guzzle_file;
+                         }
+                 }
+@@ -38,52 +45,54 @@ public function download_file( $url = "" ) {
+                 return $wp_file;
+         }
+ 
+-        private function wp_download() {
++        private function wp_download()
++        {
+ 
+                 $filename = time() . rand() . ".tmp";
+ 
+                 $file = get_temp_dir() . $filename;
+ 
+-                $response = wp_safe_remote_get( $this->url, [ 'timeout' => $this->timeout, 'stream' => true, 'filename' => $file, 'sslverify' => $this->sslverify ] );
++                $response = wp_safe_remote_get($this->url, ['timeout' => $this->timeout, 'stream' => true, 'filename' => $file, 'sslverify' => $this->sslverify]);
+ 
+-                if ( is_wp_error( $response ) ) {
++                if (is_wp_error($response)) {
+ 
+-                        if ( file_exists( $file ) ) {
+-                                unlink( $file );
++                        if (file_exists($file)) {
++                                unlink($file);
+                         }
+                         return $response;
+                 }
+ 
+-                if ( 200 != wp_remote_retrieve_response_code( $response ) ) {
++                if (200 != wp_remote_retrieve_response_code($response)) {
+ 
+-                        if ( file_exists( $file ) ) {
+-                                unlink( $file );
++                        if (file_exists($file)) {
++                                unlink($file);
+                         }
+-                        return new \WP_Error( 'http_404', trim( wp_remote_retrieve_response_message( $response ) ) );
++                        return new \WP_Error('http_404', trim(wp_remote_retrieve_response_message($response)));
+                 }
+ 
+-                $content_md5 = wp_remote_retrieve_header( $response, 'content-md5' );
++                $content_md5 = wp_remote_retrieve_header($response, 'content-md5');
+ 
+-                if ( $content_md5 ) {
++                if ($content_md5) {
+ 
+-                        $md5_check = verify_file_md5( $file, $content_md5 );
++                        $md5_check = verify_file_md5($file, $content_md5);
+ 
+-                        if ( is_wp_error( $md5_check ) ) {
++                        if (is_wp_error($md5_check)) {
+ 
+-                                if ( file_exists( $file ) ) {
+-                                        unlink( $file );
++                                if (file_exists($file)) {
++                                        unlink($file);
+                                 }
+                                 return $md5_check;
+                         }
+ 
+-                        unset( $md5_check );
++                        unset($md5_check);
+                 }
+ 
+ 
+                 return $file;
+         }
+ 
+-        private function guzzle_download() {
++        private function guzzle_download()
++        {
+ 
+                 $filename = time() . rand() . ".tmp";
+ 
+@@ -94,34 +103,34 @@ private function guzzle_download() {
+                 try {
+                         $client = new \GuzzleHttp\Client();
+ 
+-                        $response = $client->request( 'GET', $this->url, [ 'sink' => $file, 'verify' => false ] );
+-                } catch ( \Exception $e ) {
+-                        return new \WP_Error( 'download_error', $e->getMessage() );
++                        $response = $client->request('GET', $this->url, ['sink' => $file, 'verify' => false]);
++                } catch (\Exception $e) {
++                        return new \WP_Error('download_error', $e->getMessage());
+                 }
+ 
+-                if ( 200 != $response->getStatusCode() ) {
++                if (200 != $response->getStatusCode()) {
+ 
+-                        if ( file_exists( $file ) ) {
+-                                unlink( $file );
++                        if (file_exists($file)) {
++                                unlink($file);
+                         }
+-                        return new \WP_Error( 'download_error', __( "File Download Error : Invalid Status Code", 'wp-import-export-lite' ) );
++                        return new \WP_Error('download_error', __("File Download Error : Invalid Status Code", 'wp-import-export-lite'));
+                 }
+ 
+-                $content_md5 = $response->getHeaderLine( 'content-type' );
++                $content_md5 = $response->getHeaderLine('content-type');
+ 
+-                if ( $content_md5 ) {
++                if ($content_md5) {
+ 
+-                        $md5_check = verify_file_md5( $file, $content_md5 );
++                        $md5_check = verify_file_md5($file, $content_md5);
+ 
+-                        if ( is_wp_error( $md5_check ) ) {
++                        if (is_wp_error($md5_check)) {
+ 
+-                                if ( file_exists( $file ) ) {
+-                                        unlink( $file );
++                                if (file_exists($file)) {
++                                        unlink($file);
+                                 }
+                                 return $md5_check;
+                         }
+ 
+-                        unset( $md5_check );
++                        unset($md5_check);
+                 }
+ 
+ 
+diff --git a/trunk/wp-import-export-lite.php b/trunk/wp-import-export-lite.php
+--- a/trunk/wp-import-export-lite.php
++++ b/trunk/wp-import-export-lite.php
+@@ -3,224 +3,225 @@
+ /*
+   Plugin Name: WP Import Export Lite
+   Description: The Advanced and powerful solution for importing and exporting data to WordPress. Import and Export to Posts, Pages, and Custom Post Types. Ability to update existing data, and much more.
+-  Version: 3.9.30
++  Version: 3.9.31
+   Author: VJInfotech
+   Author URI: http://www.vjinfotech.com
+   Text Domain: wp-import-export-lite
+   Domain Path: /languages/
+  */
+ 
+-defined( 'ABSPATH' ) || exit;
++defined('ABSPATH') || exit;
+ 
+-if ( file_exists( realpath( plugin_dir_path( __FILE__ ) ) . '/deactivate-plugins.php' ) ) {
+-        require_once(realpath( plugin_dir_path( __FILE__ ) ) . '/deactivate-plugins.php');
+-        add_action( 'admin_init', 'wpie_auto_deactivate_pro_plugins' );
++if (file_exists(realpath(plugin_dir_path(__FILE__)) . '/deactivate-plugins.php')) {
++        require_once(realpath(plugin_dir_path(__FILE__)) . '/deactivate-plugins.php');
++        add_action('admin_init', 'wpie_auto_deactivate_pro_plugins');
+ }
+ 
+ // Plugin version
+-if ( !defined( 'WPIE_PLUGIN_VERSION' ) ) {
+-        define( 'WPIE_PLUGIN_VERSION', '3.9.30' );
++if (!defined('WPIE_PLUGIN_VERSION')) {
++        define('WPIE_PLUGIN_VERSION', '3.9.30');
+ }
+ // Plugin version
+-if ( !defined( 'WPIE_DB_VERSION' ) ) {
+-        define( 'WPIE_DB_VERSION', '1.0.0' );
++if (!defined('WPIE_DB_VERSION')) {
++        define('WPIE_DB_VERSION', '1.0.0');
+ }
+ 
+ // Plugin base name
+-if ( !defined( 'WPIE_PLUGIN_FILE' ) ) {
+-        define( 'WPIE_PLUGIN_FILE', __FILE__ );
++if (!defined('WPIE_PLUGIN_FILE')) {
++        define('WPIE_PLUGIN_FILE', __FILE__);
+ }
+ 
+ // Plugin Folder Path
+-if ( !defined( 'WPIE_PLUGIN_DIR' ) ) {
+-        define( 'WPIE_PLUGIN_DIR', realpath( plugin_dir_path( WPIE_PLUGIN_FILE ) ) . '/' );
++if (!defined('WPIE_PLUGIN_DIR')) {
++        define('WPIE_PLUGIN_DIR', realpath(plugin_dir_path(WPIE_PLUGIN_FILE)) . '/');
+ }
+ 
+-$plugin_url = plugin_dir_url( WPIE_PLUGIN_FILE );
++$plugin_url = plugin_dir_url(WPIE_PLUGIN_FILE);
+ 
+-if ( is_ssl() ) {
+-        $plugin_url = str_replace( 'http://', 'https://', $plugin_url );
++if (is_ssl()) {
++        $plugin_url = str_replace('http://', 'https://', $plugin_url);
+ }
+-if ( !defined( 'WPIE_PLUGIN_URL' ) ) {
+-        define( 'WPIE_PLUGIN_URL', untrailingslashit( $plugin_url ) );
++if (!defined('WPIE_PLUGIN_URL')) {
++        define('WPIE_PLUGIN_URL', untrailingslashit($plugin_url));
+ }
+ 
+ // Plugin site path
+-if ( !defined( 'WPIE_PLUGIN_SITE' ) ) {
+-        define( 'WPIE_PLUGIN_SITE', 'http://www.vjinfotech.com' );
++if (!defined('WPIE_PLUGIN_SITE')) {
++        define('WPIE_PLUGIN_SITE', 'http://www.vjinfotech.com');
+ }
+-if ( !defined( 'WPIE_PLUGIN_API' ) ) {
+-        define( 'WPIE_PLUGIN_API', 'http://api.vjinfotech.com/' );
++if (!defined('WPIE_PLUGIN_API')) {
++        define('WPIE_PLUGIN_API', 'http://api.vjinfotech.com/');
+ }
+-if ( !defined( 'WPIE_DOC_URL' ) ) {
+-        define( 'WPIE_DOC_URL', 'http://plugins.vjinfotech.com/wordpress-import-export/documentation/' );
++if (!defined('WPIE_DOC_URL')) {
++        define('WPIE_DOC_URL', 'http://plugins.vjinfotech.com/wordpress-import-export/documentation/');
+ }
+-if ( !defined( 'WPIE_SUPPORT_URL' ) ) {
+-        define( 'WPIE_SUPPORT_URL', 'http://www.vjinfotech.com/support/' );
++if (!defined('WPIE_SUPPORT_URL')) {
++        define('WPIE_SUPPORT_URL', 'http://www.vjinfotech.com/support/');
+ }
+ 
+ $wpupload_dir = wp_upload_dir();
+ 
+-$wpie_upload_dir = $wpupload_dir[ 'basedir' ] . '/wp-import-export-lite';
++$wpie_upload_dir = $wpupload_dir['basedir'] . '/wp-import-export-lite';
+ 
+-$wpie_upload_url = $wpupload_dir[ 'baseurl' ] . '/wp-import-export-lite';
++$wpie_upload_url = $wpupload_dir['baseurl'] . '/wp-import-export-lite';
+ 
+-if ( !defined( 'WPIE_SITE_UPLOAD_DIR' ) ) {
+-        define( 'WPIE_SITE_UPLOAD_DIR', $wpupload_dir[ 'basedir' ] );
++if (!defined('WPIE_SITE_UPLOAD_DIR')) {
++        define('WPIE_SITE_UPLOAD_DIR', $wpupload_dir['basedir']);
+ }
+ 
+-unset( $wpupload_dir );
++unset($wpupload_dir);
+ 
+-if ( !defined( 'WPIE_UPLOAD_DIR' ) ) {
+-        define( 'WPIE_UPLOAD_DIR', $wpie_upload_dir );
++if (!defined('WPIE_UPLOAD_DIR')) {
++        define('WPIE_UPLOAD_DIR', $wpie_upload_dir);
+ }
+ 
+-if ( !defined( 'WPIE_UPLOAD_URL' ) ) {
+-        define( 'WPIE_UPLOAD_URL', $wpie_upload_url );
++if (!defined('WPIE_UPLOAD_URL')) {
++        define('WPIE_UPLOAD_URL', $wpie_upload_url);
+ }
+-unset( $wpie_upload_url );
++unset($wpie_upload_url);
+ 
+-if ( !defined( 'WPIE_ASSETS_URL' ) ) {
+-        define( 'WPIE_ASSETS_URL', WPIE_PLUGIN_URL . '/assets' );
++if (!defined('WPIE_ASSETS_URL')) {
++        define('WPIE_ASSETS_URL', WPIE_PLUGIN_URL . '/assets');
+ }
+ 
+-if ( !defined( 'WPIE_UPLOAD_EXPORT_DIR' ) ) {
+-        define( 'WPIE_UPLOAD_EXPORT_DIR', WPIE_UPLOAD_DIR . "/export" );
++if (!defined('WPIE_UPLOAD_EXPORT_DIR')) {
++        define('WPIE_UPLOAD_EXPORT_DIR', WPIE_UPLOAD_DIR . "/export");
+ }
+ 
+-if ( !defined( 'WPIE_UPLOAD_IMPORT_DIR' ) ) {
+-        define( 'WPIE_UPLOAD_IMPORT_DIR', WPIE_UPLOAD_DIR . "/import" );
++if (!defined('WPIE_UPLOAD_IMPORT_DIR')) {
++        define('WPIE_UPLOAD_IMPORT_DIR', WPIE_UPLOAD_DIR . "/import");
+ }
+ 
+-if ( !defined( 'WPIE_UPLOAD_TEMP_DIR' ) ) {
+-        define( 'WPIE_UPLOAD_TEMP_DIR', WPIE_UPLOAD_DIR . "/temp" );
++if (!defined('WPIE_UPLOAD_TEMP_DIR')) {
++        define('WPIE_UPLOAD_TEMP_DIR', WPIE_UPLOAD_DIR . "/temp");
+ }
+-if ( !defined( 'WPIE_UPLOAD_MAIN_DIR' ) ) {
+-        define( 'WPIE_UPLOAD_MAIN_DIR', WPIE_UPLOAD_DIR . "/upload" );
++if (!defined('WPIE_UPLOAD_MAIN_DIR')) {
++        define('WPIE_UPLOAD_MAIN_DIR', WPIE_UPLOAD_DIR . "/upload");
+ }
+ 
+-wp_mkdir_p( $wpie_upload_dir );
++wp_mkdir_p($wpie_upload_dir);
+ 
+-unset( $wpie_upload_dir );
++unset($wpie_upload_dir);
+ 
+-if ( !is_dir( WPIE_UPLOAD_EXPORT_DIR ) ) {
+-        wp_mkdir_p( WPIE_UPLOAD_EXPORT_DIR );
++if (!is_dir(WPIE_UPLOAD_EXPORT_DIR)) {
++        wp_mkdir_p(WPIE_UPLOAD_EXPORT_DIR);
+ }
+ 
+-if ( !is_dir( WPIE_UPLOAD_IMPORT_DIR ) ) {
+-        wp_mkdir_p( WPIE_UPLOAD_IMPORT_DIR );
++if (!is_dir(WPIE_UPLOAD_IMPORT_DIR)) {
++        wp_mkdir_p(WPIE_UPLOAD_IMPORT_DIR);
+ }
+-if ( !is_dir( WPIE_UPLOAD_TEMP_DIR ) ) {
+-        wp_mkdir_p( WPIE_UPLOAD_TEMP_DIR );
++if (!is_dir(WPIE_UPLOAD_TEMP_DIR)) {
++        wp_mkdir_p(WPIE_UPLOAD_TEMP_DIR);
+ }
+-if ( !is_dir( WPIE_UPLOAD_MAIN_DIR ) ) {
+-        wp_mkdir_p( WPIE_UPLOAD_MAIN_DIR );
++if (!is_dir(WPIE_UPLOAD_MAIN_DIR)) {
++        wp_mkdir_p(WPIE_UPLOAD_MAIN_DIR);
+ }
+ 
+-if ( wp_is_writable( WPIE_UPLOAD_DIR ) && is_dir( WPIE_UPLOAD_DIR ) ) {
+-        @touch( WPIE_UPLOAD_DIR . '/index.php' );
++if (wp_is_writable(WPIE_UPLOAD_DIR) && is_dir(WPIE_UPLOAD_DIR)) {
++        @touch(WPIE_UPLOAD_DIR . '/index.php');
+ }
+ 
+-if ( wp_is_writable( WPIE_UPLOAD_EXPORT_DIR ) && is_dir( WPIE_UPLOAD_EXPORT_DIR ) ) {
+-        @touch( WPIE_UPLOAD_EXPORT_DIR . '/index.php' );
++if (wp_is_writable(WPIE_UPLOAD_EXPORT_DIR) && is_dir(WPIE_UPLOAD_EXPORT_DIR)) {
++        @touch(WPIE_UPLOAD_EXPORT_DIR . '/index.php');
+ }
+ 
+-if ( wp_is_writable( WPIE_UPLOAD_IMPORT_DIR ) && is_dir( WPIE_UPLOAD_IMPORT_DIR ) ) {
+-        @touch( WPIE_UPLOAD_IMPORT_DIR . '/index.php' );
++if (wp_is_writable(WPIE_UPLOAD_IMPORT_DIR) && is_dir(WPIE_UPLOAD_IMPORT_DIR)) {
++        @touch(WPIE_UPLOAD_IMPORT_DIR . '/index.php');
+ }
+-if ( wp_is_writable( WPIE_UPLOAD_TEMP_DIR ) && is_dir( WPIE_UPLOAD_TEMP_DIR ) ) {
+-        @touch( WPIE_UPLOAD_TEMP_DIR . '/index.php' );
++if (wp_is_writable(WPIE_UPLOAD_TEMP_DIR) && is_dir(WPIE_UPLOAD_TEMP_DIR)) {
++        @touch(WPIE_UPLOAD_TEMP_DIR . '/index.php');
+ }
+-if ( wp_is_writable( WPIE_UPLOAD_MAIN_DIR ) && is_dir( WPIE_UPLOAD_MAIN_DIR ) ) {
+-        @touch( WPIE_UPLOAD_MAIN_DIR . '/index.php' );
++if (wp_is_writable(WPIE_UPLOAD_MAIN_DIR) && is_dir(WPIE_UPLOAD_MAIN_DIR)) {
++        @touch(WPIE_UPLOAD_MAIN_DIR . '/index.php');
+ }
+ 
+-if ( !defined( 'WPIE_IMPORT_ADDON_URL' ) ) {
+-        define( 'WPIE_IMPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/import/extensions' );
++if (!defined('WPIE_IMPORT_ADDON_URL')) {
++        define('WPIE_IMPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/import/extensions');
+ }
+-if ( !defined( 'WPIE_EXPORT_ADDON_URL' ) ) {
+-        define( 'WPIE_EXPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/export/extensions' );
++if (!defined('WPIE_EXPORT_ADDON_URL')) {
++        define('WPIE_EXPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/export/extensions');
+ }
+ 
+-if ( !defined( 'WPIE_CSS_URL' ) ) {
+-        define( 'WPIE_CSS_URL', WPIE_ASSETS_URL . '/css' );
++if (!defined('WPIE_CSS_URL')) {
++        define('WPIE_CSS_URL', WPIE_ASSETS_URL . '/css');
+ }
+ 
+-if ( !defined( 'WPIE_JS_URL' ) ) {
+-        define( 'WPIE_JS_URL', WPIE_ASSETS_URL . '/js' );
++if (!defined('WPIE_JS_URL')) {
++        define('WPIE_JS_URL', WPIE_ASSETS_URL . '/js');
+ }
+ 
+-if ( !defined( 'WPIE_IMAGES_URL' ) ) {
+-        define( 'WPIE_IMAGES_URL', WPIE_ASSETS_URL . '/images' );
++if (!defined('WPIE_IMAGES_URL')) {
++        define('WPIE_IMAGES_URL', WPIE_ASSETS_URL . '/images');
+ }
+ 
+-if ( !defined( 'WPIE_INCLUDES_DIR' ) ) {
+-        define( 'WPIE_INCLUDES_DIR', WPIE_PLUGIN_DIR . '/includes' );
++if (!defined('WPIE_INCLUDES_DIR')) {
++        define('WPIE_INCLUDES_DIR', WPIE_PLUGIN_DIR . '/includes');
+ }
+ 
+-if ( !defined( 'WPIE_LIBRARIES_DIR' ) ) {
+-        define( 'WPIE_LIBRARIES_DIR', WPIE_PLUGIN_DIR . '/libraries' );
++if (!defined('WPIE_LIBRARIES_DIR')) {
++        define('WPIE_LIBRARIES_DIR', WPIE_PLUGIN_DIR . '/libraries');
+ }
+-if ( !defined( 'WPIE_CLASSES_DIR' ) ) {
+-        define( 'WPIE_CLASSES_DIR', WPIE_INCLUDES_DIR . '/classes' );
++if (!defined('WPIE_CLASSES_DIR')) {
++        define('WPIE_CLASSES_DIR', WPIE_INCLUDES_DIR . '/classes');
+ }
+ 
+-if ( !defined( 'WPIE_IMPORT_CLASSES_DIR' ) ) {
+-        define( 'WPIE_IMPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/import' );
++if (!defined('WPIE_IMPORT_CLASSES_DIR')) {
++        define('WPIE_IMPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/import');
+ }
+ 
+-if ( !defined( 'WPIE_EXPORT_CLASSES_DIR' ) ) {
+-        define( 'WPIE_EXPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/export' );
++if (!defined('WPIE_EXPORT_CLASSES_DIR')) {
++        define('WPIE_EXPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/export');
+ }
+ 
+-if ( !defined( 'WPIE_VIEW_DIR' ) ) {
+-        define( 'WPIE_VIEW_DIR', WPIE_INCLUDES_DIR . '/views' );
++if (!defined('WPIE_VIEW_DIR')) {
++        define('WPIE_VIEW_DIR', WPIE_INCLUDES_DIR . '/views');
+ }
+ 
+-if ( file_exists( WPIE_CLASSES_DIR . '/class-wpie-schedule.php' ) ) {
++if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-schedule.php')) {
+         require_once(WPIE_CLASSES_DIR . '/class-wpie-schedule.php');
+ 
+         new \wpie\WPIE_Schedule();
+ }
+-if ( file_exists( WPIE_PLUGIN_DIR . '/support/support.php' ) ) {
++if (file_exists(WPIE_PLUGIN_DIR . '/support/support.php')) {
+         require_once(WPIE_PLUGIN_DIR . '/support/support.php');
+ }
+ 
+-if ( file_exists( WPIE_CLASSES_DIR . '/function.php' ) ) {
++if (file_exists(WPIE_CLASSES_DIR . '/function.php')) {
+         require_once(WPIE_CLASSES_DIR . '/function.php');
+ }
+ 
+-add_action( 'init', 'wpie_init_addons' );
++add_action('init', 'wpie_init_addons');
+ 
+-if ( !function_exists( 'wpie_init_addons' ) ) {
++if (!function_exists('wpie_init_addons')) {
+ 
+-        function wpie_init_addons() {
+-                if ( file_exists( WPIE_CLASSES_DIR . '/class-wpie-extensions.php' ) ) {
++        function wpie_init_addons()
++        {
++                if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-extensions.php')) {
+                         require_once(WPIE_CLASSES_DIR . '/class-wpie-extensions.php');
+ 
+                         $wpie_ext = new \wpie\addons\WPIE_Extension();
+ 
+                         $wpie_ext->wpie_init_extensions();
+ 
+-                        unset( $wpie_ext );
++                        unset($wpie_ext);
+                 }
+         }
+ 
+ }
+ 
+ 
+-if ( file_exists( WPIE_CLASSES_DIR . '/class-updates.php' ) ) {
++if (file_exists(WPIE_CLASSES_DIR . '/class-updates.php')) {
+         require_once(WPIE_CLASSES_DIR . '/class-updates.php');
+ 
+         new \wpie\Updates();
+ }
+ 
+-if ( is_admin() && defined( 'DOING_AJAX' ) && DOING_AJAX && isset( $_REQUEST[ 'action' ] ) && substr( wpie_sanitize_field( $_REQUEST[ 'action' ] ), 0, 4 ) == 'wpie' ) {
++if (is_admin() && defined('DOING_AJAX') && DOING_AJAX && isset($_REQUEST['action']) && substr(wpie_sanitize_field($_REQUEST['action']), 0, 4) == 'wpie') {
+ 
+-        if ( file_exists( WPIE_CLASSES_DIR . '/class-wpie-action.php' ) ) {
++        if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-action.php')) {
+                 require_once(WPIE_CLASSES_DIR . '/class-wpie-action.php');
+         }
+-} elseif ( file_exists( WPIE_CLASSES_DIR . '/class-wpie-general.php' ) ) {
++} elseif (file_exists(WPIE_CLASSES_DIR . '/class-wpie-general.php')) {
+         require_once(WPIE_CLASSES_DIR . '/class-wpie-general.php');
+ 
+         new \wpie\core\WPIE_General();
+
+===== trunk/includes/classes/class-wpie-extensions.php:84-92 =====
+        public function wpie_get_import_extension() {
+
+                if ( empty( $this->wpie_import_extensions ) ) {
+
+                        $this->wpie_import_extensions = array(
+                                "wpie_import_local_upload"            => array(
+                                        "name"         => __( "Upload From Desktop", 'wp-import-export-lite' ),
+                                        "is_default"   => true,
+                                        "include_path" => WPIE_IMPORT_CLASSES_DIR . "/extensions/local-upload/wpie_local_upload.php",
+
+===== trunk/includes/classes/class-wpie-extensions.php:132-138 =====
+                                        "short_desc" => __( "Import automatically & periodically to WordPress Site", 'wp-import-export-lite' )
+                                ),
+                                "wpie_import_url_file_upload" => array(
+                                        "name" => __( "Upload From URL", 'wp-import-export-lite' ),
+                                        "include_path" => WPIE_IMPORT_CLASSES_DIR . "/extensions/url-upload/wpie_url_upload.php",
+                                        "short_desc" => __( "Import File from URL to WordPress Site", 'wp-import-export-lite' ),
+                                ),
+
+===== trunk/includes/classes/class-wpie-extensions.php:238-325 =====
+        public function wpie_get_activated_ext() {
+
+                if ( empty( $this->wpie_activated_extensions ) ) {
+
+                        $wpie_extensions = get_option( 'wpie_extensions' );
+
+                        $wpie_ext = $this->wpie_get_export_extension();
+
+                        $wpie_imp_ext = $this->wpie_get_import_extension();
+
+                        $wpie_ext = array_merge( $wpie_ext, $wpie_imp_ext );
+
+                        if ( $wpie_extensions ) {
+
+                                $default_ext = [];
+                                if ( !empty( $wpie_ext ) ) {
+                                        foreach ( $wpie_ext as $key => $ext ) {
+
+                                                if ( isset( $ext[ 'is_pro' ] ) && $ext[ 'is_pro' ] == true ) {
+                                                        continue;
+                                                }
+                                                if ( isset( $ext[ 'is_default' ] ) && $ext[ 'is_default' ] == true ) {
+                                                        $default_ext[] = $key;
+                                                }
+                                        }
+                                }
+                                $this->wpie_activated_extensions = array_unique( array_merge( $default_ext, maybe_unserialize( $wpie_extensions ) ) );
+                        } else {
+                                $extData = [];
+                                if ( !empty( $wpie_ext ) ) {
+                                        foreach ( $wpie_ext as $key => $ext ) {
+
+                                                if ( isset( $ext[ 'is_pro' ] ) && $ext[ 'is_pro' ] == true ) {
+                                                        continue;
+                                                }
+                                                $extData[] = $key;
+                                        }
+                                }
+                                $this->wpie_activated_extensions = $extData;
+                        }
+
+                        unset( $wpie_extensions );
+                }
+
+                return apply_filters( "wpie_activated_extensions", $this->wpie_activated_extensions );
+        }
+
+        public function wpie_init_extensions( $type = "all" ) {
+
+                $wpie_activated_ext = $this->wpie_get_activated_ext();
+
+                try {
+                        $wpie_ext = array();
+
+                        if ( is_array( $wpie_activated_ext ) && !empty( $wpie_activated_ext ) ) {
+                                $data = $wpie_activated_ext;
+                        } else {
+                                $data = array();
+                        }
+
+                        if ( $type == "all" || $type == "export" ) {
+
+                                $wpie_ext = $this->wpie_get_export_extension();
+                        }
+
+                        if ( $type == "all" || $type == "import" ) {
+
+                                $wpie_imp_ext = $this->wpie_get_import_extension();
+
+                                $wpie_ext = array_merge( $wpie_ext, $wpie_imp_ext );
+
+                                unset( $wpie_imp_ext );
+                        }
+
+                        if ( !empty( $wpie_ext ) ) {
+                                foreach ( $wpie_ext as $key => $ext ) {
+
+                                        if ( ((isset( $ext[ 'is_default' ] ) && $ext[ 'is_default' ] == true) || (in_array( $key, $data ) && isset( $ext[ 'include_path' ] ))) && file_exists( $ext[ 'include_path' ] ) ) {
+                                                require_once($ext[ 'include_path' ]);
+                                        }
+                                }
+                        }
+                        unset( $data, $wpie_ext );
+                } catch ( Exception $e ) {
+                        // echo $e->getMessage();
+                }
+                unset( $wpie_activated_ext );
+        }
+
+===== trunk/includes/classes/class-wpie-security.php:10-44 =====
+        public static function verify_request( $action = "" ) {
+
+                $error_data = [ 'status' => "error" ];
+
+                if ( !self::verify_nonce() ) {
+
+                        $error_data [ 'message' ] = __( 'Session Expired. Please refresh page.', 'wp-import-export-lite' );
+
+                        echo json_encode( $error_data );
+
+                        die();
+                }
+
+                if ( empty( trim( $action ) ) || !current_user_can( $action ) ) {
+
+                        $error_data [ 'message' ] = __( 'Permission denied!', 'wp-import-export-lite' );
+
+                        echo json_encode( $error_data );
+
+                        die();
+                }
+        }
+
+        public static function verify_nonce() {
+
+                $nonce = isset( $_REQUEST[ 'wpieSecurity' ] ) ? wpie_sanitize_field( $_REQUEST[ 'wpieSecurity' ] ) : "";
+
+                if ( empty( trim( $nonce ) ) ) {
+                        return false;
+                }
+
+                return \wp_verify_nonce( $nonce, "wpie-security" ) === 1;
+        }
+
+}
+
+===== trunk/includes/classes/function.php:6-15 =====
+        function wpie_sanitize_field( $var ) {
+                if ( empty( $var ) ) {
+                        return $var;
+                }
+                if ( is_array( $var ) ) {
+                        return array_map( 'wpie_sanitize_field', $var );
+                } else {
+                        return is_scalar( $var ) ? sanitize_text_field( $var ) : $var;
+                }
+        }
+
+===== trunk/includes/classes/import/downloader/download.php:3-43 =====
+
+namespace wpie\import\Downloader;
+
+defined('ABSPATH') || exit;
+
+class Download
+{
+
+        private $url = "";
+        private $sslverify = false;
+        private $redirection = 5;
+        private $timeout = 3000;
+
+        public function __construct()
+        {
+
+        }
+
+        public function download_file($url = "")
+        {
+
+                if (empty($url)) {
+                        return new \WP_Error('wpie_import_error', __('File Download Error : File URL is empty', 'wp-import-export-lite'));
+                }
+
+                $this->url = \wp_http_validate_url($url);
+
+                if (false === $this->url) {
+                        return new \WP_Error('wpie_import_error', __('File Download Error : File URL is not valid', 'wp-import-export-lite'));
+                }
+
+                $wp_file = $this->wp_download();
+
+                if (is_wp_error($wp_file)) {
+
+                        $guzzle_file = $this->guzzle_download();
+
+                        if (!is_wp_error($guzzle_file)) {
+                                $wp_file = $guzzle_file;
+                        }
+                }
+
+===== trunk/includes/classes/import/downloader/download.php:45-98 =====
+                return $wp_file;
+        }
+
+        private function wp_download()
+        {
+
+                $filename = time() . rand() . ".tmp";
+
+                $file = get_temp_dir() . $filename;
+
+                $response = wp_safe_remote_get($this->url, ['timeout' => $this->timeout, 'stream' => true, 'filename' => $file, 'sslverify' => $this->sslverify]);
+
+                if (is_wp_error($response)) {
+
+                        if (file_exists($file)) {
+                                unlink($file);
+                        }
+                        return $response;
+                }
+
+                if (200 != wp_remote_retrieve_response_code($response)) {
+
+                        if (file_exists($file)) {
+                                unlink($file);
+                        }
+                        return new \WP_Error('http_404', trim(wp_remote_retrieve_response_message($response)));
+                }
+
+                $content_md5 = wp_remote_retrieve_header($response, 'content-md5');
+
+                if ($content_md5) {
+
+                        $md5_check = verify_file_md5($file, $content_md5);
+
+                        if (is_wp_error($md5_check)) {
+
+                                if (file_exists($file)) {
+                                        unlink($file);
+                                }
+                                return $md5_check;
+                        }
+
+                        unset($md5_check);
+                }
+
+
+                return $file;
+        }
+
+        private function guzzle_download()
+        {
+
+                $filename = time() . rand() . ".tmp";
+
+
+===== trunk/includes/classes/import/downloader/download.php:103-136 =====
+                try {
+                        $client = new \GuzzleHttp\Client();
+
+                        $response = $client->request('GET', $this->url, ['sink' => $file, 'verify' => false]);
+                } catch (\Exception $e) {
+                        return new \WP_Error('download_error', $e->getMessage());
+                }
+
+                if (200 != $response->getStatusCode()) {
+
+                        if (file_exists($file)) {
+                                unlink($file);
+                        }
+                        return new \WP_Error('download_error', __("File Download Error : Invalid Status Code", 'wp-import-export-lite'));
+                }
+
+                $content_md5 = $response->getHeaderLine('content-type');
+
+                if ($content_md5) {
+
+                        $md5_check = verify_file_md5($file, $content_md5);
+
+                        if (is_wp_error($md5_check)) {
+
+                                if (file_exists($file)) {
+                                        unlink($file);
+                                }
+                                return $md5_check;
+                        }
+
+                        unset($md5_check);
+                }
+
+
+
+===== trunk/includes/classes/import/downloader/file-header.php:8-110 =====
+class File_Header {
+
+        private $url;
+        private $type;
+
+        public function __construct( $url = "", $type = "file" ) {
+                $this->url  = $url;
+                $this->type = $type;
+        }
+
+        public function get_filename() {
+
+                $headers = $this->get_headers();
+
+                if ( is_wp_error( $headers ) ) {
+                        return $headers;
+                }
+
+                return $this->generate_filename( $headers );
+        }
+
+        private function get_headers() {
+
+                $headers = @get_headers( $this->url, 1 );
+
+                if ( empty( $headers ) || !is_array( $headers ) || (isset( $headers[ 0 ] ) && strpos( $headers[ 0 ], "403" ) !== false) ) {
+                        return $this->get_headers_by_wp_request();
+                }
+
+                $data   = [];
+                $status = "";
+
+                foreach ( $headers as $key => $value ) {
+                        if ( is_int( $key ) ) {
+                                $status = $value;
+                                continue;
+                        } elseif ( is_array( $value ) ) {
+                                $value = end( $value );
+                        }
+                        $key = strtolower( $key );
+
+                        preg_replace( '#(\s+)#i', ' ', $value );
+
+                        $data[ $key ] = $value;
+                }
+
+                $status_code = 0;
+                if ( preg_match( '#^HTTP/(1\.\d)[ \t]+(\d+)#i', $status, $matches ) ) {
+                        $status_code = isset( $matches[ 2 ] ) && !empty( $matches[ 2 ] ) ? intval( $matches[ 2 ] ) : 0;
+                }
+
+                $data[ "status" ] = $status_code;
+
+                if ( $status_code !== 200 ) {
+                        $error = get_status_header_desc( $status_code );
+                        if ( empty( $error ) ) {
+                                $error = sprintf( __( "File Download Error : %s invalid http response status code", 'wp-import-export-lite' ), $status_code );
+                        }
+                        return new \WP_Error( 'wpie_error', $error );
+                }
+
+                return $data;
+        }
+
+        private function get_headers_by_wp_request() {
+
+                $response = wp_safe_remote_head( $this->url, [ 'timeout' => 30, 'redirection' => 10, 'sslverify' => false ] );
+
+                if ( is_wp_error( $response ) ) {
+
+                        $headers = $this->get_headers_by_guzzle_request();
+
+                        if ( !is_wp_error( $headers ) ) {
+                                return $headers;
+                        }
+
+                        return $response;
+                }
+
+                if ( 200 != wp_remote_retrieve_response_code( $response ) ) {
+
+                        return new \WP_Error( 'http_404', trim( wp_remote_retrieve_response_message( $response ) ) );
+                }
+
+                return wp_remote_retrieve_headers( $response );
+        }
+
+        private function get_headers_by_guzzle_request() {
+
+                \wpie_load_vendor_autoloader();
+
+                try {
+                        $client = new \GuzzleHttp\Client();
+
+                        $response = $client->request( 'HEAD', $this->url, [ 'verify' => false ] );
+                } catch ( \Exception $e ) {
+                        return new \WP_Error( 'download_error', $e->getMessage() );
+                }
+
+                if ( 200 != $response->getStatusCode() ) {
+
+                        return new \WP_Error( 'download_error', __( "File Download Error : Invalid Status Code", 'wp-import-export-lite' ) );
+                }
+
+===== trunk/includes/classes/import/downloader/manager.php:1-169 =====
+<?php
+
+
+namespace wpie\import\Downloader;
+
+defined( 'ABSPATH' ) || exit;
+if ( is_readable( WPIE_IMPORT_CLASSES_DIR . '/downloader/file-header.php' ) ) {
+        require_once(WPIE_IMPORT_CLASSES_DIR . '/downloader/file-header.php');
+}
+
+class Manager {
+
+        private $url          = null;
+        private $original_url = null;
+        private $filename     = null;
+
+        public function __construct() {
+                
+        }
+
+        public function get_filename( $url = "", $type = "file" ) {
+
+                if ( empty( $url ) ) {
+                        return new \WP_Error( 'wpie_import_error', __( 'File Download Error : File URL is empty', 'wp-import-export-lite' ) );
+                }
+
+                if ( !preg_match( '%^(http|ftp)s?://%i', $url ) ) {
+                        return new \WP_Error( 'wpie_import_error', sprintf( __( 'File Download Error : URL `%s` is not valid.', 'wp-import-export-lite' ), $url ) );
+                }
+
+                $this->original_url = $url;
+
+                $this->url = $this->process_url( $url );
+
+                $header = new File_Header( $this->url, $type );
+
+                $this->filename = $header->get_filename();
+
+                unset( $header );
+
+                return $this->filename;
+        }
+
+        public function setFilename( $name = "" ) {
+                $this->filename = $name;
+        }
+
+        public function download( $url = "", $type = "file" ) {
+
+                if ( empty( $this->original_url ) || ((!empty( $url )) && $this->original_url !== $url ) ) {
+
+                        $filename = $this->get_filename( $url, $type );
+
+                        if ( is_wp_error( $filename ) ) {
+                                return $filename;
+                        }
+                }
+
+                if ( is_readable( WPIE_IMPORT_CLASSES_DIR . '/downloader/download.php' ) ) {
+                        require_once(WPIE_IMPORT_CLASSES_DIR . '/downloader/download.php');
+                }
+
+                $download_manager = new Download();
+
+                $file = $download_manager->download_file( $this->url );
+
+                unset( $download_manager );
+
+                if ( is_wp_error( $file ) ) {
+
+                        return $file;
+                }
+
+                $dir = pathinfo( $file, PATHINFO_DIRNAME );
+
+                $new_file = $dir . DIRECTORY_SEPARATOR . $this->filename;
+
+                $error = null;
+
+                if ( !is_readable( $file ) ) {
+                        $error = new \WP_Error( 'wpie_import_error', __( 'File Download Error : File is not readable', 'wp-import-export-lite' ) );
+                } elseif ( filesize( $file ) === false || filesize( $file ) < 1 ) {
+                        $error = new \WP_Error( 'invalid_image', __( 'File Download Error : Empty File', 'wp-import-export-lite' ) );
+                } elseif ( !rename( $file, $new_file ) ) {
+                        $error = new \WP_Error( 'wpie_import_error', __( 'File Download Error : Something Wrong, File rename not work.', 'wp-import-export-lite' ) );
+                }
+
+                if ( $error !== null ) {
+                        if ( file_exists( $file ) ) {
+                                unlink( $file );
+                        }
+                        return $error;
+                }
+
+                return $new_file;
+        }
+
+        private function process_url( $url = "", $format = 'csv' ) {
+
+                $url = str_replace( " ", "%20", $url );
+
+                preg_match( '/(?<=.com\/).*?(?=\/d)/', $url, $match );
+
+                if ( isset( $match[ 0 ] ) && !empty( $match[ 0 ] ) ) {
+                        $type = $match[ 0 ];
+                } else {
+                        $type = null;
+                }
+
+                $parse  = parse_url( $url );
+                $domain = isset( $parse[ 'host' ] ) ? $parse[ 'host' ] : '';
+                unset( $match, $parse );
+
+                if ( preg_match( '/(?P<domain>[a-z0-9][a-z0-9\-]{1,63}\.[a-z\.]{2,6})$/i', $domain, $match ) ) {
+                        $domain = isset( $match[ 'domain' ] ) ? $match[ 'domain' ] : "";
+                }
+                unset( $match );
+
+                if ( !empty( $domain ) ) {
+                        switch ( $domain ) {
+                                case 'dropbox.com':
+                                        if ( substr( $url, -4 ) == 'dl=0' ) {
+                                                $url = str_replace( 'dl=0', 'dl=1', $url );
+                                        }
+                                        break;
+                                case 'google.com':
+                                        if ( !empty( $type ) ) {
+                                                switch ( $type ) {
+                                                        case 'file':
+                                                                $pattern = '/(?<=\/file\/d\/).*?(?=\/view)/';
+                                                                preg_match( $pattern, $url, $match );
+                                                                $file_id = isset( $match[ 0 ] ) ? $match[ 0 ] : null;
+                                                                if ( empty( $file_id ) ) {
+                                                                        $pattern = '/(?<=\/file\/d\/).*?(?=\/edit)/';
+                                                                        preg_match( $pattern, $url, $match );
+                                                                        $file_id = isset( $match[ 0 ] ) ? $match[ 0 ] : null;
+                                                                }
+                                                                if ( !empty( $file_id ) ) {
+                                                                        $url = 'https://drive.google.com/uc?export=download&id=' . $file_id;
+                                                                }
+                                                                break;
+                                                        case 'spreadsheets':
+                                                                $pattern = '/(?<=\/spreadsheets\/d\/).*?(?=\/view)/';
+                                                                preg_match( $pattern, $url, $match );
+                                                                $file_id = isset( $match[ 0 ] ) ? $match[ 0 ] : null;
+                                                                if ( empty( $file_id ) ) {
+                                                                        $pattern = '/(?<=\/spreadsheets\/d\/).*?(?=\/edit)/';
+                                                                        preg_match( $pattern, $url, $match );
+                                                                        $file_id = isset( $match[ 0 ] ) ? $match[ 0 ] : null;
+                                                                }
+                                                                if ( !empty( $file_id ) ) {
+                                                                        $url = 'https://docs.google.com/spreadsheets/d/' . $file_id . '/export?format=' . $format;
+                                                                }
+                                                                break;
+                                                }
+                                        }
+                                        break;
+                        }
+                }
+
+                if ( class_exists( '\Requests_IRI' ) && class_exists( '\Requests_IDNAEncoder' ) ) {
+                        $iri       = new \Requests_IRI( $url );
+                        $iri->host = \Requests_IDNAEncoder::encode( $iri->ihost );
+                        $url       = $iri->uri;
+                        unset( $iri );
+                }
+
+                return $url;
+        }
+
+===== trunk/includes/classes/import/extensions/url-upload/class-wpie-url-upload.php:3-6 =====
+namespace wpie\import\upload\url;
+
+use WP_Error;
+use wpie\import\Downloader\Manager as Downloader;
+
+===== trunk/includes/classes/import/extensions/url-upload/class-wpie-url-upload.php:13-30 =====
+if ( is_readable( WPIE_IMPORT_CLASSES_DIR . '/downloader/manager.php' ) ) {
+        require_once(WPIE_IMPORT_CLASSES_DIR . '/downloader/manager.php');
+}
+
+class WPIE_URL_Upload extends \wpie\import\upload\WPIE_Upload {
+
+        public function __construct() {
+                
+        }
+
+        public function wpie_download_file_from_url( $wpie_import_id = 0, $file_url = "" ) {
+
+                if ( empty( $file_url ) ) {
+                        return new \WP_Error( 'wpie_import_error', __( 'File URL is empty', 'wp-import-export-lite' ) );
+                }
+                $download_manager = new Downloader();
+                $file = $download_manager->download( $file_url );
+                unset( $download_manager );
+
+===== trunk/includes/classes/import/extensions/url-upload/wpie_url_upload.php:1-46 =====
+<?php
+
+
+defined( 'ABSPATH' ) || exit;
+if ( file_exists( WPIE_CLASSES_DIR . '/class-wpie-security.php' ) ) {
+        require_once(WPIE_CLASSES_DIR . '/class-wpie-security.php');
+}
+
+class WPIE_URL_Upload_Extension {
+
+        public function __construct() {
+
+                add_filter( 'wpie_import_upload_sections', array( $this, 'get_url_upload_views' ), 10, 1 );
+
+                add_action( 'wp_ajax_wpie_import_upload_file_from_url', array( $this, 'upload_file_from_url' ) );
+        }
+
+        public function get_url_upload_views( $wpie_sections = array() ) {
+
+                $wpie_sections[ "wpie_import_url_file_upload" ] = array(
+                        "label" => __( "Upload From URL", 'wp-import-export-lite' ),
+                        "icon"  => 'fas fa-link',
+                        "view"  => WPIE_IMPORT_CLASSES_DIR . "/extensions/url-upload/wpie-url-upload-view.php",
+                );
+
+                return $wpie_sections;
+        }
+
+        public function upload_file_from_url() {
+
+                \wpie\Security::verify_request( 'wpie_new_import' );
+
+                $fileName = WPIE_IMPORT_CLASSES_DIR . '/extensions/url-upload/class-wpie-url-upload.php';
+
+                if ( file_exists( $fileName ) ) {
+
+                        require_once($fileName);
+                }
+
+                $upload = new wpie\import\upload\url\WPIE_URL_Upload();
+
+                $wpie_import_id = isset( $_POST[ 'wpie_import_id' ] ) ? intval( wpie_sanitize_field( $_POST[ 'wpie_import_id' ] ) ) : 0;
+
+                $file_url = isset( $_POST[ "file_url" ] ) ? wpie_sanitize_field(  $_POST[ "file_url" ]  ) : '';
+
+                $file = $upload->wpie_download_file_from_url( $wpie_import_id, $file_url );
+
+===== trunk/includes/classes/import/extensions/url-upload/wpie_url_upload.php:81-81 =====
+new WPIE_URL_Upload_Extension();
+
+===== trunk/wp-import-export-lite.php:3-227 =====
+/*
+  Plugin Name: WP Import Export Lite
+  Description: The Advanced and powerful solution for importing and exporting data to WordPress. Import and Export to Posts, Pages, and Custom Post Types. Ability to update existing data, and much more.
+  Version: 3.9.31
+  Author: VJInfotech
+  Author URI: http://www.vjinfotech.com
+  Text Domain: wp-import-export-lite
+  Domain Path: /languages/
+ */
+
+defined('ABSPATH') || exit;
+
+if (file_exists(realpath(plugin_dir_path(__FILE__)) . '/deactivate-plugins.php')) {
+        require_once(realpath(plugin_dir_path(__FILE__)) . '/deactivate-plugins.php');
+        add_action('admin_init', 'wpie_auto_deactivate_pro_plugins');
+}
+
+// Plugin version
+if (!defined('WPIE_PLUGIN_VERSION')) {
+        define('WPIE_PLUGIN_VERSION', '3.9.30');
+}
+// Plugin version
+if (!defined('WPIE_DB_VERSION')) {
+        define('WPIE_DB_VERSION', '1.0.0');
+}
+
+// Plugin base name
+if (!defined('WPIE_PLUGIN_FILE')) {
+        define('WPIE_PLUGIN_FILE', __FILE__);
+}
+
+// Plugin Folder Path
+if (!defined('WPIE_PLUGIN_DIR')) {
+        define('WPIE_PLUGIN_DIR', realpath(plugin_dir_path(WPIE_PLUGIN_FILE)) . '/');
+}
+
+$plugin_url = plugin_dir_url(WPIE_PLUGIN_FILE);
+
+if (is_ssl()) {
+        $plugin_url = str_replace('http://', 'https://', $plugin_url);
+}
+if (!defined('WPIE_PLUGIN_URL')) {
+        define('WPIE_PLUGIN_URL', untrailingslashit($plugin_url));
+}
+
+// Plugin site path
+if (!defined('WPIE_PLUGIN_SITE')) {
+        define('WPIE_PLUGIN_SITE', 'http://www.vjinfotech.com');
+}
+if (!defined('WPIE_PLUGIN_API')) {
+        define('WPIE_PLUGIN_API', 'http://api.vjinfotech.com/');
+}
+if (!defined('WPIE_DOC_URL')) {
+        define('WPIE_DOC_URL', 'http://plugins.vjinfotech.com/wordpress-import-export/documentation/');
+}
+if (!defined('WPIE_SUPPORT_URL')) {
+        define('WPIE_SUPPORT_URL', 'http://www.vjinfotech.com/support/');
+}
+
+$wpupload_dir = wp_upload_dir();
+
+$wpie_upload_dir = $wpupload_dir['basedir'] . '/wp-import-export-lite';
+
+$wpie_upload_url = $wpupload_dir['baseurl'] . '/wp-import-export-lite';
+
+if (!defined('WPIE_SITE_UPLOAD_DIR')) {
+        define('WPIE_SITE_UPLOAD_DIR', $wpupload_dir['basedir']);
+}
+
+unset($wpupload_dir);
+
+if (!defined('WPIE_UPLOAD_DIR')) {
+        define('WPIE_UPLOAD_DIR', $wpie_upload_dir);
+}
+
+if (!defined('WPIE_UPLOAD_URL')) {
+        define('WPIE_UPLOAD_URL', $wpie_upload_url);
+}
+unset($wpie_upload_url);
+
+if (!defined('WPIE_ASSETS_URL')) {
+        define('WPIE_ASSETS_URL', WPIE_PLUGIN_URL . '/assets');
+}
+
+if (!defined('WPIE_UPLOAD_EXPORT_DIR')) {
+        define('WPIE_UPLOAD_EXPORT_DIR', WPIE_UPLOAD_DIR . "/export");
+}
+
+if (!defined('WPIE_UPLOAD_IMPORT_DIR')) {
+        define('WPIE_UPLOAD_IMPORT_DIR', WPIE_UPLOAD_DIR . "/import");
+}
+
+if (!defined('WPIE_UPLOAD_TEMP_DIR')) {
+        define('WPIE_UPLOAD_TEMP_DIR', WPIE_UPLOAD_DIR . "/temp");
+}
+if (!defined('WPIE_UPLOAD_MAIN_DIR')) {
+        define('WPIE_UPLOAD_MAIN_DIR', WPIE_UPLOAD_DIR . "/upload");
+}
+
+wp_mkdir_p($wpie_upload_dir);
+
+unset($wpie_upload_dir);
+
+if (!is_dir(WPIE_UPLOAD_EXPORT_DIR)) {
+        wp_mkdir_p(WPIE_UPLOAD_EXPORT_DIR);
+}
+
+if (!is_dir(WPIE_UPLOAD_IMPORT_DIR)) {
+        wp_mkdir_p(WPIE_UPLOAD_IMPORT_DIR);
+}
+if (!is_dir(WPIE_UPLOAD_TEMP_DIR)) {
+        wp_mkdir_p(WPIE_UPLOAD_TEMP_DIR);
+}
+if (!is_dir(WPIE_UPLOAD_MAIN_DIR)) {
+        wp_mkdir_p(WPIE_UPLOAD_MAIN_DIR);
+}
+
+if (wp_is_writable(WPIE_UPLOAD_DIR) && is_dir(WPIE_UPLOAD_DIR)) {
+        @touch(WPIE_UPLOAD_DIR . '/index.php');
+}
+
+if (wp_is_writable(WPIE_UPLOAD_EXPORT_DIR) && is_dir(WPIE_UPLOAD_EXPORT_DIR)) {
+        @touch(WPIE_UPLOAD_EXPORT_DIR . '/index.php');
+}
+
+if (wp_is_writable(WPIE_UPLOAD_IMPORT_DIR) && is_dir(WPIE_UPLOAD_IMPORT_DIR)) {
+        @touch(WPIE_UPLOAD_IMPORT_DIR . '/index.php');
+}
+if (wp_is_writable(WPIE_UPLOAD_TEMP_DIR) && is_dir(WPIE_UPLOAD_TEMP_DIR)) {
+        @touch(WPIE_UPLOAD_TEMP_DIR . '/index.php');
+}
+if (wp_is_writable(WPIE_UPLOAD_MAIN_DIR) && is_dir(WPIE_UPLOAD_MAIN_DIR)) {
+        @touch(WPIE_UPLOAD_MAIN_DIR . '/index.php');
+}
+
+if (!defined('WPIE_IMPORT_ADDON_URL')) {
+        define('WPIE_IMPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/import/extensions');
+}
+if (!defined('WPIE_EXPORT_ADDON_URL')) {
+        define('WPIE_EXPORT_ADDON_URL', WPIE_PLUGIN_URL . '/includes/classes/export/extensions');
+}
+
+if (!defined('WPIE_CSS_URL')) {
+        define('WPIE_CSS_URL', WPIE_ASSETS_URL . '/css');
+}
+
+if (!defined('WPIE_JS_URL')) {
+        define('WPIE_JS_URL', WPIE_ASSETS_URL . '/js');
+}
+
+if (!defined('WPIE_IMAGES_URL')) {
+        define('WPIE_IMAGES_URL', WPIE_ASSETS_URL . '/images');
+}
+
+if (!defined('WPIE_INCLUDES_DIR')) {
+        define('WPIE_INCLUDES_DIR', WPIE_PLUGIN_DIR . '/includes');
+}
+
+if (!defined('WPIE_LIBRARIES_DIR')) {
+        define('WPIE_LIBRARIES_DIR', WPIE_PLUGIN_DIR . '/libraries');
+}
+if (!defined('WPIE_CLASSES_DIR')) {
+        define('WPIE_CLASSES_DIR', WPIE_INCLUDES_DIR . '/classes');
+}
+
+if (!defined('WPIE_IMPORT_CLASSES_DIR')) {
+        define('WPIE_IMPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/import');
+}
+
+if (!defined('WPIE_EXPORT_CLASSES_DIR')) {
+        define('WPIE_EXPORT_CLASSES_DIR', WPIE_CLASSES_DIR . '/export');
+}
+
+if (!defined('WPIE_VIEW_DIR')) {
+        define('WPIE_VIEW_DIR', WPIE_INCLUDES_DIR . '/views');
+}
+
+if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-schedule.php')) {
+        require_once(WPIE_CLASSES_DIR . '/class-wpie-schedule.php');
+
+        new \wpie\WPIE_Schedule();
+}
+if (file_exists(WPIE_PLUGIN_DIR . '/support/support.php')) {
+        require_once(WPIE_PLUGIN_DIR . '/support/support.php');
+}
+
+if (file_exists(WPIE_CLASSES_DIR . '/function.php')) {
+        require_once(WPIE_CLASSES_DIR . '/function.php');
+}
+
+add_action('init', 'wpie_init_addons');
+
+if (!function_exists('wpie_init_addons')) {
+
+        function wpie_init_addons()
+        {
+                if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-extensions.php')) {
+                        require_once(WPIE_CLASSES_DIR . '/class-wpie-extensions.php');
+
+                        $wpie_ext = new \wpie\addons\WPIE_Extension();
+
+                        $wpie_ext->wpie_init_extensions();
+
+                        unset($wpie_ext);
+                }
+        }
+
+}
+
+
+if (file_exists(WPIE_CLASSES_DIR . '/class-updates.php')) {
+        require_once(WPIE_CLASSES_DIR . '/class-updates.php');
+
+        new \wpie\Updates();
+}
+
+if (is_admin() && defined('DOING_AJAX') && DOING_AJAX && isset($_REQUEST['action']) && substr(wpie_sanitize_field($_REQUEST['action']), 0, 4) == 'wpie') {
+
+        if (file_exists(WPIE_CLASSES_DIR . '/class-wpie-action.php')) {
+                require_once(WPIE_CLASSES_DIR . '/class-wpie-action.php');
+        }
+} elseif (file_exists(WPIE_CLASSES_DIR . '/class-wpie-general.php')) {
+        require_once(WPIE_CLASSES_DIR . '/class-wpie-general.php');
+
+        new \wpie\core\WPIE_General();

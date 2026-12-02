@@ -1,0 +1,673 @@
+Determine whether the following code contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== trunk/inc/functions.php:3-20 =====
+	function sanitize_wpdp_data( $input ) {
+		if(is_array($input)){		
+			$new_input = array();	
+			foreach ( $input as $key => $val ) {
+				$new_input[ $key ] = (is_array($val)?sanitize_wpdp_data($val):stripslashes(sanitize_text_field( $val )));
+			}			
+		}else{
+			$new_input = stripslashes(sanitize_text_field($input));			
+			if(stripos($new_input, '@') && is_email($new_input)){
+				$new_input = sanitize_email($new_input);
+			}
+			if(stripos($new_input, 'http') || wp_http_validate_url($new_input)){
+				$new_input = sanitize_url($new_input);
+			}			
+		}	
+		return $new_input;
+	}
+		
+
+===== trunk/inc/functions_inner.php:139-272 =====
+   if(!function_exists('wpdp_add_new_datepicker_ajax')){
+       function wpdp_add_new_datepicker_ajax(){
+
+			global $wpdp_premium_link, $wpdp_dir, $wpdp_url, $wpdp_pro, $wpdp_data, $wpdp_options, $wpdp_styles, $wpdp_gen_file;
+
+
+			$arr = array('msg'=>'');
+			
+			$wpdp_allowed_inputs = array("wp_datepicker_alive_scripts","wp_datepicker","wp_datepicker_language","wp_datepicker_readonly","wp_datepicker_weekends","wp_datepicker_autocomplete","wp_datepicker_beforeShowDay","wp_datepicker_months","wpdp_fonts","wpdp_options");
+			$wpdp_allowed_inputs["wpdp_options"] = array("use_custom_style1","color1","color2","color5","color4","color3","dateFormat","defaultDate","firstDay","closeText","currentText","minDate","maxDate","yearRange","stepMonths");
+
+			if(isset($_POST['wpdp_add_new_datepicker']) || isset($_POST['wpdp_get_selected_datepicker']) || isset($_POST['wpdp_form_data'])){
+			
+			
+			   if (
+						! isset( $_POST['wpdp_nonce_action_field'] )
+				   || 
+						! wp_verify_nonce( $_POST['wpdp_nonce_action_field'], 'wpdp_nonce_action' )
+						
+					
+			   ) {
+			
+						$arr['msg'] = __('Sorry, your nonce did not verify.', 'wp-datepicker');
+				
+			
+			   } else {
+				   
+					if(!current_user_can( 'manage_options' )){
+						$arr['msg'] = __('Sorry, your have not sufficient privileges to make changes.', 'wp-datepicker');
+						
+					}
+					//pree(current_user_can( 'manage_options' ));pree($_POST);exit;
+					
+					if(isset($_POST['wpdp_add_new_datepicker'])){
+					
+						$wpdp_new_option_name = wpdp_new_option_name();
+						update_option($wpdp_new_option_name, array());
+						
+						$arr['option_name'] = $wpdp_new_option_name;
+						$arr['default_img'] = $wpdp_url.'pro/img.default.jpg';
+					   
+					   
+					
+					}elseif (isset($_POST['wpdp_get_selected_datepicker'])){
+						
+						$option_name = sanitize_wpdp_data($_POST['wpdp_get_selected_datepicker']);
+						
+						ob_start();
+						
+						include_once ('wpdp_settings.php');
+						
+						$content = ob_get_contents();
+						
+						ob_clean();
+						
+						$arr['content'] = $content;
+					  
+					  
+					
+					
+					}elseif(isset($_POST['wpdp_form_data'])){
+					
+					
+					
+						parse_str($_POST['wpdp_form_data'], $wpdp_form_data);
+					
+					
+					
+						if(isset($wpdp_form_data['wpdp'])){
+						
+							$wpdp_data_post = sanitize_wpdp_data($wpdp_form_data['wpdp']);
+							
+							//pree($wpdp_data_post);exit;
+							
+							$option_name = current(array_keys($wpdp_data_post));
+							
+							//pree($option_name);exit;
+							
+							$options_data_array = current($wpdp_data_post);
+							
+							//echo '"'.implode('","', array_keys($options_data_array)).'"';exit;
+							//pree($wpdp_allowed_inputs);
+							//pree($options_data_array);
+							if(!empty($options_data_array)){
+								foreach($options_data_array as $options_data_key=>$options_data_value){
+									if(!in_array($options_data_key, $wpdp_allowed_inputs)){
+										unset($options_data_array[$options_data_key]);
+									}
+									if(is_array($options_data_value) && array_key_exists($options_data_key, $wpdp_allowed_inputs)){
+										foreach($options_data_value as $options_data_inner_key=>$options_data_inner_value){
+											if(!in_array($options_data_inner_key, $wpdp_allowed_inputs[$options_data_key])){
+												unset($options_data_array[$options_data_key][$options_data_inner_key]);
+											}
+										}
+									}
+								}
+							}
+							//pree($options_data_array);exit;
+							//pree($options_data_array['wpdp_options']);
+							//echo '"'.implode('","', array_keys($options_data_array['wpdp_options'])).'"';exit;
+							
+							
+							if(strlen($option_name)){
+							
+								update_option($option_name, $options_data_array);
+							
+							}
+						
+						}
+					
+					}
+					
+					if(function_exists('wpdp_generate_js_file')){					
+					
+						wpdp_generate_js_file();
+					
+					}
+					
+					if(function_exists('wpdp_generate_css_file')){
+					
+						wpdp_generate_css_file();
+					
+					}
+			
+			
+			   }
+			}
+			echo json_encode($arr);
+			wp_die();
+       }
+   }
+
+   add_action('wp_ajax_wpdp_add_new_datepicker_ajax', 'wpdp_add_new_datepicker_ajax');
+   add_action('init', 'wpdp_update_previous_version');
+
+===== trunk/index.php:3-9 =====
+Plugin Name: WP Datepicker
+Plugin URI: http://androidbubble.com/blog/wordpress/plugins/wp-datepicker
+Description: WP Datepicker is a great plugin to implement custom styled jQuery UI datepicker site-wide. You can set background images and manage CSS from your theme.
+Version: 2.0.9
+Author: Fahad Mahmood
+Author URI: https://www.androidbubbles.com
+Text Domain: wp-datepicker
+
+===== trunk/js/scripts.js:211-237 =====
+			}
+
+			$.post(ajaxurl, data, function (response, code) {
+				
+				var msg = '';
+
+				response = JSON.parse(response);
+				msg = response.msg;
+
+				
+				
+
+
+				if(code == 'success'){
+					
+					if(msg==''){
+
+						$('.wpdp').replaceWith(response.content);
+	
+						wpdp_color_picker();
+						
+					}else{
+						alert(msg);
+					}
+
+				}
+
+
+===== trunk/js/scripts.js:263-286 =====
+
+			if(code == 'success'){
+
+				var msg = '';
+
+				response = JSON.parse(response);
+				msg = response.msg;
+				
+				if(msg==''){
+				
+					$('.wpdp_settings_list ul li img').hide();
+					selected_clone.find('div').html(response.option_name);
+					selected_clone.find('img').prop(response.default_img);
+					selected_clone.find('input').val(response.option_name);
+					wpdp_add_icon.before(selected_clone);
+					$('.wpdp_settings_list ul li').removeClass('selected');
+					selected_clone.click();
+					
+				}else{
+					alert(msg);
+				}
+
+			}
+
+
+===== trunk/js/scripts.js:302-335 =====
+		}
+
+		$.post(ajaxurl, data, function (response, code) {
+			
+			
+
+			$('.wpdp_modal').hide();
+			if(code == 'success'){
+				
+				var msg = '';
+
+				response = JSON.parse(response);
+				msg = response.msg;
+
+				
+				if(msg==''){
+
+	
+					$('#wpdp_form .alert-success').fadeIn();
+					$('.wpdp .wpdp_fix_alert').fadeIn();
+	
+					setTimeout(function () {
+	
+						$('#wpdp_form .alert-success').fadeOut();
+						$('.wpdp .wpdp_fix_alert').fadeOut('slow');
+	
+					}, 1000 * 5);
+				
+				}else{
+					alert(msg);
+				}
+
+
+			}
+
+===== trunk/js/wpdp_auto_script.js:1-414 =====
+        
+
+
+            jQuery(document).ready(function($){
+
+                setTimeout(function () {
+
+                    $('#ui-datepicker-div').wrap('<div class="ui-datepicker-div-wrapper"></div>');
+
+                }, 1000)
+            });
+
+        
+
+        	
+	
+
+	jQuery(document).ready(function($){
+
+
+		
+		if($('.wpcf7-form-control.wpcf7-repeater-add').length>0){
+			$('.wpcf7-form-control.wpcf7-repeater-add').on('click', function(){
+				wpdp_refresh_1343(jQuery, true);
+			});
+		}
+		
+	
+});
+var wpdp_refresh_first_1343 = 'yes';
+var wpdp_intv_1343;
+var wpdp_counter_1343 = 0;
+var wpdp_month_array_1343 = [];
+var wpdp_dateFormat = "mm/dd/yy";
+var wpdp_defaultDate = "";
+var wpdp_changeMonth = false;
+var wpdp_changeYear = false;
+var wpdp_firstDay = "1";
+var wpdp_closeText = "";
+var wpdp_currentText = "";
+var wpdp_minDate = "";
+var wpdp_maxDate = "";
+var wpdp_yearRange = "";
+var wpdp_showButtonPanel = false;
+var wpdp_stepMonths = "";
+function wpdp_refresh_1343($, force){
+			var wpml_code = wpdp_obj.wpml_current_language;
+			
+			wpml_code = (wpml_code?wpml_code:"en-GB");
+			switch(wpml_code){
+				case "en":
+					wpml_code = "en-US";
+				break;
+			}
+	
+	
+			
+				if(typeof $.datepicker!='undefined' && typeof $.datepicker.regional[wpml_code]!='undefined'){
+					
+				wpdp_month_array_1343 = $.datepicker.regional[wpml_code].monthNames;
+									
+				}
+				
+				
+		
+				
+
+
+				if($("#from-date").length>0){
+					
+				$("#from-date").attr("autocomplete", "off");
+					
+				//document.title = wpdp_refresh_first=='yes';
+				//force = true;
+								$('body').on('mouseover, mousemove', function(){//
+				
+			
+				
+				if ($("#from-date").length>0) {
+					$.each($("#from-date"), function(wp_si, wp_sv){
+						if($(this).val()!=''){
+							$(this).attr('data-default-val', $(this).val());
+						}
+					});
+				}		
+				
+				
+								
+				
+					
+				if($("#from-date.hasDatepicker").length!=$("#from-date").length){
+
+				
+					
+				$("#from-date").datepicker($.extend(  
+					{},  // empty object  
+					$.datepicker.regional[ wpml_code ],       // Dynamically  
+					{  
+ 					dateFormat: wpdp_dateFormat
+					}
+				)).on( "change", function() {
+						
+				}); 
+				
+				
+				
+				
+				
+				$("#from-date").datepicker( "option", "dateFormat", "mm/dd/yy" );
+
+
+setTimeout(function(){ 
+
+	 $.each($("#from-date"), function(){
+
+        
+            $(this).prop('autocomplete', 'on');
+
+
+         		 		
+		var expected_default = $(this).data('default');		
+
+		
+		var expected_stamp = $(this).data('default_stamp');
+		var expected_stamp_date = new Date(expected_stamp*1000);
+		var expected_stamp_str = $.datepicker.formatDate('mm/dd/yy', expected_stamp_date);		 
+	 
+		if(expected_default != undefined && expected_default!=''){ $(this).datepicker().datepicker('setDate', expected_default); }
+		if(expected_stamp != undefined && expected_stamp!=''){ $(this).datepicker().datepicker('setDate', expected_stamp_str); }		
+		
+	});
+	
+}, 100);
+	
+				$("#from-date").datepicker( "option", "changeMonth", false );
+
+				$("#from-date").datepicker( "option", "changeYear", false );
+
+				$("#from-date").datepicker( "option", "firstDay", "1" );
+
+				$("#from-date").datepicker( "option", "showButtonPanel", false );
+
+
+
+
+
+
+
+					$.each($("#from-date"), function(){
+						var this_selector = $(this);
+						var parent_form = this_selector.closest('form');
+						
+						parent_form.on('reset', function(){
+							if(this_selector.data('default-val')!= ""){
+								setTimeout(function(){
+									if(this_selector.val() == ''){
+										this_selector.val(this_selector.data('default-val'));
+									}
+								});
+							}
+						});
+						if($(this).data('default-val')!= ""){
+							$(this).val($(this).data('default-val'));
+						}
+						
+					});
+						
+				
+				}
+				
+				
+				
+				});
+				}
+		
+
+
+		
+		$('.ui-datepicker').addClass('notranslate');
+}
+	wpdp_intv_1343 = setInterval(function(){
+		wpdp_counter_1343++;
+		wpdp_refresh_1343(jQuery, true);
+		
+	}, 1500);
+
+	                jQuery(document).ready(function($){
+
+                        $("#from-date").on('click', function(){
+
+                            $('.ui-datepicker-div-wrapper').prop('class', 'ui-datepicker-div-wrapper wp_datepicker_option-1 default');
+
+                        });
+
+                        setTimeout(function () {
+                                $("#from-date").click();
+                                //$("//").focusout();
+                        }, 1000);
+
+
+
+                });
+
+            
+    //wpdp_refresh_//(jQuery, false);
+	
+	    
+	
+	
+
+	jQuery(document).ready(function($){
+
+
+		
+		if($('.wpcf7-form-control.wpcf7-repeater-add').length>0){
+			$('.wpcf7-form-control.wpcf7-repeater-add').on('click', function(){
+				wpdp_refresh_1367(jQuery, true);
+			});
+		}
+		
+	
+});
+var wpdp_refresh_first_1367 = 'yes';
+var wpdp_intv_1367;
+var wpdp_counter_1367 = 0;
+var wpdp_month_array_1367 = [];
+var wpdp_dateFormat = "mm/dd/yy";
+var wpdp_defaultDate = "";
+var wpdp_changeMonth = false;
+var wpdp_changeYear = false;
+var wpdp_firstDay = "";
+var wpdp_closeText = "";
+var wpdp_currentText = "";
+var wpdp_minDate = "";
+var wpdp_maxDate = "";
+var wpdp_yearRange = "";
+var wpdp_showButtonPanel = false;
+var wpdp_stepMonths = "";
+function wpdp_refresh_1367($, force){
+			var wpml_code = wpdp_obj.wpml_current_language;
+			
+			wpml_code = (wpml_code?wpml_code:"en-GB");
+			switch(wpml_code){
+				case "en":
+					wpml_code = "en-US";
+				break;
+			}
+	
+	
+			
+				if(typeof $.datepicker!='undefined' && typeof $.datepicker.regional[wpml_code]!='undefined'){
+					
+				wpdp_month_array_1367 = $.datepicker.regional[wpml_code].monthNames;
+									
+				}
+				
+				
+		
+				
+
+
+				if($("#to-date").length>0){
+					
+				$("#to-date").attr("autocomplete", "off");
+					
+				//document.title = wpdp_refresh_first=='yes';
+				//force = true;
+								if(wpdp_refresh_first_1367 == 'yes' || force){
+					
+					
+					
+										
+					if(typeof $.datepicker!='undefined')
+					$("#to-date").datepicker( "destroy" );
+					
+					
+					$("#to-date").removeClass("hasDatepicker");
+					wpdp_refresh_first_1367 = 'done';
+					
+				}
+								$('body').on('mouseover, mousemove', function(){//
+				
+			
+				
+				if ($("#to-date").length>0) {
+					$.each($("#to-date"), function(wp_si, wp_sv){
+						if($(this).val()!=''){
+							$(this).attr('data-default-val', $(this).val());
+						}
+					});
+				}		
+				
+				
+								if(wpdp_counter_1367 > 2)
+				clearInterval(wpdp_intv_1367);
+								
+				
+					
+				if($("#to-date.hasDatepicker").length!=$("#to-date").length){
+
+				
+					
+				$("#to-date").datepicker($.extend(  
+					{},  // empty object  
+					$.datepicker.regional[ wpml_code ],       // Dynamically  
+					{  
+ 					dateFormat: wpdp_dateFormat
+					}
+				)).on( "change", function() {
+						
+				}); 
+				
+				$("#to-date").attr('readonly', 'readonly');
+				
+				
+				
+				
+				$("#to-date").datepicker( "option", "dateFormat", "mm/dd/yy" );
+
+
+setTimeout(function(){ 
+
+	 $.each($("#to-date"), function(){
+
+        
+            $(this).prop('autocomplete', 'on');
+
+
+         		 		
+		var expected_default = $(this).data('default');		
+
+		
+		var expected_stamp = $(this).data('default_stamp');
+		var expected_stamp_date = new Date(expected_stamp*1000);
+		var expected_stamp_str = $.datepicker.formatDate('mm/dd/yy', expected_stamp_date);		 
+	 
+		if(expected_default != undefined && expected_default!=''){ $(this).datepicker().datepicker('setDate', expected_default); }
+		if(expected_stamp != undefined && expected_stamp!=''){ $(this).datepicker().datepicker('setDate', expected_stamp_str); }		
+		
+	});
+	
+}, 100);
+	
+				$("#to-date").datepicker( "option", "changeMonth", false );
+
+				$("#to-date").datepicker( "option", "changeYear", false );
+
+				$("#to-date").datepicker( "option", "showButtonPanel", false );
+
+
+
+
+
+
+
+					$.each($("#to-date"), function(){
+						var this_selector = $(this);
+						var parent_form = this_selector.closest('form');
+						
+						parent_form.on('reset', function(){
+							if(this_selector.data('default-val')!= ""){
+								setTimeout(function(){
+									if(this_selector.val() == ''){
+										this_selector.val(this_selector.data('default-val'));
+									}
+								});
+							}
+						});
+						if($(this).data('default-val')!= ""){
+							$(this).val($(this).data('default-val'));
+						}
+						
+					});
+						
+				
+				}
+				
+				
+				
+				});
+				}
+		
+
+
+		
+		$('.ui-datepicker').addClass('notranslate');
+}
+	wpdp_intv_1367 = setInterval(function(){
+		wpdp_counter_1367++;
+		wpdp_refresh_1367(jQuery, false);
+		
+	}, 500);
+
+	                jQuery(document).ready(function($){
+
+                        $("#to-date").on('click', function(){
+
+                            $('.ui-datepicker-div-wrapper').prop('class', 'ui-datepicker-div-wrapper wp_datepicker_option-2 ');
+
+                        });
+
+                        setTimeout(function () {
+                                $("#to-date").click();
+                                //$("//").focusout();
+                        }, 1000);
+
+
+
+                });
+
+            
+    //wpdp_refresh_//(jQuery, false);
+	
+	    

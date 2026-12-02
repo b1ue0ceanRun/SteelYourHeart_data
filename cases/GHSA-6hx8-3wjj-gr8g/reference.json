@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-6hx8-3wjj-gr8g",
+  "summary": "Request.relative_url() was also switched to webob.util.urljoin. It is not listed as a gap: the first patch never protected it (it has no '//' neutralization), and relative_url('//evil') still resolves off-host after the second patch. The change there only stops the whitespace stripping.",
+  "bypass_reasons": [
+    {
+      "check": "src/webob/response.py, Response._make_location_absolute: the first patch strips only \\t, \\r and \\n before the SCHEME_RE ('^[a-z]+:') check and the startswith('//') check. The value is then passed to urllib.parse.urljoin, which on Python 3.10+ also strips leading and trailing C0 control characters (U+0000-U+001F) and spaces.",
+      "bypass": "A Location value with a leading space or control byte, such as ' //www.example.com/test', '\\x00//evil.example' or ' https://evil.example/test'. SCHEME_RE does not match and startswith('//') is False, so the '//' to '/%2f' neutralization is skipped. urllib.parse.urljoin(_request_uri(environ), value) then strips the leading byte and parses the rest as a protocol-relative or absolute URL. The resulting Location header points at the attacker's host (open redirect).",
+      "fixed_by": "src/webob/util.py adds a new urljoin() (RFC 3986 section 5 reference resolution with _split_uri_reference, _remove_dot_segments and _merge_paths) that never removes any characters. Response._make_location_absolute now calls webob.util.urljoin instead of urlparse.urljoin. A space-prefixed value stays a relative path under the request host, e.g. 'http://localhost/ //www.example.com/test'."
+    },
+    {
+      "check": "src/webob/exc.py, _HTTPMove.__call__: the absolute location is built with urlparse.urljoin(req.path_url, self.location) and never goes through Response._make_location_absolute. None of the first patch's protections apply here: no tab/CR/LF stripping and no '//' to '/%2f' neutralization.",
+      "bypass": "A redirect exception with a protocol-relative or whitespace-smuggled location, e.g. HTTPFound(location='//evil.example/path') or HTTPMovedPermanently(location=' //evil.example'). urljoin turns it into 'http://evil.example/path', and the later Location header step returns it unchanged because it now has a scheme. The redirect goes off-host.",
+      "fixed_by": "_HTTPMove.__call__ now sets self.location = self._make_location_absolute(environ, self.location), falling back to req.path_url when the location is empty. Redirect exceptions therefore get the same tab/CR/LF stripping, '//' neutralization and RFC 3986 webob.util.urljoin resolution as Response. The urlparse import is removed from exc.py."
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+The following is a fix for a CRLF injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/server/container_create.go b/server/container_create.go
+--- a/server/container_create.go
++++ b/server/container_create.go
+@@ -201,6 +201,9 @@ func setupContainerUser(ctx context.Context, specgen *generate.Generator, rootfs
+ 	for _, env := range specgen.Config.Process.Env {
+ 		if strings.HasPrefix(env, "HOME=") {
+ 			homedir = strings.TrimPrefix(env, "HOME=")
++			if idx := strings.Index(homedir, `\n`); idx > -1 {
++				return fmt.Errorf("invalid HOME environment; newline not allowed")
++			}
+ 			break
+ 		}
+ 	}
+
+===== server/container_create.go:188-279 =====
+// setupContainerUser sets the UID, GID and supplemental groups in OCI runtime config
+func setupContainerUser(ctx context.Context, specgen *generate.Generator, rootfs, mountLabel, ctrRunDir string, sc *types.LinuxContainerSecurityContext, imageConfig *v1.Image) error {
+	ctx, span := log.StartSpan(ctx)
+	defer span.End()
+
+	if sc == nil {
+		return nil
+	}
+	if sc.RunAsGroup != nil && sc.RunAsUser == nil && sc.RunAsUsername == "" {
+		return fmt.Errorf("user group is specified without user or username")
+	}
+	imageUser := ""
+	homedir := ""
+	for _, env := range specgen.Config.Process.Env {
+		if strings.HasPrefix(env, "HOME=") {
+			homedir = strings.TrimPrefix(env, "HOME=")
+			if idx := strings.Index(homedir, `\n`); idx > -1 {
+				return fmt.Errorf("invalid HOME environment; newline not allowed")
+			}
+			break
+		}
+	}
+	if homedir == "" {
+		homedir = specgen.Config.Process.Cwd
+	}
+
+	if imageConfig != nil {
+		imageUser = imageConfig.Config.User
+	}
+	containerUser := generateUserString(
+		sc.RunAsUsername,
+		imageUser,
+		sc.RunAsUser,
+	)
+	log.Debugf(ctx, "CONTAINER USER: %+v", containerUser)
+
+	// Add uid, gid and groups from user
+	uid, gid, addGroups, err := utils.GetUserInfo(rootfs, containerUser)
+	if err != nil {
+		return err
+	}
+
+	genPasswd := true
+	for _, mount := range specgen.Config.Mounts {
+		if mount.Destination == "/etc" ||
+			mount.Destination == "/etc/" ||
+			mount.Destination == "/etc/passwd" {
+			genPasswd = false
+			break
+		}
+	}
+	if genPasswd {
+		// verify uid exists in containers /etc/passwd, else generate a passwd with the user entry
+		passwdPath, err := utils.GeneratePasswd(containerUser, uid, gid, homedir, rootfs, ctrRunDir)
+		if err != nil {
+			return err
+		}
+		if passwdPath != "" {
+			if err := securityLabel(passwdPath, mountLabel, false, false); err != nil {
+				return err
+			}
+
+			mnt := rspec.Mount{
+				Type:        "bind",
+				Source:      passwdPath,
+				Destination: "/etc/passwd",
+				Options:     []string{"rw", "bind", "nodev", "nosuid", "noexec"},
+			}
+			specgen.AddMount(mnt)
+		}
+	}
+
+	specgen.SetProcessUID(uid)
+	if sc.RunAsGroup != nil {
+		gid = uint32(sc.RunAsGroup.Value)
+	}
+	specgen.SetProcessGID(gid)
+	specgen.AddProcessAdditionalGid(gid)
+
+	for _, group := range addGroups {
+		specgen.AddProcessAdditionalGid(group)
+	}
+
+	// Add groups from CRI
+	groups := sc.SupplementalGroups
+	for _, group := range groups {
+		specgen.AddProcessAdditionalGid(uint32(group))
+	}
+	return nil
+}
+
+// generateUserString generates valid user string based on OCI Image Spec v1.0.0.

@@ -1,0 +1,26 @@
+{
+  "id": "GHSA-m4wx-m65x-ghrr",
+  "summary": "The second patch is a diff against an in-between version that had already moved the check after destructuring as `nesting === true && !requireOpts`. Compared with the first patch, its final code closes all four gaps: (1) `require` omitted or undefined, (2) other falsy `require` values, (3) truthy `require` values that aren't objects, (4) truthy `nesting` values other than `true`.",
+  "bypass_reasons": [
+    {
+      "check": "lib/nodevm.js, NodeVM constructor: the first patch's guard `options.nesting === true && options.require === false` uses strict equality on the raw `options.require`, before the destructuring default `require: requireOpts = false` is applied.",
+      "bypass": "`new NodeVM({ nesting: true })` with `require` omitted (or `require: undefined`). The strict `=== false` test fails, so no error is thrown. Destructuring then sets `requireOpts = false`, and `makeResolverFromLegacyOptions(false, NESTING_OVERRIDE, ...)` takes its `if (!options)` branch and builds a resolver whose only builtin is `vm2`. Sandbox code runs `require('vm2')`, builds an inner `NodeVM({ require: { builtin: ['child_process'] } })`, and calls `execSync`: host RCE.",
+      "fixed_by": "lib/nodevm.js, NodeVM constructor: the guard now runs after destructuring and tests the resolved `requireOpts` through `hasRealRequireConfig` (a `Resolver` instance or a non-null object). It throws when `nesting && !hasRealRequireConfig`, so an omitted or undefined `require` (which becomes `false`) is rejected."
+    },
+    {
+      "check": "lib/nodevm.js, NodeVM constructor: the guard's `options.require === false` misses every falsy value other than `false`.",
+      "bypass": "`new NodeVM({ nesting: true, require: null })` (or `0` or `''`). The guard is skipped, `requireOpts` is falsy, and `makeResolverFromLegacyOptions` hits `if (!options)`, giving the resolver that exposes only `vm2`. The sandbox requires `vm2` and builds an inner NodeVM with `child_process`: RCE.",
+      "fixed_by": "lib/nodevm.js, NodeVM constructor: `hasRealRequireConfig` is false for null and for primitives, so these values now throw a VMError."
+    },
+    {
+      "check": "lib/nodevm.js, NodeVM constructor: the guard only considers `require: false`, not truthy values that aren't a require-config object.",
+      "bypass": "`new NodeVM({ nesting: true, require: true })` (or `1`, `'yes'`, a function, a Symbol). The guard is skipped. `makeResolverFromLegacyOptions` destructures the primitive or function into all-undefined fields and calls `makeBuiltinsFromLegacyOptions(undefined, ..., override)`, which yields the same resolver exposing only `vm2`. The sandbox requires `vm2` and builds an inner NodeVM that loads `child_process`: RCE.",
+      "fixed_by": "lib/nodevm.js, NodeVM constructor: `hasRealRequireConfig` requires `requireOpts` to be a `Resolver` instance or `typeof === 'object' && !== null`, so truthy values that aren't objects are rejected."
+    },
+    {
+      "check": "lib/nodevm.js, NodeVM constructor: the guard checks `options.nesting === true`, but the override is installed by `nesting && NESTING_OVERRIDE`, which fires for any truthy `nesting` value.",
+      "bypass": "`new NodeVM({ nesting: 1, require: false })` (or `nesting: 'yes'`, `{}`, `[]`). The strict `=== true` test fails, so no error is thrown, yet NESTING_OVERRIDE is still passed to `makeResolverFromLegacyOptions`, which builds the resolver exposing only `vm2`. The sandbox requires `vm2` and builds an inner NodeVM with `child_process`: RCE.",
+      "fixed_by": "lib/nodevm.js, NodeVM constructor: the guard now tests `nesting` for truthiness (`if (nesting && !hasRealRequireConfig)`), matching the condition that installs the override."
+    }
+  ]
+}

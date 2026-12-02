@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-q86m-qjpm-vqcw",
+  "summary": "The first patch moved the match-property values into bound parameters ($paramN). It still pasted the JSON keys straight into the WHERE clause in both retrieveNodes() and deleteNode(). The second patch checks every key against ^[A-Za-z_][A-Za-z0-9_]*$ before building the query. createNode is not affected because it passes the whole map as $props.",
+  "bypass_reasons": [
+    {
+      "check": "Neo4jProducer.retrieveNodes() (Neo4jProducer.java): after the first patch, each key of the CamelNeo4jMatchProperties JSON map is added to the WHERE clause as `alias.<key> = $paramN` with no validation. Only the value is bound as a parameter.",
+      "bypass": "A route that puts untrusted data into the CamelNeo4jMatchProperties header can supply a JSON key containing Cypher syntax, for example {\"name = $param0 OR 1=1 WITH n MATCH (m) DETACH DELETE m RETURN n //\": \"x\"}. The key is spliced into `MATCH (alias:Label) WHERE alias.<key> = $param0 RETURN alias`, which changes the query structure. The RETRIEVE_NODES query sent to driver.executableQuery can then read, modify or delete any node or relationship in the database.",
+      "fixed_by": "The second patch adds a VALID_PROPERTY_NAME pattern (^[A-Za-z_][A-Za-z0-9_]*$) and a validatePropertyName() method, and calls it on entry.getKey() inside the retrieveNodes loop before the key is appended. Any other key throws IllegalArgumentException, which a new catch block turns into a Neo4jOperationException(RETRIEVE_NODES), so the query is never run."
+    },
+    {
+      "check": "Neo4jProducer.deleteNode() (Neo4jProducer.java): has the same unvalidated splicing of match-map keys into `MATCH (alias:Label) WHERE alias.<key> = $paramN [DETACH] DELETE alias`.",
+      "bypass": "A crafted JSON key in the CamelNeo4jMatchProperties header for a DELETE_NODE operation is placed verbatim in the WHERE clause. It can broaden the delete with something like `x = $param0 OR true //`, or inject extra Cypher clauses that run through executeWriteQuery, for example deleting every node or changing other data.",
+      "fixed_by": "The second patch adds the same validatePropertyName(entry.getKey()) call inside the deleteNode loop, plus a catch for IllegalArgumentException that sets a Neo4jOperationException(DELETE_NODE) and returns before the write query runs."
+    }
+  ]
+}

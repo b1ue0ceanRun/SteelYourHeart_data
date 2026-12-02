@@ -1,0 +1,21 @@
+{
+  "id": "GHSA-65pc-fj4g-8rjx",
+  "summary": "The first patch only removed quadratic scanning in valid_contextj. valid_contexto still scans the whole label for every CONTEXTO codepoint. No length limit was applied before per-label validation, so encode()/decode() are still quadratic on long CONTEXTO payloads. The second patch adds an up-front domain-length rejection in encode() and decode().",
+  "bypass_reasons": [
+    {
+      "check": "idna/core.py encode(): no domain-length rejection before per-label processing. idna/core.py valid_contexto(): the Arabic-Indic digit rule (U+0660–U+0669 / U+06F0–U+06F9) scans the entire label for conflicting digits at every digit position.",
+      "bypass": "idna.encode(\"٠\" * N) with large N. Each label goes through alabel() -> check_label(), which calls valid_contexto for every digit. Each call loops over the whole label, so the cost is O(N^2) and the over-length error comes only afterwards. Extended Arabic-Indic digits (U+06F0…) behave the same way.",
+      "fixed_by": "idna/core.py encode(): right after the optional uts46_remap, it raises IDNAError('Domain too long') if the string is too long. First this was len(s) > 254; it was later refined to not valid_string_length(s, trailing_dot=True). Long inputs are now rejected before check_label/valid_contexto runs."
+    },
+    {
+      "check": "idna/core.py encode() / valid_contexto(): the KATAKANA MIDDLE DOT (U+30FB) rule scans the label for any Hiragana/Katakana/Han character, with no length limit applied first.",
+      "bypass": "idna.encode(\"・\" * N + \"漢\"). Every middle dot scans forward until it reaches the Han character at the end of the label, so validation costs O(N^2) before any length check.",
+      "fixed_by": "The same up-front length check in encode() (valid_string_length(s, trailing_dot=True) -> IDNAError('Domain too long')) rejects the input before per-label CONTEXTO validation."
+    },
+    {
+      "check": "idna/core.py decode(): no domain-length rejection before the labels are passed to ulabel() -> check_label().",
+      "bypass": "idna.decode() with a long non-ASCII label such as \"٠\" * N or \"・\" * N + \"漢\". ulabel() calls check_label() on non-ASCII labels, which drives valid_contexto into quadratic time.",
+      "fixed_by": "idna/core.py decode(): after the optional uts46_remap, it adds the same check (len(s) > 254, later not valid_string_length(s, trailing_dot=True)) and raises IDNAError('Domain too long') before splitting into labels."
+    }
+  ]
+}

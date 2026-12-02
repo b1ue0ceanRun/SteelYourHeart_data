@@ -1,0 +1,1496 @@
+The following is a fix for a denial of service vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable denial of service vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/Controllers/DatabaseController.js b/src/Controllers/DatabaseController.js
+--- a/src/Controllers/DatabaseController.js
++++ b/src/Controllers/DatabaseController.js
+@@ -113,18 +113,27 @@ const validateQuery = (
+   query: any,
+   isMaster: boolean,
+   isMaintenance: boolean,
+-  update: boolean
++  update: boolean,
++  options: ?ParseServerOptions,
++  _depth: number = 0
+ ): void => {
+   if (isMaintenance) {
+     isMaster = true;
+   }
++  const rc = options?.requestComplexity;
++  if (!isMaster && rc && rc.queryDepth !== -1 && _depth > rc.queryDepth) {
++    throw new Parse.Error(
++      Parse.Error.INVALID_QUERY,
++      `Query condition nesting depth exceeds maximum allowed depth of ${rc.queryDepth}`
++    );
++  }
+   if (query.ACL) {
+     throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Cannot query on ACL.');
+   }
+ 
+   if (query.$or) {
+     if (query.$or instanceof Array) {
+-      query.$or.forEach(value => validateQuery(value, isMaster, isMaintenance, update));
++      query.$or.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+     } else {
+       throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Bad $or format - use an array value.');
+     }
+@@ -132,7 +141,7 @@ const validateQuery = (
+ 
+   if (query.$and) {
+     if (query.$and instanceof Array) {
+-      query.$and.forEach(value => validateQuery(value, isMaster, isMaintenance, update));
++      query.$and.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+     } else {
+       throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Bad $and format - use an array value.');
+     }
+@@ -140,7 +149,7 @@ const validateQuery = (
+ 
+   if (query.$nor) {
+     if (query.$nor instanceof Array && query.$nor.length > 0) {
+-      query.$nor.forEach(value => validateQuery(value, isMaster, isMaintenance, update));
++      query.$nor.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+     } else {
+       throw new Parse.Error(
+         Parse.Error.INVALID_QUERY,
+@@ -581,7 +590,7 @@   redirectClassNameForKey(className: string, key: string): Promise<?string> {
+           if (acl) {
+             query = addWriteACL(query, acl);
+           }
+-          validateQuery(query, isMaster, false, true);
++          validateQuery(query, isMaster, false, true, this.options);
+           return schemaController
+             .getOneSchema(className, true)
+             .catch(error => {
+@@ -829,7 +838,7 @@   removeRelation(key: string, fromClassName: string, fromId: string, toId: strin
+         if (acl) {
+           query = addWriteACL(query, acl);
+         }
+-        validateQuery(query, isMaster, false, false);
++        validateQuery(query, isMaster, false, false, this.options);
+         return schemaController
+           .getOneSchema(className)
+           .catch(error => {
+@@ -1340,7 +1349,7 @@   addNotInObjectIdsIds(ids: string[] = [], query: any) {
+                   query = addReadACL(query, aclGroup);
+                 }
+               }
+-              validateQuery(query, isMaster, isMaintenance, false);
++              validateQuery(query, isMaster, isMaintenance, false, this.options);
+               if (count) {
+                 if (!classExists) {
+                   return 0;
+diff --git a/src/Options/Definitions.js b/src/Options/Definitions.js
+--- a/src/Options/Definitions.js
++++ b/src/Options/Definitions.js
+@@ -692,6 +692,12 @@
+     action: parsers.numberParser('includeDepth'),
+     default: 5,
+   },
++  queryDepth: {
++    env: 'PARSE_SERVER_REQUEST_COMPLEXITY_QUERY_DEPTH',
++    help: 'Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.',
++    action: parsers.numberParser('queryDepth'),
++    default: -1,
++  },
+   subqueryDepth: {
+     env: 'PARSE_SERVER_REQUEST_COMPLEXITY_SUBQUERY_DEPTH',
+     help: 'Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.',
+diff --git a/src/Options/docs.js b/src/Options/docs.js
+--- a/src/Options/docs.js
++++ b/src/Options/docs.js
+@@ -134,6 +134,7 @@
+  * @property {Number} graphQLFields Maximum number of field selections in a GraphQL query. Set to `-1` to disable. Default is `200`.
+  * @property {Number} includeCount Maximum number of include paths in a single query. Set to `-1` to disable. Default is `50`.
+  * @property {Number} includeDepth Maximum depth of include pointer chains (e.g. `a.b.c` = depth 3). Set to `-1` to disable. Default is `5`.
++ * @property {Number} queryDepth Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.
+  * @property {Number} subqueryDepth Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.
+  */
+ 
+diff --git a/src/Options/index.js b/src/Options/index.js
+--- a/src/Options/index.js
++++ b/src/Options/index.js
+@@ -434,6 +434,9 @@ export
+   /* Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.
+   :DEFAULT: 5 */
+   subqueryDepth: ?number;
++  /* Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.
++  :DEFAULT: -1 */
++  queryDepth: ?number;
+   /* Maximum depth of GraphQL field selections. Set to `-1` to disable. Default is `50`.
+   :ENV: PARSE_SERVER_REQUEST_COMPLEXITY_GRAPHQL_DEPTH
+   :DEFAULT: 50 */
+diff --git a/src/Security/CheckGroups/CheckGroupServerConfig.js b/src/Security/CheckGroups/CheckGroupServerConfig.js
+--- a/src/Security/CheckGroups/CheckGroupServerConfig.js
++++ b/src/Security/CheckGroups/CheckGroupServerConfig.js
+@@ -145,7 +145,7 @@   setChecks() {
+           if (!rc) {
+             throw 1;
+           }
+-          const values = [rc.includeDepth, rc.includeCount, rc.subqueryDepth, rc.graphQLDepth, rc.graphQLFields];
++          const values = [rc.includeDepth, rc.includeCount, rc.subqueryDepth, rc.queryDepth, rc.graphQLDepth, rc.graphQLFields];
+           if (values.some(v => v === -1)) {
+             throw 1;
+           }
+
+===== src/Auth.js:12-34 =====
+function Auth({
+  config,
+  cacheController = undefined,
+  isMaster = false,
+  isMaintenance = false,
+  isReadOnly = false,
+  user,
+  installationId,
+}) {
+  this.config = config;
+  this.cacheController = cacheController || (config && config.cacheController);
+  this.installationId = installationId;
+  this.isMaster = isMaster;
+  this.isMaintenance = isMaintenance;
+  this.user = user;
+  this.isReadOnly = isReadOnly;
+
+  // Assuming a users roles won't change during a single request, we'll
+  // only load them once.
+  this.userRoles = [];
+  this.fetchedRoles = false;
+  this.rolePromise = null;
+}
+
+===== src/Auth.js:66-69 =====
+// A helper to get a nobody-level Auth object
+function nobody(config) {
+  return new Auth({ config, isMaster: false });
+}
+
+===== src/Controllers/DatabaseController.js:106-162 =====
+      result._wperm.push(entry);
+    }
+  }
+  return result;
+};
+
+const validateQuery = (
+  query: any,
+  isMaster: boolean,
+  isMaintenance: boolean,
+  update: boolean,
+  options: ?ParseServerOptions,
+  _depth: number = 0
+): void => {
+  if (isMaintenance) {
+    isMaster = true;
+  }
+  const rc = options?.requestComplexity;
+  if (!isMaster && rc && rc.queryDepth !== -1 && _depth > rc.queryDepth) {
+    throw new Parse.Error(
+      Parse.Error.INVALID_QUERY,
+      `Query condition nesting depth exceeds maximum allowed depth of ${rc.queryDepth}`
+    );
+  }
+  if (query.ACL) {
+    throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Cannot query on ACL.');
+  }
+
+  if (query.$or) {
+    if (query.$or instanceof Array) {
+      query.$or.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+    } else {
+      throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Bad $or format - use an array value.');
+    }
+  }
+
+  if (query.$and) {
+    if (query.$and instanceof Array) {
+      query.$and.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+    } else {
+      throw new Parse.Error(Parse.Error.INVALID_QUERY, 'Bad $and format - use an array value.');
+    }
+  }
+
+  if (query.$nor) {
+    if (query.$nor instanceof Array && query.$nor.length > 0) {
+      query.$nor.forEach(value => validateQuery(value, isMaster, isMaintenance, update, options, _depth + 1));
+    } else {
+      throw new Parse.Error(
+        Parse.Error.INVALID_QUERY,
+        'Bad $nor format - use an array of at least 1 value.'
+      );
+    }
+  }
+
+  Object.keys(query).forEach(key => {
+    if (query && query[key] && query[key].$regex) {
+
+===== src/Controllers/DatabaseController.js:583-603 =====
+                ],
+              };
+            }
+          }
+          if (!query) {
+            return Promise.resolve();
+          }
+          if (acl) {
+            query = addWriteACL(query, acl);
+          }
+          validateQuery(query, isMaster, false, true, this.options);
+          return schemaController
+            .getOneSchema(className, true)
+            .catch(error => {
+              // If the schema doesn't exist, pretend it exists with no fields. This behavior
+              // will likely need revisiting.
+              if (error === undefined) {
+                return { fields: {} };
+              }
+              throw error;
+            })
+
+===== src/Controllers/DatabaseController.js:831-851 =====
+            aclGroup
+          );
+          if (!query) {
+            throw new Parse.Error(Parse.Error.OBJECT_NOT_FOUND, 'Object not found.');
+          }
+        }
+        // delete by query
+        if (acl) {
+          query = addWriteACL(query, acl);
+        }
+        validateQuery(query, isMaster, false, false, this.options);
+        return schemaController
+          .getOneSchema(className)
+          .catch(error => {
+            // If the schema doesn't exist, pretend it exists with no fields. This behavior
+            // will likely need revisiting.
+            if (error === undefined) {
+              return { fields: {} };
+            }
+            throw error;
+          })
+
+===== src/Controllers/DatabaseController.js:1342-1362 =====
+                  return [];
+                }
+              }
+              if (!isMaster) {
+                if (op === 'update' || op === 'delete') {
+                  query = addWriteACL(query, aclGroup);
+                } else {
+                  query = addReadACL(query, aclGroup);
+                }
+              }
+              validateQuery(query, isMaster, isMaintenance, false, this.options);
+              if (count) {
+                if (!classExists) {
+                  return 0;
+                } else {
+                  return this.adapter.count(
+                    className,
+                    schema,
+                    query,
+                    readPreference,
+                    undefined,
+
+===== src/Controllers/SchemaController.js:165-176 =====
+const systemClasses = Object.freeze([
+  '_User',
+  '_Installation',
+  '_Role',
+  '_Session',
+  '_Product',
+  '_PushStatus',
+  '_JobStatus',
+  '_JobSchedule',
+  '_Audience',
+  '_Idempotency',
+]);
+
+===== src/Controllers/SchemaController.js:1659-1671 =====
+export {
+  load,
+  classNameIsValid,
+  fieldNameIsValid,
+  invalidClassNameMessage,
+  buildMergedSchemaObject,
+  systemClasses,
+  defaultColumns,
+  convertSchemaToAdapterSchema,
+  VolatileClassesSchemas,
+  SchemaController,
+  requiredColumns,
+};
+
+===== src/Options/Definitions.js:685-710 =====
+    help: 'Maximum number of include paths in a single query. Set to `-1` to disable. Default is `50`.',
+    action: parsers.numberParser('includeCount'),
+    default: 50,
+  },
+  includeDepth: {
+    env: 'PARSE_SERVER_REQUEST_COMPLEXITY_INCLUDE_DEPTH',
+    help: 'Maximum depth of include pointer chains (e.g. `a.b.c` = depth 3). Set to `-1` to disable. Default is `5`.',
+    action: parsers.numberParser('includeDepth'),
+    default: 5,
+  },
+  queryDepth: {
+    env: 'PARSE_SERVER_REQUEST_COMPLEXITY_QUERY_DEPTH',
+    help: 'Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.',
+    action: parsers.numberParser('queryDepth'),
+    default: -1,
+  },
+  subqueryDepth: {
+    env: 'PARSE_SERVER_REQUEST_COMPLEXITY_SUBQUERY_DEPTH',
+    help: 'Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.',
+    action: parsers.numberParser('subqueryDepth'),
+    default: 5,
+  },
+};
+module.exports.SecurityOptions = {
+  checkGroups: {
+    env: 'PARSE_SERVER_SECURITY_CHECK_GROUPS',
+
+===== src/Options/docs.js:127-147 =====
+ * @property {Number} requestTimeWindow The window of time in milliseconds within which the number of requests set in `requestCount` can be made before the rate limit is applied.
+ * @property {String} zone The type of rate limit to apply. The following types are supported:<ul><li>`global`: rate limit based on the number of requests made by all users</li><li>`ip`: rate limit based on the IP address of the request</li><li>`user`: rate limit based on the user ID of the request</li><li>`session`: rate limit based on the session token of the request</li></ul>Default is `ip`.
+ */
+
+/**
+ * @interface RequestComplexityOptions
+ * @property {Number} graphQLDepth Maximum depth of GraphQL field selections. Set to `-1` to disable. Default is `50`.
+ * @property {Number} graphQLFields Maximum number of field selections in a GraphQL query. Set to `-1` to disable. Default is `200`.
+ * @property {Number} includeCount Maximum number of include paths in a single query. Set to `-1` to disable. Default is `50`.
+ * @property {Number} includeDepth Maximum depth of include pointer chains (e.g. `a.b.c` = depth 3). Set to `-1` to disable. Default is `5`.
+ * @property {Number} queryDepth Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.
+ * @property {Number} subqueryDepth Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.
+ */
+
+/**
+ * @interface SecurityOptions
+ * @property {CheckGroup[]} checkGroups The security check groups to run. This allows to add custom security checks or override existing ones. Default are the groups defined in `CheckGroups.js`.
+ * @property {Boolean} enableCheck Is true if Parse Server should check for weak security settings.
+ * @property {Boolean} enableCheckLog Is true if the security check report should be written to logs. This should only be enabled temporarily to not expose weak security settings in logs.
+ */
+
+
+===== src/Options/index.js:427-448 =====
+export interface RequestComplexityOptions {
+  /* Maximum depth of include pointer chains (e.g. `a.b.c` = depth 3). Set to `-1` to disable. Default is `5`.
+  :DEFAULT: 5 */
+  includeDepth: ?number;
+  /* Maximum number of include paths in a single query. Set to `-1` to disable. Default is `50`.
+  :DEFAULT: 50 */
+  includeCount: ?number;
+  /* Maximum nesting depth of `$inQuery`, `$notInQuery`, `$select`, `$dontSelect` subqueries. Set to `-1` to disable. Default is `5`.
+  :DEFAULT: 5 */
+  subqueryDepth: ?number;
+  /* Maximum nesting depth of `$or`, `$and`, `$nor` query operators. Set to `-1` to disable. Default is `-1`.
+  :DEFAULT: -1 */
+  queryDepth: ?number;
+  /* Maximum depth of GraphQL field selections. Set to `-1` to disable. Default is `50`.
+  :ENV: PARSE_SERVER_REQUEST_COMPLEXITY_GRAPHQL_DEPTH
+  :DEFAULT: 50 */
+  graphQLDepth: ?number;
+  /* Maximum number of field selections in a GraphQL query. Set to `-1` to disable. Default is `200`.
+  :ENV: PARSE_SERVER_REQUEST_COMPLEXITY_GRAPHQL_FIELDS
+  :DEFAULT: 200 */
+  graphQLFields: ?number;
+}
+
+===== src/RestQuery.js:40-81 =====
+async function RestQuery({
+  method,
+  config,
+  auth,
+  className,
+  restWhere = {},
+  restOptions = {},
+  clientSDK,
+  runAfterFind = true,
+  runBeforeFind = true,
+  context,
+}) {
+  if (![RestQuery.Method.find, RestQuery.Method.get].includes(method)) {
+    throw new Parse.Error(Parse.Error.INVALID_QUERY, 'bad query type');
+  }
+  const isGet = method === RestQuery.Method.get;
+  enforceRoleSecurity(method, className, auth, config);
+  const result = runBeforeFind
+    ? await triggers.maybeRunQueryTrigger(
+      triggers.Types.beforeFind,
+      className,
+      restWhere,
+      restOptions,
+      config,
+      auth,
+      context,
+      isGet
+    )
+    : Promise.resolve({ restWhere, restOptions });
+
+  return new _UnsafeRestQuery(
+    config,
+    auth,
+    className,
+    result.restWhere || restWhere,
+    result.restOptions || restOptions,
+    clientSDK,
+    runAfterFind,
+    context,
+    isGet
+  );
+}
+
+===== src/RestQuery.js:100-275 =====
+function _UnsafeRestQuery(
+  config,
+  auth,
+  className,
+  restWhere = {},
+  restOptions = {},
+  clientSDK,
+  runAfterFind = true,
+  context,
+  isGet
+) {
+  this.config = config;
+  this.auth = auth;
+  this.className = className;
+  this.restWhere = restWhere;
+  this.restOptions = restOptions;
+  this.clientSDK = clientSDK;
+  this.runAfterFind = runAfterFind;
+  this.response = null;
+  this.findOptions = {};
+  this.context = context || {};
+  this.isGet = isGet;
+  if (!this.auth.isMaster) {
+    if (this.className == '_Session') {
+      if (!this.auth.user) {
+        throw createSanitizedError(Parse.Error.INVALID_SESSION_TOKEN, 'Invalid session token', config);
+      }
+      this.restWhere = {
+        $and: [
+          this.restWhere,
+          {
+            user: {
+              __type: 'Pointer',
+              className: '_User',
+              objectId: this.auth.user.id,
+            },
+          },
+        ],
+      };
+    }
+  }
+
+  this.doCount = false;
+  this.includeAll = false;
+
+  // The format for this.include is not the same as the format for the
+  // include option - it's the paths we should include, in order,
+  // stored as arrays, taking into account that we need to include foo
+  // before including foo.bar. Also it should dedupe.
+  // For example, passing an arg of include=foo.bar,foo.baz could lead to
+  // this.include = [['foo'], ['foo', 'baz'], ['foo', 'bar']]
+  this.include = [];
+  let keysForInclude = '';
+
+  // If we have keys, we probably want to force some includes (n-1 level)
+  // See issue: https://github.com/parse-community/parse-server/issues/3185
+  if (Object.prototype.hasOwnProperty.call(restOptions, 'keys')) {
+    keysForInclude = restOptions.keys;
+  }
+
+  // If we have keys, we probably want to force some includes (n-1 level)
+  // in order to exclude specific keys.
+  if (Object.prototype.hasOwnProperty.call(restOptions, 'excludeKeys')) {
+    keysForInclude += ',' + restOptions.excludeKeys;
+  }
+
+  if (keysForInclude.length > 0) {
+    keysForInclude = keysForInclude
+      .split(',')
+      .filter(key => {
+        // At least 2 components
+        return key.split('.').length > 1;
+      })
+      .map(key => {
+        // Slice the last component (a.b.c -> a.b)
+        // Otherwise we'll include one level too much.
+        return key.slice(0, key.lastIndexOf('.'));
+      })
+      .join(',');
+
+    // Concat the possibly present include string with the one from the keys
+    // Dedup / sorting is handle in 'include' case.
+    if (keysForInclude.length > 0) {
+      if (!restOptions.include || restOptions.include.length == 0) {
+        restOptions.include = keysForInclude;
+      } else {
+        restOptions.include += ',' + keysForInclude;
+      }
+    }
+  }
+
+  for (var option in restOptions) {
+    switch (option) {
+      case 'keys': {
+        const keys = restOptions.keys
+          .split(',')
+          .filter(key => key.length > 0)
+          .concat(AlwaysSelectedKeys);
+        this.keys = Array.from(new Set(keys));
+        break;
+      }
+      case 'excludeKeys': {
+        const exclude = restOptions.excludeKeys
+          .split(',')
+          .filter(k => AlwaysSelectedKeys.indexOf(k) < 0);
+        this.excludeKeys = Array.from(new Set(exclude));
+        break;
+      }
+      case 'count':
+        this.doCount = true;
+        break;
+      case 'includeAll':
+        this.includeAll = true;
+        break;
+      case 'explain':
+      case 'hint':
+      case 'distinct':
+      case 'pipeline':
+      case 'skip':
+      case 'limit':
+      case 'readPreference':
+      case 'comment':
+        this.findOptions[option] = restOptions[option];
+        break;
+      case 'order':
+        var fields = restOptions.order.split(',');
+        this.findOptions.sort = fields.reduce((sortMap, field) => {
+          field = field.trim();
+          if (field === '$score' || field === '-$score') {
+            sortMap.score = { $meta: 'textScore' };
+          } else if (field[0] == '-') {
+            sortMap[field.slice(1)] = -1;
+          } else {
+            sortMap[field] = 1;
+          }
+          return sortMap;
+        }, {});
+        break;
+      case 'include': {
+        const paths = restOptions.include.split(',');
+        if (paths.includes('*')) {
+          this.includeAll = true;
+          break;
+        }
+        // Load the existing includes (from keys)
+        const pathSet = paths.reduce((memo, path) => {
+          // Split each paths on . (a.b.c -> [a,b,c])
+          // reduce to create all paths
+          // ([a,b,c] -> {a: true, 'a.b': true, 'a.b.c': true})
+          return path.split('.').reduce((memo, path, index, parts) => {
+            memo[parts.slice(0, index + 1).join('.')] = true;
+            return memo;
+          }, memo);
+        }, {});
+
+        this.include = Object.keys(pathSet)
+          .map(s => {
+            return s.split('.');
+          })
+          .sort((a, b) => {
+            return a.length - b.length; // Sort by number of components
+          });
+        break;
+      }
+      case 'redirectClassNameForKey':
+        this.redirectKey = restOptions.redirectClassNameForKey;
+        this.redirectClassName = null;
+        break;
+      case 'includeReadPreference':
+      case 'subqueryReadPreference':
+        break;
+      default:
+        throw new Parse.Error(Parse.Error.INVALID_JSON, 'bad option: ' + option);
+    }
+  }
+}
+
+===== src/RestQuery.js:282-384 =====
+_UnsafeRestQuery.prototype.execute = function (executeOptions) {
+  return Promise.resolve()
+    .then(() => {
+      return this.buildRestWhere();
+    })
+    .then(() => {
+      return this.denyProtectedFields();
+    })
+    .then(() => {
+      return this.handleIncludeAll();
+    })
+    .then(() => {
+      return this.validateIncludeComplexity();
+    })
+    .then(() => {
+      return this.handleExcludeKeys();
+    })
+    .then(() => {
+      return this.runFind(executeOptions);
+    })
+    .then(() => {
+      return this.runCount();
+    })
+    .then(() => {
+      return this.handleInclude();
+    })
+    .then(() => {
+      return this.runAfterFindTrigger();
+    })
+    .then(() => {
+      return this.handleAuthAdapters();
+    })
+    .then(() => {
+      return this.response;
+    });
+};
+
+_UnsafeRestQuery.prototype.each = function (callback) {
+  const { config, auth, className, restWhere, restOptions, clientSDK } = this;
+  // if the limit is set, use it
+  restOptions.limit = restOptions.limit || 100;
+  restOptions.order = 'objectId';
+  let finished = false;
+
+  return continueWhile(
+    () => {
+      return !finished;
+    },
+    async () => {
+      // Safe here to use _UnsafeRestQuery because the security was already
+      // checked during "await RestQuery()"
+      const query = new _UnsafeRestQuery(
+        config,
+        auth,
+        className,
+        restWhere,
+        restOptions,
+        clientSDK,
+        this.runAfterFind,
+        this.context
+      );
+      const { results } = await query.execute();
+      results.forEach(callback);
+      finished = results.length < restOptions.limit;
+      if (!finished) {
+        restWhere.objectId = Object.assign({}, restWhere.objectId, {
+          $gt: results[results.length - 1].objectId,
+        });
+      }
+    }
+  );
+};
+
+_UnsafeRestQuery.prototype.buildRestWhere = function () {
+  return Promise.resolve()
+    .then(() => {
+      return this.getUserAndRoleACL();
+    })
+    .then(() => {
+      return this.redirectClassNameForKey();
+    })
+    .then(() => {
+      return this.validateClientClassCreation();
+    })
+    .then(() => {
+      return this.checkSubqueryDepth();
+    })
+    .then(() => {
+      return this.replaceSelect();
+    })
+    .then(() => {
+      return this.replaceDontSelect();
+    })
+    .then(() => {
+      return this.replaceInQuery();
+    })
+    .then(() => {
+      return this.replaceNotInQuery();
+    })
+    .then(() => {
+      return this.replaceEquality();
+    });
+};
+
+===== src/RestQuery.js:386-512 =====
+// Uses the Auth object to get the list of roles, adds the user id
+_UnsafeRestQuery.prototype.getUserAndRoleACL = function () {
+  if (this.auth.isMaster) {
+    return Promise.resolve();
+  }
+
+  this.findOptions.acl = ['*'];
+
+  if (this.auth.user) {
+    return this.auth.getUserRoles().then(roles => {
+      this.findOptions.acl = this.findOptions.acl.concat(roles, [this.auth.user.id]);
+      return;
+    });
+  } else {
+    return Promise.resolve();
+  }
+};
+
+// Changes the className if redirectClassNameForKey is set.
+// Returns a promise.
+_UnsafeRestQuery.prototype.redirectClassNameForKey = function () {
+  if (!this.redirectKey) {
+    return Promise.resolve();
+  }
+
+  // We need to change the class name based on the schema
+  return this.config.database
+    .redirectClassNameForKey(this.className, this.redirectKey)
+    .then(newClassName => {
+      this.className = newClassName;
+      this.redirectClassName = newClassName;
+
+      // Re-apply security checks for the redirected class name, since the
+      // checks in the constructor and in rest.find ran against the original
+      // class name before the redirect.
+      if (!this.auth.isMaster) {
+        enforceRoleSecurity('find', this.className, this.auth, this.config);
+
+        if (this.className === '_Session') {
+          if (!this.auth.user) {
+            throw createSanitizedError(
+              Parse.Error.INVALID_SESSION_TOKEN,
+              'Invalid session token',
+              this.config
+            );
+          }
+          this.restWhere = {
+            $and: [
+              this.restWhere,
+              {
+                user: {
+                  __type: 'Pointer',
+                  className: '_User',
+                  objectId: this.auth.user.id,
+                },
+              },
+            ],
+          };
+        }
+      }
+    });
+};
+
+// Validates this operation against the allowClientClassCreation config.
+_UnsafeRestQuery.prototype.validateClientClassCreation = function () {
+  if (
+    this.config.allowClientClassCreation === false &&
+    !this.auth.isMaster &&
+    SchemaController.systemClasses.indexOf(this.className) === -1
+  ) {
+    return this.config.database
+      .loadSchema()
+      .then(schemaController => schemaController.hasClass(this.className))
+      .then(hasClass => {
+        if (hasClass !== true) {
+          throw createSanitizedError(
+            Parse.Error.OPERATION_FORBIDDEN,
+            'This user is not allowed to access ' + 'non-existent class: ' + this.className,
+            this.config
+          );
+        }
+      });
+  } else {
+    return Promise.resolve();
+  }
+};
+
+function transformInQuery(inQueryObject, className, results) {
+  var values = [];
+  for (var result of results) {
+    values.push({
+      __type: 'Pointer',
+      className: className,
+      objectId: result.objectId,
+    });
+  }
+  delete inQueryObject['$inQuery'];
+  if (Array.isArray(inQueryObject['$in'])) {
+    inQueryObject['$in'] = inQueryObject['$in'].concat(values);
+  } else {
+    inQueryObject['$in'] = values;
+  }
+}
+
+_UnsafeRestQuery.prototype.checkSubqueryDepth = function () {
+  if (this.auth.isMaster || this.auth.isMaintenance) {
+    return;
+  }
+  const rc = this.config.requestComplexity;
+  if (!rc || rc.subqueryDepth === -1) {
+    return;
+  }
+  const depth = this.context._subqueryDepth || 0;
+  if (depth > rc.subqueryDepth) {
+    const message = `Subquery nesting depth exceeds maximum allowed depth of ${rc.subqueryDepth}`;
+    logger.warn(message);
+    throw new Parse.Error(Parse.Error.INVALID_QUERY, message);
+  }
+};
+
+// Replaces a $inQuery clause by running the subquery, if there is an
+// $inQuery clause.
+// The $inQuery clause turns into an $in with values that are just
+// pointers to the objects returned in the subquery.
+_UnsafeRestQuery.prototype.replaceInQuery = async function () {
+  var inQueryObject = findObjectWithKey(this.restWhere, '$inQuery');
+  if (!inQueryObject) {
+
+===== src/RestQuery.js:636-642 =====
+// the subquery.
+// Returns a possible-promise.
+_UnsafeRestQuery.prototype.replaceSelect = async function () {
+  var selectObject = findObjectWithKey(this.restWhere, '$select');
+  if (!selectObject) {
+    return;
+  }
+
+===== src/RestQuery.js:800-834 =====
+_UnsafeRestQuery.prototype.runFind = async function (options = {}) {
+  if (this.findOptions.limit === 0) {
+    this.response = { results: [] };
+    return Promise.resolve();
+  }
+  const findOptions = Object.assign({}, this.findOptions);
+  if (this.keys) {
+    findOptions.keys = this.keys.map(key => {
+      return key.split('.')[0];
+    });
+    // When selecting `authData` on `_User`, also add the internal auth data fields
+    // (e.g. `_auth_data_facebook`) for each configured auth provider. In MongoDB,
+    // `authData` is stored as individual `_auth_data_<provider>` fields, so the
+    // projection for `authData` alone won't match them. Adding both ensures it
+    // works across all database adapters: Mongo uses `_auth_data_*` fields,
+    // Postgres uses the `authData` column directly.
+    //
+    // Note: When selecting `authData`, only auth data of currently configured
+    // providers is returned. Auth data entries of providers that are no longer
+    // configured won't be included. To return all auth data regardless of the
+    // provider configuration, do not use `authData` as a selected key.
+    if (this.className === '_User' && findOptions.keys.includes('authData')) {
+      const providers = this.config.authDataManager.getProviders();
+      for (const provider of providers) {
+        const key = `_auth_data_${provider}`;
+        if (!findOptions.keys.includes(key)) {
+          findOptions.keys.push(key);
+        }
+      }
+    }
+  }
+  if (options.op) {
+    findOptions.op = options.op;
+  }
+  const results = await this.config.database.find(this.className, this.restWhere, findOptions, this.auth);
+
+===== src/RestQuery.js:1288-1311 =====
+// Finds a subobject that has the given key, if there is one.
+// Returns undefined otherwise.
+function findObjectWithKey(root, key) {
+  if (typeof root !== 'object') {
+    return;
+  }
+  if (root instanceof Array) {
+    for (var item of root) {
+      const answer = findObjectWithKey(item, key);
+      if (answer) {
+        return answer;
+      }
+    }
+  }
+  if (root && root[key]) {
+    return root;
+  }
+  for (var subkey in root) {
+    const answer = findObjectWithKey(root[subkey], key);
+    if (answer) {
+      return answer;
+    }
+  }
+}
+
+===== src/Routers/ClassesRouter.js:18-20 =====
+  className(req) {
+    return req.params.className;
+  }
+
+===== src/Routers/ClassesRouter.js:22-48 =====
+  handleFind(req) {
+    const body = Object.assign(req.body || {}, ClassesRouter.JSONFromQuery(req.query));
+    const options = ClassesRouter.optionsFromBody(body, req.config.defaultLimit);
+    if (req.config.maxLimit && body.limit > req.config.maxLimit) {
+      // Silently replace the limit on the query with the max configured
+      options.limit = Number(req.config.maxLimit);
+    }
+    if (body.redirectClassNameForKey) {
+      options.redirectClassNameForKey = String(body.redirectClassNameForKey);
+    }
+    if (typeof body.where === 'string') {
+      body.where = JSON.parse(body.where);
+    }
+    return rest
+      .find(
+        req.config,
+        req.auth,
+        this.className(req),
+        body.where,
+        options,
+        req.info.clientSDK,
+        req.info.context
+      )
+      .then(response => {
+        return { response: response };
+      });
+  }
+
+===== src/Routers/ClassesRouter.js:148-158 =====
+  static JSONFromQuery(query) {
+    const json = {};
+    for (const [key, value] of _.entries(query)) {
+      try {
+        json[key] = JSON.parse(value);
+      } catch {
+        json[key] = value;
+      }
+    }
+    return json;
+  }
+
+===== src/Routers/ClassesRouter.js:160-231 =====
+  static optionsFromBody(body, defaultLimit) {
+    const allowConstraints = [
+      'skip',
+      'limit',
+      'order',
+      'count',
+      'keys',
+      'excludeKeys',
+      'include',
+      'includeAll',
+      'redirectClassNameForKey',
+      'where',
+      'readPreference',
+      'includeReadPreference',
+      'subqueryReadPreference',
+      'hint',
+      'explain',
+      'comment',
+    ];
+
+    for (const key of Object.keys(body)) {
+      if (allowConstraints.indexOf(key) === -1) {
+        throw new Parse.Error(Parse.Error.INVALID_QUERY, `Invalid parameter for query: ${key}`);
+      }
+    }
+    const options = {};
+    if (body.skip) {
+      options.skip = Number(body.skip);
+    }
+    if (body.limit || body.limit === 0) {
+      options.limit = Number(body.limit);
+    } else {
+      options.limit = Number(defaultLimit);
+    }
+    if (body.order) {
+      options.order = String(body.order);
+    }
+    if (body.count) {
+      options.count = true;
+    }
+    if (body.keys != null) {
+      options.keys = String(body.keys);
+    }
+    if (body.excludeKeys != null) {
+      options.excludeKeys = String(body.excludeKeys);
+    }
+    if (body.include != null) {
+      options.include = String(body.include);
+    }
+    if (body.includeAll) {
+      options.includeAll = true;
+    }
+    if (typeof body.readPreference === 'string') {
+      options.readPreference = body.readPreference;
+    }
+    if (typeof body.includeReadPreference === 'string') {
+      options.includeReadPreference = body.includeReadPreference;
+    }
+    if (typeof body.subqueryReadPreference === 'string') {
+      options.subqueryReadPreference = body.subqueryReadPreference;
+    }
+    if (body.hint && (typeof body.hint === 'string' || typeof body.hint === 'object')) {
+      options.hint = body.hint;
+    }
+    if (body.explain) {
+      options.explain = body.explain;
+    }
+    if (body.comment && typeof body.comment === 'string') {
+      options.comment = body.comment;
+    }
+    return options;
+  }
+
+===== src/Routers/ClassesRouter.js:233-236 =====
+  mountRoutes() {
+    this.route('GET', '/classes/:className', req => {
+      return this.handleFind(req);
+    });
+
+===== src/Security/CheckGroups/CheckGroupServerConfig.js:13-194 =====
+    return 'Parse Server Configuration';
+  }
+  setChecks() {
+    const config = Config.get(Parse.applicationId);
+    return [
+      new Check({
+        title: 'Secure master key',
+        warning: 'The Parse Server master key is insecure and vulnerable to brute force attacks.',
+        solution:
+          'Choose a longer and/or more complex master key with a combination of upper- and lowercase characters, numbers and special characters.',
+        check: () => {
+          const masterKey = config.masterKey;
+          const hasUpperCase = /[A-Z]/.test(masterKey);
+          const hasLowerCase = /[a-z]/.test(masterKey);
+          const hasNumbers = /\d/.test(masterKey);
+          const hasNonAlphasNumerics = /\W/.test(masterKey);
+          // Ensure length
+          if (masterKey.length < 14) {
+            throw 1;
+          }
+          // Ensure at least 3 out of 4 requirements passed
+          if (hasUpperCase + hasLowerCase + hasNumbers + hasNonAlphasNumerics < 3) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Security log disabled',
+        warning:
+          'Security checks in logs may expose vulnerabilities to anyone with access to logs.',
+        solution: "Change Parse Server configuration to 'security.enableCheckLog: false'.",
+        check: () => {
+          if (config.security && config.security.enableCheckLog) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Client class creation disabled',
+        warning:
+          'Attackers are allowed to create new classes without restriction and flood the database.',
+        solution: "Change Parse Server configuration to 'allowClientClassCreation: false'.",
+        check: () => {
+          if (config.allowClientClassCreation || config.allowClientClassCreation == null) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Users are created without public access',
+        warning:
+          'Users with public read access are exposed to anyone who knows their object IDs, or to anyone who can query the Parse.User class.',
+        solution: "Change Parse Server configuration to 'enforcePrivateUsers: true'.",
+        check: () => {
+          if (!config.enforcePrivateUsers) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Insecure auth adapters disabled',
+        warning:
+          "Attackers may explore insecure auth adapters' vulnerabilities and log in on behalf of another user.",
+        solution: "Change Parse Server configuration to 'enableInsecureAuthAdapters: false'.",
+        check: () => {
+          if (config.enableInsecureAuthAdapters !== false) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'GraphQL public introspection disabled',
+        warning: 'GraphQL public introspection is enabled, which allows anyone to access the GraphQL schema.',
+        solution: "Change Parse Server configuration to 'graphQLPublicIntrospection: false'. You will need to use master key or maintenance key to access the GraphQL schema.",
+        check: () => {
+          if (config.graphQLPublicIntrospection !== false) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'GraphQL Playground disabled',
+        warning:
+          'GraphQL Playground is enabled and exposes the master key in the browser page.',
+        solution:
+          "Change Parse Server configuration to 'mountPlayground: false'. Use Parse Dashboard for GraphQL exploration in production.",
+        check: () => {
+          if (config.mountPlayground) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Public database explain disabled',
+        warning:
+          'Database explain queries are publicly accessible, which may expose sensitive database performance information and schema details.',
+        solution:
+          "Change Parse Server configuration to 'databaseOptions.allowPublicExplain: false'. You will need to use master key to run explain queries.",
+        check: () => {
+          if (
+            config.databaseOptions?.allowPublicExplain === true ||
+            config.databaseOptions?.allowPublicExplain == null
+          ) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Read-only master key IP range restricted',
+        warning:
+          'The read-only master key can be used from any IP address, which increases the attack surface if the key is compromised.',
+        solution:
+          "Change Parse Server configuration to 'readOnlyMasterKeyIps: [\"127.0.0.1\", \"::1\"]' to restrict access to localhost, or set it to a list of specific IP addresses.",
+        check: () => {
+          if (!config.readOnlyMasterKey) {
+            return;
+          }
+          const ips = config.readOnlyMasterKeyIps || [];
+          const wildcards = ['0.0.0.0/0', '0.0.0.0', '::/0', '::', '::0'];
+          if (ips.some(ip => wildcards.includes(ip))) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Request complexity limits enabled',
+        warning:
+          'One or more request complexity limits are disabled, which may allow denial-of-service attacks through deeply nested or excessively broad queries.',
+        solution:
+          "Ensure all properties in 'requestComplexity' are set to positive integers. Set to '-1' only if you have other mitigations in place.",
+        check: () => {
+          const rc = config.requestComplexity;
+          if (!rc) {
+            throw 1;
+          }
+          const values = [rc.includeDepth, rc.includeCount, rc.subqueryDepth, rc.queryDepth, rc.graphQLDepth, rc.graphQLFields];
+          if (values.some(v => v === -1)) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Password reset endpoint user enumeration mitigated',
+        warning:
+          'The password reset endpoint returns distinct error responses for invalid email addresses, which allows attackers to enumerate registered users.',
+        solution:
+          "Change Parse Server configuration to 'passwordPolicy.resetPasswordSuccessOnInvalidEmail: true'.",
+        check: () => {
+          if (config.passwordPolicy?.resetPasswordSuccessOnInvalidEmail === false) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'Email verification endpoint user enumeration mitigated',
+        warning:
+          'The email verification endpoint returns distinct error responses for invalid email addresses, which allows attackers to enumerate registered users.',
+        solution:
+          "Change Parse Server configuration to 'emailVerifySuccessOnInvalidEmail: true'.",
+        check: () => {
+          if (config.emailVerifySuccessOnInvalidEmail === false) {
+            throw 1;
+          }
+        },
+      }),
+      new Check({
+        title: 'LiveQuery regex timeout enabled',
+        warning:
+          'LiveQuery regex timeout is disabled. A malicious client can subscribe with a crafted $regex pattern that causes catastrophic backtracking, blocking the Node.js event loop and making the server unresponsive.',
+        solution:
+          "Change Parse Server configuration to 'liveQuery.regexTimeout: 100' to set a 100ms timeout for regex evaluation in LiveQuery.",
+        check: () => {
+          if (config.liveQuery?.classNames?.length > 0 && config.liveQuery?.regexTimeout === 0) {
+            throw 1;
+          }
+        },
+      }),
+    ];
+  }
+}
+
+module.exports = CheckGroupServerConfig;
+
+===== src/SharedRest.js:1-10 =====
+const classesWithMasterOnlyAccess = [
+  '_JobStatus',
+  '_PushStatus',
+  '_Hooks',
+  '_GlobalConfig',
+  '_GraphQLConfig',
+  '_JobSchedule',
+  '_Audience',
+  '_Idempotency',
+];
+
+===== src/SharedRest.js:14-55 =====
+function enforceRoleSecurity(method, className, auth, config) {
+  if (className === '_Installation' && !auth.isMaster && !auth.isMaintenance) {
+    if (method === 'delete' || method === 'find') {
+      throw createSanitizedError(
+        Parse.Error.OPERATION_FORBIDDEN,
+        `Clients aren't allowed to perform the ${method} operation on the installation collection.`,
+        config
+      );
+    }
+  }
+
+  //all volatileClasses are masterKey only
+  if (
+    classesWithMasterOnlyAccess.indexOf(className) >= 0 &&
+    !auth.isMaster &&
+    !auth.isMaintenance
+  ) {
+    throw createSanitizedError(
+      Parse.Error.OPERATION_FORBIDDEN,
+      `Clients aren't allowed to perform the ${method} operation on the ${className} collection.`,
+      config
+    );
+  }
+
+  // _Join tables are internal and must only be modified through relation operations
+  if (className.startsWith('_Join:') && !auth.isMaster && !auth.isMaintenance) {
+    throw createSanitizedError(
+      Parse.Error.OPERATION_FORBIDDEN,
+      `Clients aren't allowed to perform the ${method} operation on the ${className} collection.`,
+      config
+    );
+  }
+
+  // readOnly masterKey is not allowed
+  if (auth.isReadOnly && (method === 'delete' || method === 'create' || method === 'update')) {
+    throw createSanitizedError(
+      Parse.Error.OPERATION_FORBIDDEN,
+      `read-only masterKey isn't allowed to perform the ${method} operation.`,
+      config
+    );
+  }
+}
+
+===== src/middlewares.js:320-326 =====
+  if (!info.sessionToken) {
+    req.auth = new auth.Auth({
+      config: req.config,
+      installationId: info.installationId,
+      isMaster: false,
+    });
+  }
+
+===== src/rest.js:27-149 =====
+async function runFindTriggers(
+  config,
+  auth,
+  className,
+  restWhere,
+  restOptions,
+  clientSDK,
+  context,
+  options = {}
+) {
+  const { isGet } = options;
+
+  if (restOptions && restOptions.explain && !auth.isMaster) {
+    const allowPublicExplain = config.databaseOptions?.allowPublicExplain ?? false;
+
+    if (!allowPublicExplain) {
+      throw new Parse.Error(
+        Parse.Error.INVALID_QUERY,
+        'Using the explain query parameter requires the master key'
+      );
+    }
+  }
+
+  // Run beforeFind trigger - may modify query or return objects directly
+  const result = await triggers.maybeRunQueryTrigger(
+    triggers.Types.beforeFind,
+    className,
+    restWhere,
+    restOptions,
+    config,
+    auth,
+    context,
+    isGet
+  );
+
+  restWhere = result.restWhere || restWhere;
+  restOptions = result.restOptions || restOptions;
+
+  // Short-circuit path: beforeFind returned objects directly
+  // Security risk: These objects may have been fetched with master privileges
+  if (result?.objects) {
+    const objectsFromBeforeFind = result.objects;
+
+    let objectsForAfterFind = objectsFromBeforeFind;
+
+    // Security check: Re-filter objects if not master to ensure ACL/CLP compliance
+    if (!auth?.isMaster && !auth?.isMaintenance) {
+      const ids = (Array.isArray(objectsFromBeforeFind) ? objectsFromBeforeFind : [objectsFromBeforeFind])
+        .map(o => (o && (o.id || o.objectId)) || null)
+        .filter(Boolean);
+
+      // Objects without IDs are(normally) unsaved objects
+      // For unsaved objects, the ACL security does not apply, so no need to redo the query.
+      // For saved objects, we need to re-query to ensure proper ACL/CLP enforcement
+      if (ids.length > 0) {
+        const refilterWhere = isGet ? { objectId: ids[0] } : { objectId: { $in: ids } };
+
+        // Re-query with proper security: no triggers to avoid infinite loops
+        const refilterQuery = await RestQuery({
+          method: isGet ? RestQuery.Method.get : RestQuery.Method.find,
+          config,
+          auth,
+          className,
+          restWhere: refilterWhere,
+          restOptions,
+          clientSDK,
+          context,
+          runBeforeFind: false,
+          runAfterFind: false,
+        });
+
+        const refiltered = await refilterQuery.execute();
+        objectsForAfterFind = (refiltered && refiltered.results) || [];
+      }
+    }
+
+    // Run afterFind trigger on security-filtered objects
+    const afterFindProcessedObjects = await triggers.maybeRunAfterFindTrigger(
+      triggers.Types.afterFind,
+      auth,
+      className,
+      objectsForAfterFind,
+      config,
+      new Parse.Query(className).withJSON({ where: restWhere, ...restOptions }),
+      context,
+      isGet
+    );
+
+    return {
+      results: afterFindProcessedObjects,
+    };
+  }
+
+  // Normal path: execute database query with modified conditions
+  const query = await RestQuery({
+    method: isGet ? RestQuery.Method.get : RestQuery.Method.find,
+    config,
+    auth,
+    className,
+    restWhere,
+    restOptions,
+    clientSDK,
+    context,
+    runBeforeFind: false,
+  });
+
+  return query.execute();
+}
+
+// Returns a promise for an object with optional keys 'results' and 'count'.
+const find = async (config, auth, className, restWhere, restOptions, clientSDK, context) => {
+  enforceRoleSecurity('find', className, auth, config);
+  return runFindTriggers(
+    config,
+    auth,
+    className,
+    restWhere,
+    restOptions,
+    clientSDK,
+    context,
+    { isGet: false }
+  );
+};
+
+===== src/triggers.js:99-141 =====
+function getStore(category, name, applicationId) {
+  const invalidNameRegex = /['"`]/;
+  if (invalidNameRegex.test(name)) {
+    // Prevent a malicious user from injecting properties into the store
+    return createStore();
+  }
+
+  const path = name.split('.');
+  path.splice(-1); // remove last component
+  applicationId = applicationId || Parse.applicationId;
+  _triggerStore[applicationId] = _triggerStore[applicationId] || baseStore();
+  let store = _triggerStore[applicationId][category];
+  for (const component of path) {
+    store = store[component];
+    if (!store) {
+      return createStore();
+    }
+  }
+  return store;
+}
+
+function add(category, name, handler, applicationId) {
+  const lastComponent = name.split('.').splice(-1);
+  const store = getStore(category, name, applicationId);
+  if (store[lastComponent]) {
+    logger.warn(
+      `Warning: Duplicate cloud functions exist for ${lastComponent}. Only the last one will be used and the others will be ignored.`
+    );
+  }
+  store[lastComponent] = handler;
+}
+
+function remove(category, name, applicationId) {
+  const lastComponent = name.split('.').splice(-1);
+  const store = getStore(category, name, applicationId);
+  delete store[lastComponent];
+}
+
+function get(category, name, applicationId) {
+  const lastComponent = name.split('.').splice(-1);
+  const store = getStore(category, name, applicationId);
+  return store[lastComponent];
+}
+
+===== src/triggers.js:205-210 =====
+export function getTrigger(className, triggerType, applicationId) {
+  if (!applicationId) {
+    throw 'Missing ApplicationID';
+  }
+  return get(Category.Triggers, `${triggerType}.${className}`, applicationId);
+}
+
+===== src/triggers.js:560-576 =====
+export function maybeRunQueryTrigger(
+  triggerType,
+  className,
+  restWhere,
+  restOptions,
+  config,
+  auth,
+  context,
+  isGet
+) {
+  const trigger = getTrigger(className, triggerType, config.applicationId);
+  if (!trigger) {
+    return Promise.resolve({
+      restWhere,
+      restOptions,
+    });
+  }

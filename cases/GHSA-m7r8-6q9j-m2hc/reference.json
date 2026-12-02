@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-m7r8-6q9j-m2hc",
+  "summary": "The first patch added an inlineLink() override, which blocks `[text](javascript:...)` and reference-style links. It did not cover Parsedown's auto-link path, inlineUrlTag(). The second patch adds that override.",
+  "bypass_reasons": [
+    {
+      "check": "objects/functionsSecurity.php, ParsedownSafeWithLinks: inlineUrlTag() is not overridden, so the base Parsedown::inlineUrlTag() runs without any URL-scheme check. safeMode is off, so sanitiseElement()/filterUnsafeUrlInAttribute() never run either.",
+      "bypass": "A comment, or any other field rendered through markDownToHTML(), that contains auto-link syntax such as `<javascript://%0Aalert(document.cookie)>`. For the `<` marker, Parsedown tries UrlTag before Markup, so the sanitizing inlineMarkup() override never sees this input. The first patch's inlineLink() override doesn't apply either. Base inlineUrlTag() matches `\\w+:\\/{2}[^ >]+` and builds `<a href=\"javascript://%0Aalert(document.cookie)\">` with the URL unchanged. When a victim clicks the link, `//` opens a JS comment, the decoded %0A newline ends it, and alert(...) runs. The result is stored XSS in commentWithLinks and other rendered content.",
+      "fixed_by": "objects/functionsSecurity.php, ParsedownSafeWithLinks::inlineUrlTag() (new override): calls parent::inlineUrlTag() and clears the element's href unless it matches `^https?://`. This strips javascript://, vbscript://, data: and other schemes from auto-links."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-9gq4-2485-q63q",
+  "summary": "The first patch searched HOME for the two-character text backslash + 'n' (a Go raw string), not an actual newline byte, so the CVE-2022-4318 injection still worked unchanged. The second patch checks for real \"\\n\" and \"\\r\" bytes.",
+  "bypass_reasons": [
+    {
+      "check": "server/container_create.go, setupContainerUser: the HOME check added by the first patch, strings.Index(homedir, `\\n`), uses a raw string literal, so it only matches a literal backslash followed by 'n'. It never matches a real newline (0x0A) or carriage return (0x0D).",
+      "bypass": "A pod author sets a container env var HOME whose value has a real newline byte followed by a full passwd line (e.g. \"/home/x\\nevil::0:0::/:/bin/sh\"). It contains no literal backslash-n text, so the check passes. homedir is then passed to utils.GeneratePasswd, which writes it into the passwd file it generates. That file is bind-mounted over /etc/passwd, so the attacker adds arbitrary entries (e.g. a uid-0 user) and gets around admission validation of username/UID. A carriage return also gets past the check.",
+      "fixed_by": "server/container_create.go, setupContainerUser: the check is replaced with strings.ContainsAny(homedir, \"\\n\\r\"), which looks for real newline and carriage-return bytes and rejects any HOME value that contains either one before GeneratePasswd runs."
+    }
+  ]
+}

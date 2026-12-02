@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-8m46-hm8p-v8rj",
+  "summary": "The first patch gave secretmem inodes an LSM security context but left the S_PRIVATE flag that alloc_anon_inode() sets. LSM hooks that check IS_PRIVATE() still skipped secretmem inodes. The second patch makes secretmem use anon_inode_make_secure_inode(), which clears S_PRIVATE before initializing the security context.",
+  "bypass_reasons": [
+    {
+      "check": "mm/secretmem.c, secretmem_file_create(): after the first patch, the inode still comes from alloc_anon_inode(secretmem_mnt->mnt_sb), which sets S_PRIVATE. The function only adds a security_inode_init_security_anon() call and never clears S_PRIVATE (inode->i_flags &= ~S_PRIVATE is missing).",
+      "bypass": "A user calls memfd_secret() and gets a secretmem fd whose inode still has S_PRIVATE set. The inode-level LSM hooks in security/security.c return 0 early when IS_PRIVATE(inode) is true, so their SELinux/LSM checks never run for this fd. These include security_inode_permission, getattr and setattr. The security label set up by the first patch is never enforced on those operations, so the LSM/SELinux bypass the first patch meant to fix is still there.",
+      "fixed_by": "fs/anon_inodes.c, anon_inode_make_secure_inode(): the function is generalized to take a super_block, declared in include/linux/fs.h and exported. It allocates the inode with alloc_anon_inode(sb), clears S_PRIVATE (inode->i_flags &= ~S_PRIVATE), and then calls security_inode_init_security_anon(). mm/secretmem.c, secretmem_file_create(): replaces alloc_anon_inode() and its manual security_inode_init_security_anon() call with anon_inode_make_secure_inode(secretmem_mnt->mnt_sb, \"[secretmem]\", NULL). Secretmem inodes are therefore no longer private, and the LSM hooks apply to them."
+    }
+  ]
+}

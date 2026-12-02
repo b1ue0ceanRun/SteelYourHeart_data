@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-2xwm-4h2q-ggfx",
+  "summary": "The first patch only checks that the caller can read each `type: file` entry in model `meta.knowledge`. But the model branch of `has_access_to_file()` still answers whatever access type is asked for, including write. So a file the caller can only read becomes writable and deletable. The second patch also adds the same owner check to the knowledge-base branches of `has_access_to_file()`. I treated that as extra hardening rather than a separate bypass of the model fix, because those branches never touch model metadata.",
+  "bypass_reasons": [
+    {
+      "check": "backend/open_webui/routers/models.py, _verify_knowledge_file_access(): it only requires has_access_to_file(file_id, 'read'). Also backend/open_webui/utils/access_control/files.py, has_access_to_file(): the model meta.knowledge branch returns True for any access_type, including 'write'.",
+      "bypass": "Prerequisites: a non-admin user with Models workspace permission and read-only access to another user's file through a knowledge-base read grant. Steps: (1) Create, import or update a model the user owns, with meta.knowledge = [{type: 'file', id: VICTIM_FILE_ID}]. The validator accepts it because the user can read the file. (2) Call a write-gated file route: DELETE /api/v1/files/{id}, POST /api/v1/files/{id}/rename, or POST /api/v1/files/{id}/data/content/update. These call has_access_to_file(id, 'write'). Models.get_models_by_user_id(user.id, permission='write') returns the user's own model, its meta.knowledge contains the file ID, and access is granted. Result: the user renames, overwrites or deletes the victim's file with only read access.",
+      "fixed_by": "backend/open_webui/utils/access_control/files.py, has_access_to_file(): the model meta.knowledge branch now grants access only when access_type == 'read' or model.user_id == file.user_id. A model can no longer give write/delete on a file its owner doesn't own. The patch adds the same condition to both knowledge-base branches, so read access stays the same."
+    }
+  ]
+}

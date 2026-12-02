@@ -1,0 +1,40 @@
+Determine whether the following code contains an exploitable CRLF injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== src/utils/internal/event-stream.ts:168-204 =====
+}
+
+export function formatEventStreamComment(comment: string): string {
+  return (
+    comment
+      .split("\n")
+      .map((l) => `: ${l}\n`)
+      .join("") + "\n"
+  );
+}
+
+export function formatEventStreamMessage(message: EventStreamMessage): string {
+  let result = "";
+  if (message.id) {
+    result += `id: ${_sanitizeSingleLine(message.id)}\n`;
+  }
+  if (message.event) {
+    result += `event: ${_sanitizeSingleLine(message.event)}\n`;
+  }
+  if (typeof message.retry === "number" && Number.isInteger(message.retry)) {
+    result += `retry: ${message.retry}\n`;
+  }
+  const data = typeof message.data === "string" ? message.data : "";
+  for (const line of data.split("\n")) {
+    result += `data: ${line}\n`;
+  }
+  result += "\n";
+  return result;
+}
+
+function _sanitizeSingleLine(value: string): string {
+  return value.replace(/[\n\r]/g, "");
+}
+
+export function formatEventStreamMessages(messages: EventStreamMessage[]): string {
+  let result = "";
+  for (const msg of messages) {

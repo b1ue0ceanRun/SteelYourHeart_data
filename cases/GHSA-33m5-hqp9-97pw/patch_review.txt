@@ -1,0 +1,531 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/controllers/AssetsController.php b/src/controllers/AssetsController.php
+--- a/src/controllers/AssetsController.php
++++ b/src/controllers/AssetsController.php
+@@ -144,6 +144,9 @@ public function actionPreviewThumb(): Response
+             throw new BadRequestHttpException("Invalid asset ID: $assetId");
+         }
+ 
++        $this->requireVolumePermissionByAsset('editImages', $asset);
++        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
++
+         return $this->asJson([
+             'img' => $asset->getPreviewThumbImg($width, $height),
+         ]);
+@@ -854,6 +857,13 @@ public function actionImageEditor(): Response
+             throw new BadRequestHttpException(Craft::t('app', 'The asset you’re trying to edit does not exist.'));
+         }
+ 
++        $this->requireVolumePermissionByAsset('editImages', $asset);
++        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
++
++        if (!$asset->getSupportsImageEditor()) {
++            throw new BadRequestHttpException('Unsupported file format');
++        }
++
+         $focal = $asset->getHasFocalPoint() ? $asset->getFocalPoint() : null;
+ 
+         $html = $this->getView()->renderTemplate('_special/image_editor.twig');
+@@ -875,7 +885,14 @@ public function actionEditImage(): Response
+ 
+         $asset = Asset::findOne($assetId);
+         if (!$asset) {
+-            throw new BadRequestHttpException('The Asset cannot be found');
++            throw new BadRequestHttpException("Invalid asset ID: $asset");
++        }
++
++        $this->requireVolumePermissionByAsset('editImages', $asset);
++        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
++
++        if (!$asset->getSupportsImageEditor()) {
++            throw new BadRequestHttpException('Unsupported file format');
+         }
+ 
+         try {
+@@ -1147,6 +1164,7 @@ public function actionGenerateTransform(?int $transformId = null): Response
+                 throw new ServerErrorHttpException('Image transform cannot be created.', previous: $e);
+             }
+         } else {
++            $this->requirePermission('accessCp');
+             $assetId = $this->request->getRequiredBodyParam('assetId');
+             $handle = $this->request->getRequiredBodyParam('handle');
+             if (!is_string($handle)) {
+@@ -1199,6 +1217,9 @@ public function actionPreviewFile(): Response
+             return $this->asFailure(Craft::t('app', 'Asset not found with that id'));
+         }
+ 
++        $this->requireVolumePermissionByAsset('viewAssets', $asset);
++        $this->requirePeerVolumePermissionByAsset('viewPeerAssets', $asset);
++
+         $previewHtml = null;
+ 
+         $previewHandler = Craft::$app->getAssets()->getAssetPreviewHandler($asset);
+diff --git a/src/controllers/ConfigSyncController.php b/src/controllers/ConfigSyncController.php
+--- a/src/controllers/ConfigSyncController.php
++++ b/src/controllers/ConfigSyncController.php
+@@ -32,6 +32,18 @@ class ConfigSyncController extends BaseUpdaterController
+     public const ACTION_UNINSTALL_PLUGIN = 'uninstall-plugin';
+     public const ACTION_INSTALL_PLUGIN = 'install-plugin';
+ 
++    protected array|bool|int $allowAnonymous = self::ALLOW_ANONYMOUS_NEVER;
++
++    public function beforeAction($action): bool
++    {
++        if (!parent::beforeAction($action)) {
++            return false;
++        }
++
++        $this->requireAdmin(false);
++        return true;
++    }
++
+     /**
+      * Re-kicks off the sync, after the user has had a chance to run `composer install`
+      *
+
+===== src/controllers/AssetsController.php:76-76 =====
+    protected array|bool|int $allowAnonymous = ['generate-thumb', 'generate-transform'];
+
+===== src/controllers/AssetsController.php:127-170 =====
+    /**
+     * Returns an updated preview image for an asset.
+     *
+     * @return Response
+     * @throws BadRequestHttpException
+     * @throws NotSupportedException
+     * @since 3.4.0
+     */
+    public function actionPreviewThumb(): Response
+    {
+        $this->requireCpRequest();
+        $assetId = $this->request->getRequiredParam('assetId');
+        $width = $this->request->getRequiredParam('width');
+        $height = $this->request->getRequiredParam('height');
+
+        $asset = Asset::findOne($assetId);
+        if ($asset === null) {
+            throw new BadRequestHttpException("Invalid asset ID: $assetId");
+        }
+
+        $this->requireVolumePermissionByAsset('editImages', $asset);
+        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
+
+        return $this->asJson([
+            'img' => $asset->getPreviewThumbImg($width, $height),
+        ]);
+    }
+
+    /**
+     * Saves an asset.
+     *
+     * @return Response|null
+     * @throws BadRequestHttpException
+     * @throws Exception
+     * @throws ForbiddenHttpException
+     * @throws InvalidConfigException
+     * @throws VolumeException
+     * @throws Throwable
+     * @throws DeprecationException
+     * @throws ElementNotFoundException
+     * @throws InvalidRouteException
+     * @since 3.4.0
+     * @deprecated in 4.0.0
+     */
+
+===== src/controllers/AssetsController.php:841-914 =====
+    /**
+     * Returns the Image Editor template.
+     *
+     * @return Response
+     * @throws BadRequestHttpException if the asset is missing.
+     * @throws Exception
+     * @throws LoaderError
+     * @throws RuntimeError
+     * @throws SyntaxError
+     */
+    public function actionImageEditor(): Response
+    {
+        $assetId = $this->request->getRequiredBodyParam('assetId');
+        $asset = Craft::$app->getAssets()->getAssetById($assetId);
+
+        if (!$asset) {
+            throw new BadRequestHttpException(Craft::t('app', 'The asset you’re trying to edit does not exist.'));
+        }
+
+        $this->requireVolumePermissionByAsset('editImages', $asset);
+        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
+
+        if (!$asset->getSupportsImageEditor()) {
+            throw new BadRequestHttpException('Unsupported file format');
+        }
+
+        $focal = $asset->getHasFocalPoint() ? $asset->getFocalPoint() : null;
+
+        $html = $this->getView()->renderTemplate('_special/image_editor.twig');
+
+        return $this->asJson(['html' => $html, 'focalPoint' => $focal]);
+    }
+
+    /**
+     * Returns the image being edited.
+     *
+     * @return Response
+     * @throws BadRequestHttpException
+     * @throws Exception
+     */
+    public function actionEditImage(): Response
+    {
+        $assetId = (int)$this->request->getRequiredQueryParam('assetId');
+        $size = (int)$this->request->getRequiredQueryParam('size');
+
+        $asset = Asset::findOne($assetId);
+        if (!$asset) {
+            throw new BadRequestHttpException("Invalid asset ID: $asset");
+        }
+
+        $this->requireVolumePermissionByAsset('editImages', $asset);
+        $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
+
+        if (!$asset->getSupportsImageEditor()) {
+            throw new BadRequestHttpException('Unsupported file format');
+        }
+
+        try {
+            $url = Craft::$app->getAssets()->getImagePreviewUrl($asset, $size, $size);
+            return $this->response->redirect($url);
+        } catch (NotSupportedException) {
+            // just output the file contents
+            $path = ImageTransforms::getLocalImageSource($asset);
+            return $this->response->sendFile($path, $asset->getFilename());
+        }
+    }
+
+    /**
+     * Saves an image according to the posted parameters.
+     *
+     * @return Response
+     * @throws BadRequestHttpException if some parameters are missing.
+     * @throws Throwable if something went wrong saving the asset.
+     */
+
+===== src/controllers/AssetsController.php:1143-1267 =====
+    /**
+     * Generates a transform.
+     *
+     * @param int|null $transformId
+     * @return Response
+     * @throws BadRequestHttpException
+     * @throws ServerErrorHttpException
+     */
+    public function actionGenerateTransform(?int $transformId = null): Response
+    {
+        // If a transform ID was not passed in, see if a file ID and handle were.
+        if ($transformId) {
+            $transformer = Craft::createObject(ImageTransformer::class);
+            $transformIndexModel = $transformer->getTransformIndexModelById($transformId);
+            if (!$transformIndexModel) {
+                throw new BadRequestHttpException("Invalid transform ID: $transformId");
+            }
+            $assetId = $transformIndexModel->assetId;
+            try {
+                $transform = $transformIndexModel->getTransform();
+            } catch (Throwable $e) {
+                throw new ServerErrorHttpException('Image transform cannot be created.', previous: $e);
+            }
+        } else {
+            $this->requirePermission('accessCp');
+            $assetId = $this->request->getRequiredBodyParam('assetId');
+            $handle = $this->request->getRequiredBodyParam('handle');
+            if (!is_string($handle)) {
+                throw new BadRequestHttpException('Invalid transform handle.');
+            }
+            try {
+                $transform = ImageTransforms::normalizeTransform($handle);
+            } catch (Throwable $e) {
+                throw new ServerErrorHttpException('Image transform cannot be created.', previous: $e);
+            }
+            if (!$transform) {
+                throw new BadRequestHttpException("Invalid transform handle: $handle");
+            }
+            $transformer = $transform->getImageTransformer();
+        }
+
+        $asset = Asset::findOne(['id' => $assetId]);
+
+        if (!$asset) {
+            throw new BadRequestHttpException("Invalid asset ID: $assetId");
+        }
+
+        $url = $transformer->getTransformUrl($asset, $transform, true);
+
+        if ($this->request->getAcceptsJson()) {
+            return $this->asJson(['url' => $url]);
+        }
+
+        return $this->redirect($url);
+    }
+
+    /**
+     * Returns file preview info for an asset.
+     *
+     * @return Response
+     * @throws BadRequestHttpException if not a valid request
+     */
+    public function actionPreviewFile(): Response
+    {
+        $this->requirePostRequest();
+        $this->requireAcceptsJson();
+
+        $assetId = $this->request->getRequiredParam('assetId');
+        $requestId = $this->request->getRequiredParam('requestId');
+
+        /** @var Asset|null $asset */
+        $asset = Asset::find()->id($assetId)->one();
+
+        if (!$asset) {
+            return $this->asFailure(Craft::t('app', 'Asset not found with that id'));
+        }
+
+        $this->requireVolumePermissionByAsset('viewAssets', $asset);
+        $this->requirePeerVolumePermissionByAsset('viewPeerAssets', $asset);
+
+        $previewHtml = null;
+
+        $previewHandler = Craft::$app->getAssets()->getAssetPreviewHandler($asset);
+        $variables = [];
+
+        if ($previewHandler instanceof ImagePreview) {
+            if ($asset->id != static::currentUser()->photoId) {
+                $variables['editFocal'] = true;
+
+                try {
+                    $this->requireVolumePermissionByAsset('editImages', $asset);
+                    $this->requirePeerVolumePermissionByAsset('editPeerImages', $asset);
+                } catch (ForbiddenHttpException) {
+                    $variables['editFocal'] = false;
+                }
+            }
+        }
+
+        if ($previewHandler) {
+            try {
+                $previewHtml = $previewHandler->getPreviewHtml($variables);
+            } catch (NotSupportedException) {
+                // No big deal
+            }
+        }
+
+        $view = $this->getView();
+
+        return $this->asSuccess(data: [
+            'previewHtml' => $previewHtml,
+            'headHtml' => $view->getHeadHtml(),
+            'bodyHtml' => $view->getBodyHtml(),
+            'requestId' => $requestId,
+        ]);
+    }
+
+    /**
+     * Update an asset's focal point position.
+     *
+     * @return Response
+     * @throws BadRequestHttpException
+     * @throws ForbiddenHttpException
+     * @throws InvalidConfigException
+     * @throws VolumeException
+     */
+
+===== src/controllers/AssetsController.php:1437-1477 =====
+    public function actionShowInFolder(): Response
+    {
+        $this->requireCpRequest();
+
+        $assetId = Craft::$app->getRequest()->getRequiredParam('assetId');
+
+        $asset = Asset::findOne($assetId);
+        if ($asset === null) {
+            throw new BadRequestHttpException("Invalid asset ID: $assetId");
+        }
+
+        // get the folder for selected asset
+        $folder = $asset->getFolder();
+        $sourcePath[] = $folder->getSourcePathInfo();
+
+        // for a JSON response (e.g. via element actions)
+        if ($this->request->getAcceptsJson()) {
+            // get all the way up to the root folder, cause we need source path info for each step
+            while (($parent = $folder->getParent()) !== null) {
+                $sourcePath[] = $parent->getSourcePathInfo();
+                $folder = $parent;
+            }
+
+            $data = [
+                'filename' => $asset->filename,
+                'sourcePath' => array_reverse($sourcePath),
+            ];
+
+            return $this->asJson($data);
+        }
+
+        // for a redirect response (e.g. element action menu items)
+        $uri = StringHelper::ensureLeft(UrlHelper::prependCpTrigger($sourcePath[0]['uri']), '/');
+        $url = UrlHelper::urlWithParams($uri, [
+            'search' => $asset->filename,
+            'includeSubfolders' => '0',
+            'sourcePathStep' => "folder:$folder->uid",
+        ]);
+
+        return $this->redirect($url);
+    }
+
+===== src/controllers/AssetsControllerTrait.php:23-101 =====
+trait AssetsControllerTrait
+{
+    /**
+     * Requires a volume permission for a given asset.
+     *
+     * @param string $permissionName The name of the permission to require (sans `:<volume-uid>` suffix)
+     * @param Asset $asset The asset whose volume should be checked
+     * @throws ForbiddenHttpException
+     * @throws InvalidConfigException
+     * @throws VolumeException
+     */
+    public function requireVolumePermissionByAsset(string $permissionName, Asset $asset): void
+    {
+        if (!$asset->getVolumeId()) {
+            $userTemporaryFolder = Craft::$app->getAssets()->getUserTemporaryUploadFolder();
+
+            // Skip permission check only if it’s the user’s temporary folder
+            if ($userTemporaryFolder->id == $asset->folderId) {
+                return;
+            }
+        }
+
+        $volume = $asset->getVolume();
+        $this->requireVolumePermission($permissionName, $volume->uid);
+    }
+
+    /**
+     * Requires a peer permission for a given asset, unless it was uploaded by the current user.
+     *
+     * @param string $permissionName The name of the peer permission to require (sans `:<volume-uid>` suffix)
+     * @param Asset $asset The asset whose volume should be checked
+     * @throws ForbiddenHttpException
+     */
+    public function requirePeerVolumePermissionByAsset(string $permissionName, Asset $asset): void
+    {
+        if ($asset->getVolumeId()) {
+            $userId = Craft::$app->getUser()->getId();
+            if ($asset->uploaderId != $userId) {
+                $this->requireVolumePermissionByAsset($permissionName, $asset);
+            }
+        }
+    }
+
+    /**
+     * Requires a volume permission for a given folder.
+     *
+     * @param string $permissionName The name of the peer permission to require (sans `:<volume-uid>` suffix)
+     * @param VolumeFolder $folder The folder whose volume should be checked
+     * @throws ForbiddenHttpException
+     * @throws InvalidConfigException
+     * @throws VolumeException
+     */
+    public function requireVolumePermissionByFolder(string $permissionName, VolumeFolder $folder): void
+    {
+        if (!$folder->volumeId) {
+            $userTemporaryFolder = Craft::$app->getAssets()->getUserTemporaryUploadFolder();
+
+            // Skip permission check only if it’s the user’s temporary folder
+            if ($userTemporaryFolder->id == $folder->id) {
+                return;
+            }
+        }
+
+        $volume = $folder->getVolume();
+        $this->requireVolumePermission($permissionName, $volume->uid);
+    }
+
+    /**
+     * Requires a volume permission by its UID.
+     *
+     * @param string $permissionName The name of the peer permission to require (sans `:<volume-uid>` suffix)
+     * @param string $volumeUid The volume’s UID
+     * @throws ForbiddenHttpException
+     */
+    public function requireVolumePermission(string $permissionName, string $volumeUid): void
+    {
+        $this->requirePermission($permissionName . ':' . $volumeUid);
+    }
+}
+
+===== src/controllers/ConfigSyncController.php:20-51 =====
+/**
+ * ConfigSyncController handles the Project Config Sync workflow
+ *
+ * @author Pixel & Tonic, Inc. <support@pixelandtonic.com>
+ * @since 3.1.0
+ * @internal
+ */
+class ConfigSyncController extends BaseUpdaterController
+{
+    public const ACTION_RETRY = 'retry';
+    public const ACTION_APPLY_YAML_CHANGES = 'apply-yaml-changes';
+    public const ACTION_REGENERATE_YAML = 'regenerate-yaml';
+    public const ACTION_UNINSTALL_PLUGIN = 'uninstall-plugin';
+    public const ACTION_INSTALL_PLUGIN = 'install-plugin';
+
+    protected array|bool|int $allowAnonymous = self::ALLOW_ANONYMOUS_NEVER;
+
+    public function beforeAction($action): bool
+    {
+        if (!parent::beforeAction($action)) {
+            return false;
+        }
+
+        $this->requireAdmin(false);
+        return true;
+    }
+
+    /**
+     * Re-kicks off the sync, after the user has had a chance to run `composer install`
+     *
+     * @return Response
+     */
+
+===== src/web/Controller.php:185-210 =====
+    private function _enforceAllowAnonymous(Action $action): void
+    {
+        $isCpRequest = $this->request->getIsCpRequest();
+
+        // If a valid site token was passed, grant them access
+        if (!$isCpRequest && $this->request->hasValidSiteToken()) {
+            return;
+        }
+
+        $isLive = Craft::$app->getIsLive();
+        $test = $isLive ? self::ALLOW_ANONYMOUS_LIVE : self::ALLOW_ANONYMOUS_OFFLINE;
+
+        if (is_int($this->allowAnonymous)) {
+            $allowAnonymous = $this->allowAnonymous;
+        } else {
+            $allowAnonymous = $this->allowAnonymous[$action->id] ?? self::ALLOW_ANONYMOUS_NEVER;
+        }
+
+        if (!($test & $allowAnonymous)) {
+            // If this is a control panel request, make sure they have access to the control panel
+            if ($isCpRequest) {
+                $this->requireLogin();
+                $this->requirePermission('accessCp');
+            } elseif (Craft::$app->getUser()->getIsGuest()) {
+                if ($isLive) {
+                    throw new ForbiddenHttpException();
+
+===== src/web/Controller.php:583-588 =====
+    public function requireCpRequest(): void
+    {
+        if (!$this->request->getIsCpRequest()) {
+            throw new BadRequestHttpException('Request must be a control panel request');
+        }
+    }

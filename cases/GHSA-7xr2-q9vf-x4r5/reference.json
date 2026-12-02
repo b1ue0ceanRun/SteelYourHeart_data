@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-7xr2-q9vf-x4r5",
+  "summary": "The first patch added symlink resolution and workspace containment only to agents.files.get, agents.files.set and agents.files.list. agents.create and agents.update still call fs.appendFile on IDENTITY.md with no symlink or containment check. The second patch sends both through a resolve check and then appendFileWithinRoot.",
+  "bypass_reasons": [
+    {
+      "check": "src/gateway/server-methods/agents.ts, \"agents.create\" handler: IDENTITY.md is written with fs.appendFile(path.join(workspaceDir, DEFAULT_IDENTITY_FILENAME), ...), with no call to resolveAgentWorkspaceFilePath and no workspace containment or no-follow check.",
+      "bypass": "Place a symlink at workspace/IDENTITY.md that points outside the workspace (for example /etc/crontab or ~/.ssh/authorized_keys), then call agents.create with that workspace. ensureAgentWorkspace uses the 'wx' flag, gets EEXIST on the existing symlink and ignores it. fs.appendFile then follows the symlink and appends attacker-controlled Name/Emoji/Avatar lines to the outside file. This is an out-of-workspace write, the same impact the first patch blocked for agents.files.set.",
+      "fixed_by": "The second patch replaces the raw fs.appendFile in \"agents.create\" with two steps. ensureWorkspaceFileReadyOrRespond runs resolveWorkspaceFilePathOrRespond, which rejects symlink targets that escape the workspace. appendWorkspaceFileOrRespond then calls appendFileWithinRoot({rootDir: workspaceDir, relativePath: IDENTITY.md}), which enforces containment and returns an 'unsafe workspace file' error on SafeOpenError. The config is now written only after the append succeeds."
+    },
+    {
+      "check": "src/gateway/server-methods/agents.ts, \"agents.update\" handler (avatar branch): fs.appendFile(path.join(workspace, DEFAULT_IDENTITY_FILENAME), `- Avatar: ...`) runs with no symlink or containment check.",
+      "bypass": "Make IDENTITY.md in the agent's workspace (an existing workspace, or one passed in params.workspace) a symlink to a file outside the workspace, then call agents.update with an avatar value. fs.appendFile follows the symlink and appends the attacker-controlled '- Avatar: ...' line to the outside file.",
+      "fixed_by": "In the second patch, \"agents.update\" resolves identityWorkspaceDir and calls ensureWorkspaceFileReadyOrRespond on it, which runs the containment and symlink check. It then appends through appendWorkspaceFileOrRespond and appendFileWithinRoot instead of fs.appendFile, rejects unsafe paths, and calls writeConfigFile only after that succeeds."
+    }
+  ]
+}

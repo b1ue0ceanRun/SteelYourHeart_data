@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-6r8w-jhg7-gpr9",
+  "summary": "The first patch added a manage_options check to wpdp_add_new_datepicker_ajax(), but the check only sets an error message and lets execution continue. A subscriber who has a valid nonce can still reach update_option(). The second patch adds a $proceed flag that actually stops execution when the check fails.",
+  "bypass_reasons": [
+    {
+      "check": "inc/functions_inner.php, wpdp_add_new_datepicker_ajax(): the `if(!current_user_can('manage_options'))` block added by the first patch only sets $arr['msg']. It does not return, exit or skip the rest of the function, so the handler runs the same way for users without the capability.",
+      "bypass": "A subscriber-level user sends a request to the AJAX action with a valid wpdp_nonce_action_field nonce. They can include wpdp_form_data=wpdp[<any_option_name>][...]. The capability check fails but nothing stops execution, so the code still calls update_option($option_name, $options_data_array). The option name comes straight from the attacker's input, and only the keys inside the value are filtered against an allowlist. This lets the attacker overwrite any WordPress option, for example setting users_can_register to a truthy array or changing default_role, which leads to privilege escalation. The same missing stop also lets them create new options through wpdp_add_new_datepicker and render the settings page through wpdp_get_selected_datepicker, which includes wpdp_settings.php. Every request also regenerates the JS/CSS files.",
+      "fixed_by": "inc/functions_inner.php, wpdp_add_new_datepicker_ajax(): the second patch adds `$proceed = true`. It sets `$proceed = false` when the nonce check fails and when current_user_can('manage_options') fails. All three branches (add new datepicker, get selected datepicker, form data update_option) now sit inside `if($proceed){...}`, so users without the capability can no longer reach update_option() or the other operations."
+    }
+  ]
+}

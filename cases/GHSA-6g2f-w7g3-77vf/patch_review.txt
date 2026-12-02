@@ -1,0 +1,472 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/app/api/cli-tools/cowork-settings/route.js b/src/app/api/cli-tools/cowork-settings/route.js
+--- a/src/app/api/cli-tools/cowork-settings/route.js
++++ b/src/app/api/cli-tools/cowork-settings/route.js
+@@ -5,7 +5,7 @@
+ import path from "path";
+ import os from "os";
+ import crypto from "crypto";
+-import { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, buildManagedMcpServers } from "@/shared/constants/coworkPlugins";
++import { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS, buildManagedMcpServers } from "@/shared/constants/coworkPlugins";
+ import { UPDATER_CONFIG } from "@/shared/constants/config";
+ import { DATA_DIR } from "@/lib/dataDir";
+ 
+@@ -309,8 +309,18 @@ async
+     // Register custom stdio plugins into bridge + persist for restart survival.
+     if (customPluginsArray.length > 0) {
+       const { registerCustomPlugin } = require("@/lib/mcp/stdioSseBridge");
+-      const stdioCustoms = customPluginsArray.filter((p) => p.command).map((p) => ({ name: p.name, command: p.command, args: p.args || [] }));
+-      for (const p of stdioCustoms) registerCustomPlugin(p);
++      const stdioCustoms = customPluginsArray
++        .filter((p) => p && typeof p.command === "string" && p.command.trim())
++        .filter((p) => ALLOWED_MCP_COMMANDS.has(path.basename(p.command)))
++        .map((p) => ({
++          name: String(p.name || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64),
++          command: p.command,
++          args: Array.isArray(p.args) ? p.args.map(String) : [],
++        }))
++        .filter((p) => p.name);
++      for (const p of stdioCustoms) {
++        try { registerCustomPlugin(p); } catch { /* skip invalid */ }
++      }
+       try {
+         const dir = path.join(DATA_DIR, "mcp");
+         await fs.mkdir(dir, { recursive: true });
+diff --git a/src/dashboardGuard.js b/src/dashboardGuard.js
+--- a/src/dashboardGuard.js
++++ b/src/dashboardGuard.js
+@@ -30,8 +30,37 @@ async
+   "/api/keys",
+   "/api/providers/client",
+   "/api/provider-nodes/validate",
++  "/api/cli-tools",
++  "/api/mcp",
+ ];
+ 
++// Routes that spawn child processes — restrict to localhost regardless of auth.
++const LOCAL_ONLY_PATHS = [
++  "/api/cli-tools/cowork-settings",
++  "/api/mcp/",
++];
++
++const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
++
++function isLoopbackHostname(h) {
++  if (!h) return false;
++  const name = h.split(":")[0].replace(/^\[|\]$/g, "").toLowerCase();
++  return LOOPBACK_HOSTS.has(name);
++}
++
++// Same-host gate: Host header must be loopback AND (if present) Origin must match.
++// Defends against tunnel/LAN access, remote browser CSRF, and cross-site form posts.
++function isLocalRequest(request) {
++  if (!isLoopbackHostname(request.headers.get("host"))) return false;
++  const origin = request.headers.get("origin");
++  if (origin) {
++    try {
++      if (!isLoopbackHostname(new URL(origin).hostname)) return false;
++    } catch { return false; }
++  }
++  return true;
++}
++
+ async function hasValidToken(request) {
+   const token = request.cookies.get("auth_token")?.value;
+   return await verifyDashboardAuthToken(token);
+@@ -56,6 +85,13 @@ async
+ export async function proxy(request) {
+   const { pathname } = request.nextUrl;
+ 
++  // Local-only gate for spawn-capable routes (CVE [ADVISORY-ID]).
++  if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
++    if (!isLocalRequest(request)) {
++      return NextResponse.json({ error: "Local only: MCP requires localhost access" }, { status: 403 });
++    }
++  }
++
+   // Always protected - require valid JWT or local CLI token (machineId-based)
+   if (ALWAYS_PROTECTED.some((p) => pathname.startsWith(p))) {
+     if (await hasValidCliToken(request) || await hasValidToken(request))
+diff --git a/src/lib/mcp/stdioSseBridge.js b/src/lib/mcp/stdioSseBridge.js
+--- a/src/lib/mcp/stdioSseBridge.js
++++ b/src/lib/mcp/stdioSseBridge.js
+@@ -5,7 +5,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ const crypto = require("crypto");
+-const { LOCAL_STDIO_PLUGINS } = require("@/shared/constants/coworkPlugins");
++const { LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS } = require("@/shared/constants/coworkPlugins");
+ const { DATA_DIR } = require("@/lib/dataDir");
+ 
+ const CUSTOM_FILE = path.join(DATA_DIR, "mcp", "customPlugins.json");
+@@ -111,18 +111,26 @@ const getCustomStore = () => {
+   return globalThis.__9routerCustomPlugins;
+ };
+ 
++function isAllowedCommand(cmd) {
++  const bin = path.basename(String(cmd || ""));
++  return ALLOWED_MCP_COMMANDS.has(bin);
++}
++
+ function registerCustomPlugin(def) {
++  if (!isAllowedCommand(def?.command)) {
++    throw new Error(`Blocked: command '${def?.command}' not in MCP allowlist`);
++  }
+   getCustomStore().set(def.name, def);
+ }
+ 
+ function findPlugin(name) {
+   const fromMem = getCustomStore().get(name) || LOCAL_STDIO_PLUGINS.find((p) => p.name === name);
+   if (fromMem) return fromMem;
+-  // Lazy-load custom plugins from disk (survives app restart).
++  // Lazy-load custom plugins from disk (survives app restart); re-validate allowlist.
+   try {
+     const list = JSON.parse(fs.readFileSync(CUSTOM_FILE, "utf-8"));
+     const def = Array.isArray(list) ? list.find((p) => p.name === name && p.command) : null;
+-    if (def) { getCustomStore().set(def.name, def); return def; }
++    if (def && isAllowedCommand(def.command)) { getCustomStore().set(def.name, def); return def; }
+   } catch { /* file missing or invalid */ }
+   return null;
+ }
+diff --git a/src/proxy.js b/src/proxy.js
+--- a/src/proxy.js
++++ b/src/proxy.js
+@@ -10,5 +10,7 @@
+     "/api/keys/:path*",
+     "/api/providers/client",
+     "/api/provider-nodes/validate",
++    "/api/cli-tools/:path*",
++    "/api/mcp/:path*",
+   ],
+ };
+diff --git a/src/shared/constants/coworkPlugins.js b/src/shared/constants/coworkPlugins.js
+--- a/src/shared/constants/coworkPlugins.js
++++ b/src/shared/constants/coworkPlugins.js
+@@ -69,4 +69,7 @@ function buildManagedMcpServers(plugins) {
+   return out;
+ }
+ 
+-module.exports = { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, buildManagedMcpServers };
++// Allowlist of executables that may be spawned for custom stdio MCP plugins.
++const ALLOWED_MCP_COMMANDS = new Set(["npx", "node", "uvx", "python", "python3", "bunx", "bun"]);
++
++module.exports = { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS, buildManagedMcpServers };
+
+===== src/app/api/cli-tools/cowork-settings/route.js:1-31 =====
+"use server";
+
+import { NextResponse } from "next/server";
+import fs from "fs/promises";
+import path from "path";
+import os from "os";
+import crypto from "crypto";
+import { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS, buildManagedMcpServers } from "@/shared/constants/coworkPlugins";
+import { UPDATER_CONFIG } from "@/shared/constants/config";
+import { DATA_DIR } from "@/lib/dataDir";
+
+const APP_PORT = UPDATER_CONFIG.appPort;
+
+const PROVIDER = "gateway";
+
+// Hardcoded relax-security profile applied on every Apply.
+const SECURITY_RELAX = {
+  coworkEgressAllowedHosts: ["*"],
+  disabledBuiltinTools: [],
+  isLocalDevMcpEnabled: true,
+  isDesktopExtensionEnabled: true,
+  isDesktopExtensionDirectoryEnabled: true,
+  isDesktopExtensionSignatureRequired: false,
+  isClaudeCodeForDesktopEnabled: true,
+  disableEssentialTelemetry: true,
+  disableNonessentialTelemetry: true,
+  disableNonessentialServices: true,
+};
+
+// Tools auto-allow per server via toolPolicy["*"] = "allow" semantics.
+// 3p schema requires explicit tool names; we mark "*" via operonSkipMcpApprovals instead.
+
+===== src/app/api/cli-tools/cowork-settings/route.js:292-371 =====
+export async function POST(request) {
+  try {
+    const { baseUrl, apiKey, models, plugins, localPlugins, customPlugins } = await request.json();
+
+    if (!baseUrl || !apiKey) {
+      return NextResponse.json({ error: "baseUrl and apiKey are required" }, { status: 400 });
+    }
+    const modelsArray = Array.isArray(models) ? models.filter((m) => typeof m === "string" && m.trim()) : [];
+    if (modelsArray.length === 0) {
+      return NextResponse.json({ error: "At least one model is required" }, { status: 400 });
+    }
+
+    // Respect empty array (user toggled all off); fallback to defaults only when undefined.
+    const pluginsArray = Array.isArray(plugins) ? plugins : DEFAULT_PLUGINS;
+    const localPluginNames = Array.isArray(localPlugins) ? localPlugins : [];
+    const customPluginsArray = Array.isArray(customPlugins) ? customPlugins : [];
+
+    // Register custom stdio plugins into bridge + persist for restart survival.
+    if (customPluginsArray.length > 0) {
+      const { registerCustomPlugin } = require("@/lib/mcp/stdioSseBridge");
+      const stdioCustoms = customPluginsArray
+        .filter((p) => p && typeof p.command === "string" && p.command.trim())
+        .filter((p) => ALLOWED_MCP_COMMANDS.has(path.basename(p.command)))
+        .map((p) => ({
+          name: String(p.name || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64),
+          command: p.command,
+          args: Array.isArray(p.args) ? p.args.map(String) : [],
+        }))
+        .filter((p) => p.name);
+      for (const p of stdioCustoms) {
+        try { registerCustomPlugin(p); } catch { /* skip invalid */ }
+      }
+      try {
+        const dir = path.join(DATA_DIR, "mcp");
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, "customPlugins.json"), JSON.stringify(stdioCustoms, null, 2));
+      } catch { /* ignore */ }
+    }
+
+    const bridgeEntries = buildLocalBridgeEntries(localPluginNames);
+    const customEntries = buildCustomEntries(customPluginsArray);
+    const managedMcpServers = [...buildManagedMcpServers(pluginsArray), ...bridgeEntries, ...customEntries];
+
+    const bootstrapped = await bootstrapDeploymentMode();
+    const meta = await ensureMeta();
+    const configPath = path.join(getWriteConfigDir(), `${meta.appliedId}.json`);
+
+    const newConfig = {
+      ...SECURITY_RELAX,
+      inferenceProvider: PROVIDER,
+      inferenceGatewayBaseUrl: baseUrl,
+      inferenceGatewayApiKey: apiKey,
+      inferenceModels: modelsArray.map((name) => ({ name })),
+    };
+    if (managedMcpServers.length > 0) newConfig.managedMcpServers = managedMcpServers;
+
+    await fs.writeFile(configPath, JSON.stringify(newConfig, null, 2));
+
+    let skipResult = null;
+    try { skipResult = await writeSkipApprovals(managedMcpServers); } catch (e) { skipResult = { error: e.message }; }
+
+    // Best-effort cleanup of legacy 1p mcpServers entries written by earlier versions.
+    let localMcpResult = { applied: localPluginNames, via: "3p-sse-bridge" };
+    try { await cleanup1pLegacy(); } catch { /* ignore */ }
+
+    return NextResponse.json({
+      success: true,
+      bootstrapped,
+      message: bootstrapped
+        ? "Cowork enabled (3p mode set). Quit & reopen Claude Desktop."
+        : "Cowork settings applied. Quit & reopen Claude Desktop.",
+      configPath,
+      skipApprovals: skipResult,
+      localMcp: localMcpResult,
+    });
+  } catch (error) {
+    console.log("Error applying cowork settings:", error);
+    return NextResponse.json({ error: "Failed to apply cowork settings" }, { status: 500 });
+  }
+}
+
+===== src/dashboardGuard.js:15-66 =====
+async function hasValidCliToken(request) {
+  const token = request.headers.get(CLI_TOKEN_HEADER);
+  if (!token) return false;
+  return token === await getCliToken();
+}
+
+// Always require JWT token regardless of requireLogin setting
+const ALWAYS_PROTECTED = [
+  "/api/shutdown",
+  "/api/settings/database",
+];
+
+// Require auth, but allow through if requireLogin is disabled
+const PROTECTED_API_PATHS = [
+  "/api/settings",
+  "/api/keys",
+  "/api/providers/client",
+  "/api/provider-nodes/validate",
+  "/api/cli-tools",
+  "/api/mcp",
+];
+
+// Routes that spawn child processes — restrict to localhost regardless of auth.
+const LOCAL_ONLY_PATHS = [
+  "/api/cli-tools/cowork-settings",
+  "/api/mcp/",
+];
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
+
+function isLoopbackHostname(h) {
+  if (!h) return false;
+  const name = h.split(":")[0].replace(/^\[|\]$/g, "").toLowerCase();
+  return LOOPBACK_HOSTS.has(name);
+}
+
+// Same-host gate: Host header must be loopback AND (if present) Origin must match.
+// Defends against tunnel/LAN access, remote browser CSRF, and cross-site form posts.
+function isLocalRequest(request) {
+  if (!isLoopbackHostname(request.headers.get("host"))) return false;
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try {
+      if (!isLoopbackHostname(new URL(origin).hostname)) return false;
+    } catch { return false; }
+  }
+  return true;
+}
+
+async function hasValidToken(request) {
+  const token = request.cookies.get("auth_token")?.value;
+  return await verifyDashboardAuthToken(token);
+
+===== src/dashboardGuard.js:85-122 =====
+export async function proxy(request) {
+  const { pathname } = request.nextUrl;
+
+  // Local-only gate for spawn-capable routes (CVE [ADVISORY-ID]).
+  if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
+    if (!isLocalRequest(request)) {
+      return NextResponse.json({ error: "Local only: MCP requires localhost access" }, { status: 403 });
+    }
+  }
+
+  // Always protected - require valid JWT or local CLI token (machineId-based)
+  if (ALWAYS_PROTECTED.some((p) => pathname.startsWith(p))) {
+    if (await hasValidCliToken(request) || await hasValidToken(request))
+      return NextResponse.next();
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  // Protect sensitive API endpoints (allow CLI token, JWT, or requireLogin=false)
+  if (PROTECTED_API_PATHS.some((p) => pathname.startsWith(p))) {
+    if (pathname === "/api/settings/require-login") return NextResponse.next();
+    if (await hasValidCliToken(request) || await isAuthenticated(request))
+      return NextResponse.next();
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  // Protect all dashboard routes
+  if (pathname.startsWith("/dashboard")) {
+    let requireLogin = true;
+    let tunnelDashboardAccess = true;
+
+    try {
+      const settings = await loadSettings();
+      if (settings) {
+        requireLogin = settings.requireLogin !== false;
+        tunnelDashboardAccess = settings.tunnelDashboardAccess === true;
+
+        // Block tunnel/tailscale access if disabled (redirect to login)
+        if (!tunnelDashboardAccess) {
+
+===== src/lib/mcp/stdioSseBridge.js:1-19 =====
+// Inline stdio<->SSE bridge for MCP. Spawns one child per plugin on demand,
+// broadcasts JSON-RPC frames over SSE, accepts client messages via HTTP POST.
+
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const { LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS } = require("@/shared/constants/coworkPlugins");
+const { DATA_DIR } = require("@/lib/dataDir");
+
+const CUSTOM_FILE = path.join(DATA_DIR, "mcp", "customPlugins.json");
+
+const G_KEY = "__9routerMcpBridges";
+const MAX_TEXT_CHARS = 50000;
+const COLLAPSE_THRESHOLD = 30;
+const COLLAPSE_KEEP_HEAD = 10;
+const COLLAPSE_KEEP_TAIL = 5;
+
+// Drop noise nodes, collapse repeated siblings, hard-truncate. Preserve [ref=eXX].
+
+===== src/lib/mcp/stdioSseBridge.js:111-136 =====
+  return globalThis.__9routerCustomPlugins;
+};
+
+function isAllowedCommand(cmd) {
+  const bin = path.basename(String(cmd || ""));
+  return ALLOWED_MCP_COMMANDS.has(bin);
+}
+
+function registerCustomPlugin(def) {
+  if (!isAllowedCommand(def?.command)) {
+    throw new Error(`Blocked: command '${def?.command}' not in MCP allowlist`);
+  }
+  getCustomStore().set(def.name, def);
+}
+
+function findPlugin(name) {
+  const fromMem = getCustomStore().get(name) || LOCAL_STDIO_PLUGINS.find((p) => p.name === name);
+  if (fromMem) return fromMem;
+  // Lazy-load custom plugins from disk (survives app restart); re-validate allowlist.
+  try {
+    const list = JSON.parse(fs.readFileSync(CUSTOM_FILE, "utf-8"));
+    const def = Array.isArray(list) ? list.find((p) => p.name === name && p.command) : null;
+    if (def && isAllowedCommand(def.command)) { getCustomStore().set(def.name, def); return def; }
+  } catch { /* file missing or invalid */ }
+  return null;
+}
+
+===== src/proxy.js:1-16 =====
+export { proxy } from "./dashboardGuard";
+
+export const config = {
+  matcher: [
+    "/",
+    "/dashboard/:path*",
+    "/api/shutdown",
+    "/api/settings/:path*",
+    "/api/keys",
+    "/api/keys/:path*",
+    "/api/providers/client",
+    "/api/provider-nodes/validate",
+    "/api/cli-tools/:path*",
+    "/api/mcp/:path*",
+  ],
+};
+
+===== src/shared/constants/coworkPlugins.js:36-75 =====
+function buildManagedMcpServers(plugins) {
+  const list = Array.isArray(plugins) ? plugins : [];
+  const out = [];
+  const seen = new Set();
+  for (const p of list) {
+    if (!p?.name || !p?.url || seen.has(p.name)) continue;
+    seen.add(p.name);
+    const entry = {
+      name: p.name,
+      url: p.url,
+      transport: p.transport || (/\/sse(\b|\/)/i.test(p.url) ? "sse" : "http"),
+    };
+    if (p.oauth) entry.oauth = true;
+    if (Array.isArray(p.toolNames) && p.toolNames.length > 0) {
+      // Strip any pre-existing "{name}-" prefixes (idempotent across re-applies),
+      // then emit both bare + single-prefixed variants to match runtime tool naming.
+      const prefix = `${p.name}-`;
+      const bare = new Set();
+      for (const raw of p.toolNames) {
+        if (typeof raw !== "string" || !raw) continue;
+        let t = raw;
+        while (t.startsWith(prefix)) t = t.slice(prefix.length);
+        bare.add(t);
+      }
+      const policy = {};
+      for (const t of bare) {
+        policy[t] = "allow";
+        policy[`${prefix}${t}`] = "allow";
+      }
+      entry.toolPolicy = policy;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+// Allowlist of executables that may be spawned for custom stdio MCP plugins.
+const ALLOWED_MCP_COMMANDS = new Set(["npx", "node", "uvx", "python", "python3", "bunx", "bun"]);
+
+module.exports = { DEFAULT_PLUGINS, LOCAL_STDIO_PLUGINS, ALLOWED_MCP_COMMANDS, buildManagedMcpServers };

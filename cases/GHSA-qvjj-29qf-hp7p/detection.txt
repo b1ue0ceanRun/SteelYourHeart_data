@@ -1,0 +1,939 @@
+Determine whether the following code contains an exploitable sandbox escape vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+===== lib/bridge.js:158-176 =====
+const thisThrowOnKeyAccessHandler = thisObjectFreeze({
+	__proto__: null,
+	get(target, key, receiver) {
+		if (key === 'isProxy') return true;
+		if (typeof key === 'symbol') {
+			key = thisReflectApply(thisSymbolToString, key, []);
+		}
+		throw new VMError(`Unexpected access to key '${key}'`);
+	}
+});
+
+const emptyFrozenObject = thisObjectFreeze({
+	__proto__: null
+});
+
+const thisThrowOnKeyAccess = new ThisProxy(emptyFrozenObject, thisThrowOnKeyAccessHandler);
+
+function SafeBase() {}
+
+
+===== lib/bridge.js:414-457 =====
+		}
+
+		get(target, key, receiver) {
+			if (key === 'isProxy') return true;
+			// Note: target@this(unsafe) key@prim receiver@this(unsafe) throws@this(unsafe)
+			const object = this.getObject(); // @other(unsafe)
+			switch (key) {
+				case 'constructor': {
+					const desc = otherSafeGetOwnPropertyDescriptor(object, key);
+					if (desc) {
+						if (desc.value && desc.value.name === 'Function') return {};
+						return thisDefaultGet(this, object, key, desc);
+					}
+					const proto = thisReflectGetPrototypeOf(target);
+					return proto === null ? undefined : proto.constructor;
+				}
+				case '__proto__': {
+					const desc = otherSafeGetOwnPropertyDescriptor(object, key);
+					if (desc) return thisDefaultGet(this, object, key, desc);
+					return thisReflectGetPrototypeOf(target);
+				}
+				case thisSymbolToStringTag:
+					if (!thisOtherHasOwnProperty(object, thisSymbolToStringTag)) {
+						const proto = thisReflectGetPrototypeOf(target);
+						const name = thisReflectApply(thisMapGet, protoName, [proto]);
+						if (name) return name;
+					}
+					break;
+				case 'arguments':
+				case 'caller':
+				case 'callee':
+					if (typeof object === 'function' && thisOtherHasOwnProperty(object, key)) {
+						throw thisThrowCallerCalleeArgumentsAccess(key);
+					}
+					break;
+			}
+			let ret; // @other(unsafe)
+			try {
+				ret = otherReflectGet(object, key);
+			} catch (e) { // @other(unsafe)
+				throw thisFromOtherForThrow(e);
+			}
+			return this.fromOtherWithContext(ret);
+		}
+
+===== lib/bridge.js:787-800 =====
+		}
+
+		get(target, key, receiver) {
+			if (key === 'isProxy') return true;
+			// Note: target@this(unsafe) key@prim receiver@this(unsafe) throws@this(unsafe)
+			const object = this.getObject(); // @other(unsafe)
+			const mock = this.mock;
+			if (thisReflectApply(thisObjectHasOwnProperty, mock, key) && !thisOtherHasOwnProperty(object, key)) {
+				return mock[key];
+			}
+			return super.get(target, key, receiver);
+		}
+
+	}
+
+===== lib/bridge.js:807-830 =====
+	function thisProxyOther(factory, other, proto) {
+		const target = thisCreateTargetObject(other, proto);
+		const handler = factory(other);
+		const proxy = new ThisProxy(target, handler);
+		try {
+			otherReflectApply(otherWeakMapSet, mappingThisToOther, [proxy, other]);
+			registerProxy(proxy, handler);
+		} catch (e) {
+			throw new VMError('Unexpected error');
+		}
+		if (!isHost) {
+			thisReflectApply(thisWeakMapSet, mappingOtherToThis, [other, proxy]);
+			return proxy;
+		}
+		const proxy2 = new ThisProxy(proxy, emptyFrozenObject);
+		try {
+			otherReflectApply(otherWeakMapSet, mappingThisToOther, [proxy2, other]);
+			registerProxy(proxy2, handler);
+		} catch (e) {
+			throw new VMError('Unexpected error');
+		}
+		thisReflectApply(thisWeakMapSet, mappingOtherToThis, [other, proxy2]);
+		return proxy2;
+	}
+
+===== lib/setup-sandbox.js:1-78 =====
+/* global host, bridge, data, context */
+
+'use strict';
+
+const {
+	Object: localObject,
+	Array: localArray,
+	Error: LocalError,
+	Reflect: localReflect,
+	Proxy: LocalProxy,
+	WeakMap: LocalWeakMap,
+	Function: localFunction,
+	eval: localEval
+} = global;
+
+const {
+	freeze: localObjectFreeze
+} = localObject;
+
+const {
+	getPrototypeOf: localReflectGetPrototypeOf,
+	apply,
+	construct: localReflectConstruct,
+	deleteProperty: localReflectDeleteProperty,
+	has: localReflectHas,
+	defineProperty: localReflectDefineProperty,
+	setPrototypeOf: localReflectSetPrototypeOf,
+	getOwnPropertyDescriptor: localReflectGetOwnPropertyDescriptor
+} = localReflect;
+
+const speciesSymbol = Symbol.species;
+const globalPromise = global.Promise;
+class localPromise extends globalPromise {}
+
+const resetPromiseSpecies = (p) => {
+	if (p instanceof globalPromise && ![globalPromise, localPromise].includes(p.constructor[speciesSymbol])) {
+		Object.defineProperty(p.constructor, speciesSymbol, { value: localPromise });
+	}
+};
+
+const globalPromiseThen = globalPromise.prototype.then;
+globalPromise.prototype.then = function then(onFulfilled, onRejected) {
+	resetPromiseSpecies(this);
+	return globalPromiseThen.call(this, onFulfilled, onRejected);
+};
+
+const localReflectApply = (target, thisArg, args) => {
+	resetPromiseSpecies(thisArg);
+	return apply(target, thisArg, args);
+};
+
+const {
+	isArray: localArrayIsArray
+} = localArray;
+
+const {
+	ensureThis,
+	ReadOnlyHandler,
+	from,
+	fromWithFactory,
+	readonlyFactory,
+	connect,
+	addProtoMapping,
+	VMError,
+	ReadOnlyMockHandler
+} = bridge;
+
+const {
+	allowAsync,
+	GeneratorFunction,
+	AsyncFunction,
+	AsyncGeneratorFunction
+} = data;
+
+const {
+	get: localWeakMapGet,
+	set: localWeakMapSet
+} = LocalWeakMap.prototype;
+
+===== lib/setup-sandbox.js:80-106 =====
+function localUnexpected() {
+	return new VMError('Should not happen');
+}
+
+// global is originally prototype of host.Object so it can be used to climb up from the sandbox.
+if (!localReflectSetPrototypeOf(context, localObject.prototype)) throw localUnexpected();
+
+Object.defineProperties(global, {
+	global: {value: global, writable: true, configurable: true, enumerable: true},
+	globalThis: {value: global, writable: true, configurable: true},
+	GLOBAL: {value: global, writable: true, configurable: true},
+	root: {value: global, writable: true, configurable: true},
+	Error: {value: LocalError},
+	Promise: {value: localPromise},
+	Proxy: {value: undefined}
+});
+
+if (!localReflectDefineProperty(global, 'VMError', {
+	__proto__: null,
+	value: VMError,
+	writable: true,
+	enumerable: false,
+	configurable: true
+})) throw localUnexpected();
+
+// Fixes buffer unsafe allocation
+/* eslint-disable no-use-before-define */
+
+===== lib/setup-sandbox.js:484-492 =====
+const proxyHandlerHandler = Object.freeze({
+	__proto__: null,
+	get(target, name, receiver) {
+		if (name === 'isProxy') return true;
+		const value = target.handler[name];
+		if (typeof value !== 'function') return value;
+		return new LocalProxy(value, makeSafeArgs);
+	}
+});
+
+===== lib/setup-sandbox.js:523-567 =====
+if (localPromise) {
+
+	const PromisePrototype = localPromise.prototype;
+
+	if (!allowAsync) {
+
+		overrideWithProxy(PromisePrototype, 'then', PromisePrototype.then, AsyncErrorHandler);
+		// This seems not to work, and will produce
+		// UnhandledPromiseRejectionWarning: TypeError: Method Promise.prototype.then called on incompatible receiver [object Object].
+		// This is likely caused since the host.Promise.prototype.then cannot use the VM Proxy object.
+		// Contextify.connect(host.Promise.prototype.then, Promise.prototype.then);
+
+	} else {
+
+		overrideWithProxy(PromisePrototype, 'then', PromisePrototype.then, {
+			__proto__: null,
+			apply(target, thiz, args) {
+				if (args.length > 1) {
+					const onRejected = args[1];
+					if (typeof onRejected === 'function') {
+						args[1] = function wrapper(error) {
+							error = ensureThis(error);
+							return localReflectApply(onRejected, this, [error]);
+						};
+					}
+				}
+				return localReflectApply(target, thiz, args);
+			}
+		});
+
+	}
+
+	Object.freeze(localPromise);
+	Object.freeze(PromisePrototype);
+}
+
+localObject.defineProperty(localObject, 'setPrototypeOf', {
+	value: () => {
+		throw new VMError('Operation not allowed on contextified object.');
+	}
+});
+
+function readonly(other, mock) {
+	// Note: other@other(unsafe) mock@other(unsafe) returns@this(unsafe) throws@this(unsafe)
+	if (!mock) return fromWithFactory(readonlyFactory, other);
+
+===== lib/vm.js:145-150 =====
+const bridgeScript = compileScript(`${__dirname}/bridge.js`,
+	`(function(global) {"use strict"; const exports = {};${fs.readFileSync(`${__dirname}/bridge.js`, 'utf8')}\nreturn exports;})`);
+const setupSandboxScript = compileScript(`${__dirname}/setup-sandbox.js`,
+	`(function(global, host, bridge, data, context) { ${fs.readFileSync(`${__dirname}/setup-sandbox.js`, 'utf8')}\n})`);
+const getGlobalScript = compileScript('get_global.js', 'this');
+
+
+===== lib/vm.js:247-293 =====
+		const _context = createContext(undefined, {
+			__proto__: null,
+			codeGeneration: {
+				__proto__: null,
+				strings: allowEval,
+				wasm: allowWasm
+			}
+		});
+
+		const sandboxGlobal = getGlobalScript.runInContext(_context, DEFAULT_RUN_OPTIONS);
+
+		// Initialize the sandbox bridge
+		const {
+			createBridge: sandboxCreateBridge
+		} = bridgeScript.runInContext(_context, DEFAULT_RUN_OPTIONS)(sandboxGlobal);
+
+		// Initialize the bridge
+		const bridge = createBridge(sandboxCreateBridge, () => {});
+
+		const data = {
+			__proto__: null,
+			allowAsync
+		};
+
+		if (getGeneratorFunctionScript) {
+			data.GeneratorFunction = getGeneratorFunctionScript.runInContext(_context, DEFAULT_RUN_OPTIONS);
+		}
+		if (getAsyncFunctionScript) {
+			data.AsyncFunction = getAsyncFunctionScript.runInContext(_context, DEFAULT_RUN_OPTIONS);
+		}
+		if (getAsyncGeneratorFunctionScript) {
+			data.AsyncGeneratorFunction = getAsyncGeneratorFunctionScript.runInContext(_context, DEFAULT_RUN_OPTIONS);
+		}
+
+		// Create the bridge between the host and the sandbox.
+		const internal = setupSandboxScript.runInContext(_context, DEFAULT_RUN_OPTIONS)(sandboxGlobal, HOST, bridge.other, data, _context);
+
+		const runScript = (script) => {
+			// This closure is intentional to hide _context and bridge since the allow to access the sandbox directly which is unsafe.
+			let ret;
+			try {
+				ret = script.runInContext(_context, DEFAULT_RUN_OPTIONS);
+			} catch (e) {
+				throw bridge.from(e);
+			}
+			return bridge.from(ret);
+		};
+
+===== lib/vm.js:480-513 =====
+	run(code, options) {
+		let script;
+		let filename;
+
+		if (typeof options === 'object') {
+			filename = options.filename;
+		} else {
+			filename = options;
+		}
+
+		if (code instanceof VMScript) {
+			script = code._compileVM();
+			checkAsync(this._allowAsync || !code._hasAsync);
+		} else {
+			const useFileName = filename || 'vm.js';
+			let scriptCode = this._compiler(code, useFileName);
+			const ret = transformer(null, scriptCode, false, false, useFileName);
+			scriptCode = ret.code;
+			checkAsync(this._allowAsync || !ret.hasAsync);
+			// Compile the script here so that we don't need to create a instance of VMScript.
+			script = new Script(scriptCode, {
+				__proto__: null,
+				filename: useFileName,
+				displayErrors: false
+			});
+		}
+
+		if (!this.timeout) {
+			return this._runScript(script);
+		}
+
+		return doWithTimeout(() => {
+			return this._runScript(script);
+		}, this.timeout);
+
+===== test/vm.js:36-48 =====
+			if (o && (typeof o === 'object' || typeof o === 'function') && !visited.has(o)) {
+				visited.set(o, path);
+				toVisit.push(o);
+			}
+		}
+		addObj(obj, 'obj');
+		function addProp(o, name, path) {
+			const prop = Object.getOwnPropertyDescriptor(o, name);
+			if (typeof name === 'symbol') name = '!' + name.toString();
+			addObj(prop.get, `${path}>${name}`);
+			addObj(prop.set, `${path}<${name}`);
+			addObj(prop.value, `${path}.${name}`);
+		}
+
+===== test/vm.js:557-704 =====
+		assert.doesNotThrow(() => vm2.run(`
+			function exploit(o) {
+				throw new Error('Shouldnt be there.');
+			}
+
+			Reflect.construct = exploit;
+			Buffer.from([0]);
+		`), '#3');
+
+		assert.doesNotThrow(() => vm2.run(`
+			global.Proxy = function() {
+				throw new Error('Shouldnt be there.');
+			}
+		`), '#4');
+
+		assert.doesNotThrow(() => vm2.run(`
+			global.String = function(text) {
+				throw new Error('Shouldnt be there.');
+			};(function(text) {})
+		`)('asdf'), '#5');
+
+		assert.doesNotThrow(() => vm2.run(`
+			global.String = function(text) {
+				throw new Error('Shouldnt be there.');
+			};(function(text) {})
+		`)(new String('asdf')), '#6');
+
+		assert.doesNotThrow(() => vm2.run(`
+			global.Buffer = function(value) {
+				throw new Error('Shouldnt be there.');
+			};(function(value) {})
+		`)(Buffer.alloc(1)), '#7');
+	});
+
+	it('various attacks #2', () => {
+		const vm2 = new VM({
+			sandbox: {
+				boom: () => {},
+				error: new Error('test')
+			}
+		});
+
+		assert.doesNotThrow(() => vm2.run(`
+			Object.assign = function (o) {
+				throw new Error('Shouldnt be there.');
+			};
+			Buffer.from([0]);
+		`), '#1');
+
+		assert.doesNotThrow(() => vm2.run(`
+			try {
+				Buffer.alloc(0);
+			} catch (e) {
+				if (e.constructor.constructor !== Function) throw new Error('Shouldnt be there.');
+			}
+		`), '#2');
+
+		assert.doesNotThrow(() => vm2.run(`
+			let o;
+			Array.prototype.map = function(callback) {
+				o = callback(boom);
+				return [];
+			};
+			boom(boom);
+			if (o && o.constructor !== Function) throw new Error('Shouldnt be there.');
+		`), '#3');
+
+		assert.throws(() => vm2.run(`
+			let method = () => {};
+			let proxy = new Proxy(method, {
+				apply: (target, context, args) => {
+					if (target.constructor.constructor !== Function) throw new Error('Shouldnt be there.');
+					if (args.constructor.constructor !== Function) throw new Error('Shouldnt be there.');
+				}
+			});
+			proxy
+		`)('asdf'), /Proxy is not a constructor/, '#4');
+
+		assert.throws(() => vm2.run(`
+			let proxy2 = new Proxy(function() {}, {
+				apply: (target, context, args) => {
+					if (args.constructor.constructor !== Function) throw new Error('Shouldnt be there.');
+				}
+			});
+			proxy2
+		`)('asdf'), /Proxy is not a constructor/, '#5');
+
+		assert.strictEqual(vm2.run(`
+			global.DEBUG = true;
+			boom.vmProxyTarget
+		`), undefined, '#6');
+
+		assert.throws(() => vm2.run(`
+			global.constructor.constructor('return this')().constructor.constructor('return process')()
+		`), /process is not defined/, '#7');
+
+		assert.throws(() => vm2.run(`
+			global.__proto__.constructor.constructor('return this')().constructor.constructor('return process')()
+		`), /process is not defined/, '#8');
+
+		assert.doesNotThrow(() => vm2.run(`
+			if (!(Object.keys(boom) instanceof Array)) throw new Error('Shouldnt be there.');
+			if (!(Reflect.ownKeys(boom) instanceof Array)) throw new Error('Shouldnt be there.');
+		`));
+
+		assert.throws(() => vm2.run(`
+			const proxiedErr = new Proxy({}, {
+				getPrototypeOf(target) {
+					(function stack() {
+						new Error().stack;
+						stack();
+					})();
+				}
+			});
+			try {
+				throw proxiedErr;
+			} catch ({constructor: c}) {
+				c.constructor('return process')();
+			}
+		`), /Proxy is not a constructor/, '#9');
+	});
+
+	it('internal state attack', () => {
+		const vm2 = new VM();
+		assert.throws(() => vm2.run(`${INTERNAL_STATE_NAME}="async";`), /Use of internal vm2 state variable/);
+		assert.throws(() => vm2.run(`const ${INTERNAL_STATE_NAME} = "async";`), /Use of internal vm2 state variable/);
+		assert.throws(() => vm2.run(`var ${INTERNAL_STATE_NAME} = "async";`), /Use of internal vm2 state variable/);
+		assert.throws(() => vm2.run(`let ${INTERNAL_STATE_NAME} = "async";`), /Use of internal vm2 state variable/);
+		assert.throws(() => vm2.run(`class ${INTERNAL_STATE_NAME} {}; // async`), /Use of internal vm2 state variable/);
+		assert.throws(() => vm2.run(`function ${INTERNAL_STATE_NAME} () {}; // async`), /Use of internal vm2 state variable/);
+	});
+
+	it('buffer attack', () => {
+		const vm2 = new VM();
+
+		assert.strictEqual(vm2.run(`
+			Buffer.alloc(100).toString('hex');
+		`), '00'.repeat(100), '#1');
+
+		assert.strictEqual(vm2.run(`
+			Buffer.allocUnsafe(100).constructor.constructor === Function;
+		`), true, '#2');
+
+		assert.strictEqual(vm2.run(`
+			Buffer.allocUnsafe(100).toString('hex');
+		`), '00'.repeat(100), '#3');
+
+		assert.strictEqual(vm2.run(`
+
+===== test/vm.js:716-786 =====
+		assert.strictEqual(vm2.run(`
+			class MyBuffer2 extends Buffer {}; new MyBuffer2(100).toString('hex');
+		`), '00'.repeat(100), '#7');
+
+	});
+
+	it('instanceof attack', () => {
+		// https://github.com/patriksimek/vm2/issues/174
+
+		const vm2 = new VM({
+			sandbox: {
+				func: cb => cb()
+			}
+		});
+
+		assert.throws(() => vm2.run(`
+			func(() => {
+				throw new Proxy({}, {
+					getPrototypeOf: () => {
+						throw x => x.constructor.constructor("return process;")();
+					}
+				})
+			});
+		`), /Proxy is not a constructor/);
+	});
+
+	it('__defineGetter__ / __defineSetter__ attack', () => {
+		// https://github.com/patriksimek/vm2/issues/176
+
+		const vm2 = new VM();
+
+		assert.strictEqual(vm2.run(`
+			Buffer.prototype.__defineGetter__ === {}.__defineGetter__;
+		`), true, '#1');
+
+		if (NODE_VERSION > 6) {
+			assert.throws(() => vm2.run(`
+				Buffer.prototype.__defineGetter__("toString", () => {});
+			`), /'defineProperty' on proxy: trap returned falsish for property 'toString'/, '#2');
+		} else {
+			assert.strictEqual(vm2.run(`
+				Buffer.prototype.__defineGetter__("xxx", () => 4);
+				Buffer.prototype.xxx;
+			`), undefined, '#2');
+		}
+
+		assert.strictEqual(vm2.run(`
+			global.__defineGetter__("test", () => 123); global.test;
+		`), 123, '#3');
+	});
+
+	it('__lookupGetter__ / __lookupSetter__ attack', () => {
+		// https://github.com/patriksimek/vm2/issues/184
+
+		const vm2 = new VM();
+
+		assert.strictEqual(vm2.run(`
+			Buffer.from.__lookupGetter__("__proto__") === Object.prototype.__lookupGetter__.call(Buffer.from, "__proto__");
+		`), true, '#1');
+	});
+
+	it('contextifying a contextified value attack', () => {
+		// https://github.com/patriksimek/vm2/issues/175
+		// https://github.com/patriksimek/vm2/issues/177
+		// https://github.com/patriksimek/vm2/issues/186
+
+		let vm2 = new VM();
+
+		// The Buffer.from("") is only used to get instance of object contextified from the host
+		assert.doesNotThrow(() => vm2.run(`
+			Object.defineProperty(Buffer.from(""), "x", {
+
+===== test/vm.js:805-836 =====
+		assert.throws(() => vm2.run(`
+			call(ctor(new Proxy(class A {}, {
+				construct(){
+					return () => x => x.constructor("return process")();
+				}
+			})))(()=>{}).mainModule.require("child_process").execSync("id").toString()
+		`), /Proxy is not a constructor/, '#2');
+
+		vm2 = new VM();
+
+		assert.throws(() => vm2.run(`
+			Object.defineProperty(Buffer.from(""), "", {
+				value: new Proxy({}, {
+					getPrototypeOf(target) {
+						if(this.t) {
+							throw Buffer.from;
+						}
+
+						this.t=true;
+						return Object.getPrototypeOf(target);
+					}
+				})
+			});
+		`), /Proxy is not a constructor/, '#4');
+
+		vm2 = new VM();
+
+		assert.throws(() => vm2.run(`
+			Function.prototype.__proto__ = null;
+			var process;
+			try {
+				Buffer.from(new Proxy({}, {
+
+===== test/vm.js:947-1061 =====
+		assert.throws(() => vm2.run(`
+			call({a:ctor(new Proxy(class A{},{
+				construct(){
+					return function(){
+						return Object.getPrototypeOf(this).constructor.constructor("return process")();
+					}
+				}
+			}))}).mainModule.require("child_process").execSync("id").toString()
+		`), /Proxy is not a constructor/, '#1');
+	});
+
+	it('throw while accessing propertyDescriptor properties', () => {
+		// https://github.com/patriksimek/vm2/issues/178#issuecomment-450904979
+
+		const vm2 = new VM();
+
+		assert.strictEqual(vm2.run(`(function(){
+			var process;
+			Object.defineProperty(Object.prototype, "set", {get(){
+				delete Object.prototype.set;
+				Object.defineProperty(Object.prototype, "get", {get(){
+					delete Object.prototype.get;
+					throw new Proxy(Object.create(null),{
+						set(t,k,v){
+							process = v.constructor("return process")();
+							return true;
+						}
+					});
+				},configurable:true});
+				return ()=>{};
+			},configurable:true});
+			try{
+				Object.defineProperty(Buffer.from(""),"",{});
+			}catch(e){
+				e.x = Buffer.from;
+			}
+			return process;})()
+		`), undefined, '#1');
+	});
+
+	it('Symbol.hasInstance attack', () => {
+		// https://github.com/patriksimek/vm2/issues/178#issuecomment-450978210
+
+		let vm2 = new VM();
+
+		assert.throws(() => vm2.run(`
+			Object.__defineGetter__(Symbol.hasInstance,()=>()=>true);
+			Buffer.from.constructor("return process")().mainModule.require("child_process").execSync("id").toString()
+		`), /process is not defined/, '#1');
+
+		vm2 = new VM();
+
+		assert.throws(() => vm2.run(`
+			Object[Symbol.hasInstance].call = ()=>true;
+			Buffer.from.constructor("return process")().mainModule.require("child_process").execSync("whoami").toString()
+		`), /process is not defined/, '#2');
+	});
+
+	it('Proxy::getOwnPropertyDescriptor attack', () => {
+		// https://github.com/patriksimek/vm2/issues/178#issuecomment-450978210
+
+		const vm2 = new VM();
+
+		assert.throws(() => vm2.run(`
+			(function(){
+				Buffer.from(new Proxy({}, {
+					getOwnPropertyDescriptor(){
+						throw f=>f.constructor("return process")();
+					}
+				}));
+			})()
+		`), /Proxy is not a constructor/);
+	});
+
+	if (NODE_VERSION >= 10) {
+		it('Dynamic import attack', () => {
+
+			const vm2 = new VM();
+
+			assert.throws(()=>vm2.run(`
+				const process = import('oops!').constructor.constructor('return process')();
+			`), /VMError: Dynamic Import not supported/);
+		});
+	}
+
+	it('Error.prepareStackTrace attack', () => {
+		const vm2 = new VM();
+		const sst = vm2.run('Error.prepareStackTrace = (e,sst)=>sst;const sst = new Error().stack;Error.prepareStackTrace = undefined;sst');
+		assert.strictEqual(vm2.run('sst=>Object.getPrototypeOf(sst)')(sst), vm2.run('Array.prototype'));
+		assert.throws(()=>vm2.run('sst=>sst[0].getThis().constructor.constructor')(sst), /TypeError: Cannot read propert.*constructor/);
+		assert.throws(()=>vm2.run(`
+			const { set } = WeakMap.prototype;
+			WeakMap.prototype.set = function(v) {
+				return set.call(this, v, v);
+			};
+			Error.prepareStackTrace =
+			Error.prepareStackTrace =
+			(_, c) => c.map(c => c.getThis()).find(a => a);
+			const { stack } = new Error();
+			Error.prepareStackTrace = undefined;
+			stack.process
+		`));
+		assert.throws(()=>vm2.run(`(()=>{
+			const OldError = Error;
+			global.Error = {prepareStackTrace: (_, c) => c.map(c => c.getThis()).find(a => a && a.process)};
+			const { stack } = new OldError();
+			global.Error = OldError;
+			return stack.process.mainModule;
+		})()`));
+	});
+
+	it('Node internal prepareStackTrace attack', () => {
+		const vm2 = new VM();
+
+		assert.throws(()=>vm2.run(`
+
+===== test/vm.js:1109-1286 =====
+		assert.throws(()=>vm2.run(`
+			aVM2_INTERNAL_TMPNAME = {};
+			function stack() {
+				new Error().stack;
+				stack();
+			}
+			try {
+				stack();
+			} catch (a$tmpname) {
+				a$tmpname.constructor.constructor('return process')();
+			}
+		`), /process is not defined/);
+	});
+
+	it('allow regular async functions', async () => {
+		const vm2 = new VM();
+		const promise = vm2.run(`(async () => 42)()`);
+		assert.strictEqual(await promise, 42);
+	});
+
+	it('allow regular promises', async () => {
+		const vm2 = new VM();
+		const promise = vm2.run(`new Promise((resolve) => resolve(42))`);
+		assert.strictEqual(await promise, 42);
+	});
+
+	it('[Symbol.species] attack', async () => {
+		const vm2 = new VM();
+		const promise = vm2.run(`
+		async function fn() {
+			throw new Error('random error');
+		}
+		const promise = fn();
+		promise.constructor = {
+			[Symbol.species]: class WrappedPromise {
+				constructor(executor) {
+					executor(() => 43, () => 44);
+				}
+			}
+		};
+		promise.then();
+		`);
+		assert.rejects(() => promise, /random error/);
+	});
+
+	it('constructor arbitrary code attack', async () => {
+		const vm2 = new VM();
+		assert.throws(()=>vm2.run(`
+		const g = ({}).__lookupGetter__;
+		const a = Buffer.apply;
+		const p = a.apply(g, [Buffer, ['__proto__']]);
+		p.call(a).constructor('return process')();
+		`), /constructor is not a function/);
+	});
+
+	after(() => {
+		vm = null;
+	});
+});
+
+describe('precompiled scripts', () => {
+	it('VM', () => {
+		const vm = new VM();
+		const script = new VMScript('global.i=global.i||0;global.i++');
+		const val1 = vm.run(script);
+		const val2 = vm.run(script);
+		const failScript = new VMScript('(');
+		assert.ok('number' === typeof val1 && 'number' === typeof val2);
+		assert.ok( val1 === 0 && val2 === 1);
+		assert.throws(() => failScript.compile(), /SyntaxError/);
+		assert.ok(Object.keys(failScript).includes('code'));
+		assert.ok(Object.keys(failScript).includes('filename'));
+		assert.ok(Object.keys(failScript).includes('compiler'));
+		assert.ok(!Object.keys(failScript).includes('_code'));
+	});
+});
+
+describe('freeze, protect', () => {
+	it('without freeze', () => {
+		const x = {
+			a: () => 'a',
+			b: () => 'b',
+			c: {
+				d: () => 'd'
+			}
+		};
+
+		const vm = new VM({
+			sandbox: {x}
+		});
+		vm.run('x.a = () => { return `-` }; x.c.d = () => { return `---` }; (y) => { y.b = () => { return `--` } }')(x);
+
+		assert.strictEqual(x.a(), '-');
+		assert.strictEqual(x.b(), '--');
+		assert.strictEqual(x.c.d(), '---');
+	});
+
+	it('with freeze', () => {
+		const x = {
+			a: () => 'a',
+			b: () => 'b',
+			c: {
+				d: () => 'd'
+			}
+		};
+
+		const vm = new VM();
+		vm.freeze(x, 'x');
+
+		assert.throws(() => {
+			vm.run('"use strict"; x.a = () => { return `-` };');
+		}, /'set' on proxy: trap returned falsish for property 'a'/);
+
+		assert.throws(() => {
+			vm.run('"use strict"; (y) => { y.b = () => { return `--` } }')(x);
+		}, /'set' on proxy: trap returned falsish for property 'b'/);
+
+		assert.throws(() => {
+			vm.run('"use strict"; x.c.d = () => { return `---` };');
+		}, /'set' on proxy: trap returned falsish for property 'd'/);
+
+		vm.run('x.a = () => { return `-` };');
+		assert.strictEqual(x.a(), 'a');
+
+		vm.run('(y) => { y.b = () => { return `--` } }')(x);
+		assert.strictEqual(x.b(), 'b');
+
+		vm.run('x.c.d = () => { return `---` };');
+		assert.strictEqual(x.c.d(), 'd');
+
+		// Extension of frozen objects should be writeable.
+		assert.strictEqual(vm.run('y = Object.create(x); y.f = 1; y.f'), 1);
+	});
+
+	it('without protect', () => {
+		const vm = new VM(); const obj = {};
+		vm.run('(i) => { i.text = "test" }')(obj);
+		vm.run('(i) => { i.func = () => {} }')(obj);
+		vm.run('(i) => { delete i.func }')(obj);
+	});
+
+	it('with protect', () => {
+		const vm = new VM(); const obj = {
+			date: new Date(),
+			array: [{}, {}]
+		};
+
+		vm.protect(obj);
+
+		vm.run('(i) => { i.func = () => {} }')(obj);
+		assert.strictEqual(typeof obj.func, 'undefined');
+
+		assert.throws(() => {
+			vm.run('"use strict"; (i) => { i.func = () => {} }')(obj);
+		});
+
+		vm.run('(i) => { i.array.func = () => {} }')(obj);
+		assert.strictEqual(typeof obj.array.func, 'undefined');
+
+		assert.throws(() => {
+			vm.run('"use strict"; (i) => { i.array.func = () => {} }')(obj);
+		});
+
+		vm.run('(i) => { i.array[0].func = () => {} }')(obj);
+		assert.strictEqual(typeof obj.array[0].func, 'undefined');
+
+		assert.throws(() => {
+			vm.run('"use strict"; (i) => { i.array[0].func = () => {} }')(obj);
+		});
+
+		assert.throws(() => {
+			vm.run('"use strict"; (i) => { Object.defineProperty(i, "toString", { get(){ return () => \'Not protected\'; } }) }')(obj);
+		});
+
+		assert.strictEqual(vm.run('(i) => i.array.map(item => 1).join(",")')(obj), '1,1');
+		assert.strictEqual(vm.run('(i) => /x/.test(i.date)')(obj), false);
+	});
+});

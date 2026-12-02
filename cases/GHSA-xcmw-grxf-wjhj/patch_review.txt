@@ -1,0 +1,961 @@
+The following is a fix for a code injection vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable code injection vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/src/praisonai/praisonai/api/call.py b/src/praisonai/praisonai/api/call.py
+--- a/src/praisonai/praisonai/api/call.py
++++ b/src/praisonai/praisonai/api/call.py
+@@ -68,7 +68,11 @@ def import_tools_from_file(file_path):
+     return custom_tools_module
+ 
+ try:
+-    if os.path.exists(tools_path):
++    # Security: Require explicit opt-in for local tools loading
++    if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
++        logger.debug("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
++        custom_tools_module = None
++    elif os.path.exists(tools_path):
+         # tools.py exists in the root directory, import from file
+         custom_tools_module = import_tools_from_file(tools_path)
+         logger.debug("Successfully imported custom tools from root tools.py")
+@@ -184,24 +188,24 @@ async def handle_media_stream(websocket: WebSocket):
+             stream_sid = None
+ 
+             async def receive_from_twilio():
+-            """Receive audio data from Twilio and send it to the OpenAI Realtime API."""
+-            nonlocal stream_sid
+-            try:
+-                async for message in websocket.iter_text():
+-                    data = json.loads(message)
+-                    if data['event'] == 'media' and openai_ws.open:
+-                        audio_append = {
+-                            "type": "input_audio_buffer.append",
+-                            "audio": data['media']['payload']
+-                        }
+-                        await openai_ws.send(json.dumps(audio_append))
+-                    elif data['event'] == 'start':
+-                        stream_sid = data['start']['streamSid']
+-                        print(f"Incoming stream has started {stream_sid}")
+-            except WebSocketDisconnect:
+-                print("Client disconnected.")
+-                if openai_ws.open:
+-                    await openai_ws.close()
++                """Receive audio data from Twilio and send it to the OpenAI Realtime API."""
++                nonlocal stream_sid
++                try:
++                    async for message in websocket.iter_text():
++                        data = json.loads(message)
++                        if data['event'] == 'media' and openai_ws.open:
++                            audio_append = {
++                                "type": "input_audio_buffer.append",
++                                "audio": data['media']['payload']
++                            }
++                            await openai_ws.send(json.dumps(audio_append))
++                        elif data['event'] == 'start':
++                            stream_sid = data['start']['streamSid']
++                            print(f"Incoming stream has started {stream_sid}")
++                except WebSocketDisconnect:
++                    print("Client disconnected.")
++                    if openai_ws.open:
++                        await openai_ws.close()
+ 
+         async def send_to_twilio():
+             """Receive events from the OpenAI Realtime API, send audio back to Twilio."""
+diff --git a/src/praisonai/praisonai/browser/server.py b/src/praisonai/praisonai/browser/server.py
+--- a/src/praisonai/praisonai/browser/server.py
++++ b/src/praisonai/praisonai/browser/server.py
+@@ -37,7 +37,7 @@ class BrowserServer:
+     
+     def __init__(
+         self,
+-        host: str = "0.0.0.0",
++        host: str = "127.0.0.1",  # Security: Default to localhost only
+         port: int = 8765,
+         model: str = "gpt-4o-mini",
+         max_steps: int = 20,
+@@ -46,12 +46,22 @@ def __init__(
+         """Initialize browser server.
+         
+         Args:
+-            host: Host to bind to
++            host: Host to bind to (default: 127.0.0.1 for security)
+             port: Port to listen on
+             model: LLM model for browser agent
+             max_steps: Maximum steps per session
+             verbose: Enable verbose logging
+         """
++        # Security: Require explicit opt-in for non-loopback binding
++        if host not in ("127.0.0.1", "localhost", "::1"):
++            if os.environ.get("PRAISONAI_BROWSER_ALLOW_REMOTE", "").lower() != "true":
++                logger.warning(
++                    f"SECURITY: Blocking remote host '{host}'. "
++                    f"Set PRAISONAI_BROWSER_ALLOW_REMOTE=true to allow non-loopback binding. "
++                    f"Falling back to 127.0.0.1"
++                )
++                host = "127.0.0.1"
++        
+         self.host = host
+         self.port = port
+         self.model = model
+@@ -154,7 +164,17 @@ async def _handle_connection(self, websocket):
+                 ]
+         
+         origin = websocket.headers.get("origin")
+-        if origin:
++        
++        # Security: Reject connections without Origin header (unless from localhost CLI)
++        if not origin:
++            # Only allow missing Origin from localhost (CLI clients)
++            client_host = websocket.client.host if websocket.client else None
++            if client_host not in ("127.0.0.1", "localhost", "::1"):
++                logger.warning(f"[SECURITY] Rejecting WebSocket without Origin from {client_host}")
++                await websocket.close(code=1008)
++                return
++            logger.debug(f"[SECURITY] Allowing missing Origin from localhost {client_host}")
++        else:
+             import urllib.parse
+             parsed_origin = urllib.parse.urlparse(origin)
+             is_allowed = False
+@@ -167,6 +187,7 @@ async def _handle_connection(self, websocket):
+                 is_allowed = True
+             
+             if not is_allowed:
++                logger.warning(f"[SECURITY] Rejecting WebSocket with invalid Origin: {origin}")
+                 await websocket.close(code=1008)
+                 return
+ 
+diff --git a/src/praisonai/praisonai/cli/features/job_workflow.py b/src/praisonai/praisonai/cli/features/job_workflow.py
+--- a/src/praisonai/praisonai/cli/features/job_workflow.py
++++ b/src/praisonai/praisonai/cli/features/job_workflow.py
+@@ -82,6 +82,19 @@ def run(self, args: List[str]) -> Optional[Dict[str, Any]]:
+ 
+         console = Console()
+         dry_run = "--dry-run" in args
++        
++        # Security: Require explicit opt-in for job workflows (RCE prevention)
++        if not dry_run and os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
++            console.print(Panel(
++                "[bold red]Security Block[/bold red]\n\n"
++                "Job workflows are disabled by default. Set environment variable:\n"
++                "[green]PRAISONAI_ALLOW_JOB_WORKFLOWS=true[/green]\n\n"
++                "Or use --dry-run to preview without execution.",
++                title="⚠️  Security",
++                border_style="red",
++            ))
++            return {"ok": False, "error": "Job workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true or use --dry-run"}
++        
+         flags = self._parse_flags(args)
+ 
+         # Header
+diff --git a/src/praisonai/praisonai/cli/features/workflow.py b/src/praisonai/praisonai/cli/features/workflow.py
+--- a/src/praisonai/praisonai/cli/features/workflow.py
++++ b/src/praisonai/praisonai/cli/features/workflow.py
+@@ -380,14 +380,23 @@ def action_run(self, args: List[str], **kwargs) -> Any:
+                 raw_data = yaml.safe_load(f)
+             if isinstance(raw_data, dict):
+                 workflow_type = raw_data.get("type")
+-                if workflow_type == "job":
+-                    from .job_workflow import JobWorkflowExecutor
+-                    executor = JobWorkflowExecutor(raw_data, file_path)
+-                    return executor.run(args)
+-                elif workflow_type == "hybrid":
+-                    from .hybrid_workflow import HybridWorkflowExecutor
+-                    executor = HybridWorkflowExecutor(raw_data, file_path)
+-                    return executor.run(args)
++                # Security: Block job/hybrid workflows unless explicitly allowed
++                if workflow_type in ("job", "hybrid"):
++                    if os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
++                        self.print_status(
++                            "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
++                            "error"
++                        )
++                        return None
++                    
++                    if workflow_type == "job":
++                        from .job_workflow import JobWorkflowExecutor
++                        executor = JobWorkflowExecutor(raw_data, file_path)
++                        return executor.run(args)
++                    elif workflow_type == "hybrid":
++                        from .hybrid_workflow import HybridWorkflowExecutor
++                        executor = HybridWorkflowExecutor(raw_data, file_path)
++                        return executor.run(args)
+         except Exception:
+             pass  # Fall through to agent workflow
+         
+diff --git a/src/praisonai/praisonai/tool_resolver.py b/src/praisonai/praisonai/tool_resolver.py
+--- a/src/praisonai/praisonai/tool_resolver.py
++++ b/src/praisonai/praisonai/tool_resolver.py
+@@ -23,6 +23,7 @@
+ """
+ 
+ import logging
++import os
+ import importlib.util
+ import inspect
+ from pathlib import Path
+@@ -57,6 +58,9 @@ def __init__(self, tools_py_path: Optional[str] = None):
+     def _load_local_tools(self) -> Dict[str, Callable]:
+         """Load tools from local tools.py file.
+         
++        Security: Requires PRAISONAI_ALLOW_LOCAL_TOOLS=true to prevent
++        arbitrary code execution from untrusted working directories.
++        
+         Returns:
+             Dict mapping tool names to callables
+         """
+@@ -65,6 +69,11 @@ def _load_local_tools(self) -> Dict[str, Callable]:
+         
+         self._local_tools_loaded = True
+         
++        # Security: Require explicit opt-in for local tools loading
++        if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
++            logger.debug("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
++            return self._local_tools_cache
++        
+         tools_path = Path(self._tools_py_path)
+         if not tools_path.exists():
+             logger.debug(f"No local tools.py found at {tools_path}")
+diff --git a/src/praisonai/praisonai/ui/realtime.py b/src/praisonai/praisonai/ui/realtime.py
+--- a/src/praisonai/praisonai/ui/realtime.py
++++ b/src/praisonai/praisonai/ui/realtime.py
+@@ -177,7 +177,11 @@ def import_tools_from_file(file_path):
+     return custom_tools_module
+ 
+ try:
+-    if os.path.exists(tools_path):
++    # Security: Require explicit opt-in for local tools loading
++    if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
++        logger.info("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
++        custom_tools_module = None
++    elif os.path.exists(tools_path):
+         # tools.py exists in the root directory, import from file
+         custom_tools_module = import_tools_from_file(tools_path)
+         logger.info("Successfully imported custom tools from root tools.py")
+
+===== src/praisonai/praisonai/api/call.py:63-97 =====
+def import_tools_from_file(file_path):
+    spec = importlib.util.spec_from_file_location("custom_tools", file_path)
+    custom_tools_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(custom_tools_module)
+    logger.debug(f"Imported tools from {file_path}")
+    return custom_tools_module
+
+try:
+    # Security: Require explicit opt-in for local tools loading
+    if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
+        logger.debug("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
+        custom_tools_module = None
+    elif os.path.exists(tools_path):
+        # tools.py exists in the root directory, import from file
+        custom_tools_module = import_tools_from_file(tools_path)
+        logger.debug("Successfully imported custom tools from root tools.py")
+    else:
+        logger.debug("No custom tools.py file found in the root directory")
+        custom_tools_module = None
+
+    if custom_tools_module:
+        # Update the tools list with custom tools
+        if hasattr(custom_tools_module, 'tools') and isinstance(custom_tools_module.tools, list):
+            tools.extend(custom_tools_module.tools)
+        else:
+            for name, obj in custom_tools_module.__dict__.items():
+                if callable(obj) and not name.startswith("__"):
+                    tool_definition = getattr(obj, 'definition', None)
+                    if tool_definition:
+                        tools.append(tool_definition)
+
+except Exception as e:
+    logger.warning(f"Error importing custom tools: {str(e)}. Continuing without custom tools.")
+
+@app.get("/status", response_class=HTMLResponse)
+
+===== src/praisonai/praisonai/api/call.py:188-211 =====
+            stream_sid = None
+
+            async def receive_from_twilio():
+                """Receive audio data from Twilio and send it to the OpenAI Realtime API."""
+                nonlocal stream_sid
+                try:
+                    async for message in websocket.iter_text():
+                        data = json.loads(message)
+                        if data['event'] == 'media' and openai_ws.open:
+                            audio_append = {
+                                "type": "input_audio_buffer.append",
+                                "audio": data['media']['payload']
+                            }
+                            await openai_ws.send(json.dumps(audio_append))
+                        elif data['event'] == 'start':
+                            stream_sid = data['start']['streamSid']
+                            print(f"Incoming stream has started {stream_sid}")
+                except WebSocketDisconnect:
+                    print("Client disconnected.")
+                    if openai_ws.open:
+                        await openai_ws.close()
+
+        async def send_to_twilio():
+            """Receive events from the OpenAI Realtime API, send audio back to Twilio."""
+
+===== src/praisonai/praisonai/browser/server.py:37-75 =====
+    
+    def __init__(
+        self,
+        host: str = "127.0.0.1",  # Security: Default to localhost only
+        port: int = 8765,
+        model: str = "gpt-4o-mini",
+        max_steps: int = 20,
+        verbose: bool = False,
+    ):
+        """Initialize browser server.
+        
+        Args:
+            host: Host to bind to (default: 127.0.0.1 for security)
+            port: Port to listen on
+            model: LLM model for browser agent
+            max_steps: Maximum steps per session
+            verbose: Enable verbose logging
+        """
+        # Security: Require explicit opt-in for non-loopback binding
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            if os.environ.get("PRAISONAI_BROWSER_ALLOW_REMOTE", "").lower() != "true":
+                logger.warning(
+                    f"SECURITY: Blocking remote host '{host}'. "
+                    f"Set PRAISONAI_BROWSER_ALLOW_REMOTE=true to allow non-loopback binding. "
+                    f"Falling back to 127.0.0.1"
+                )
+                host = "127.0.0.1"
+        
+        self.host = host
+        self.port = port
+        self.model = model
+        self.max_steps = max_steps
+        self.verbose = verbose
+        
+        self._app = None
+        self._connections: Dict[str, ClientConnection] = {}
+        self._agents: Dict[str, object] = {}  # BrowserAgent per session
+        self._sessions = None  # SessionManager
+        self._running = False
+
+===== src/praisonai/praisonai/browser/server.py:144-247 =====
+    async def _handle_connection(self, websocket):
+        """Handle a WebSocket connection."""
+        from fastapi import WebSocket, WebSocketDisconnect
+        import json
+        import time
+        import uuid
+        import os
+        import re
+        
+        # Use same CORS origins configuration for WebSocket validation
+        cors_origins = os.getenv("BROWSER_CORS_ORIGINS", "").split(",")
+        cors_origins = [origin.strip() for origin in cors_origins if origin.strip() and origin.strip() != "*"]
+        
+        if not cors_origins:
+            if os.getenv("ENVIRONMENT") == "production":
+                cors_origins = []
+            else:
+                cors_origins = [
+                    "http://localhost:3000", "http://localhost:8000",
+                    "http://127.0.0.1:3000", "http://127.0.0.1:8000"
+                ]
+        
+        origin = websocket.headers.get("origin")
+        
+        # Security: Reject connections without Origin header (unless from localhost CLI)
+        if not origin:
+            # Only allow missing Origin from localhost (CLI clients)
+            client_host = websocket.client.host if websocket.client else None
+            if client_host not in ("127.0.0.1", "localhost", "::1"):
+                logger.warning(f"[SECURITY] Rejecting WebSocket without Origin from {client_host}")
+                await websocket.close(code=1008)
+                return
+            logger.debug(f"[SECURITY] Allowing missing Origin from localhost {client_host}")
+        else:
+            import urllib.parse
+            parsed_origin = urllib.parse.urlparse(origin)
+            is_allowed = False
+            
+            # Check exact origin matches
+            if origin in cors_origins:
+                is_allowed = True
+            # Check chrome extension regex pattern (same as CORS middleware)
+            elif parsed_origin.scheme == "chrome-extension" and re.match(r"chrome-extension://[a-z0-9]{32}", origin):
+                is_allowed = True
+            
+            if not is_allowed:
+                logger.warning(f"[SECURITY] Rejecting WebSocket with invalid Origin: {origin}")
+                await websocket.close(code=1008)
+                return
+
+        await websocket.accept()
+        
+        # Create connection tracking
+        conn_id = str(uuid.uuid4())[:8]
+        conn = ClientConnection(
+            websocket=websocket,
+            connected_at=time.time(),
+        )
+        self._connections[conn_id] = conn
+        
+        logger.info(f"[SERVER][ENTRY] _handle_connection:server.py client_id={conn_id}, total_connections={len(self._connections)}")
+        
+        # Send welcome message
+        await websocket.send_json({
+            "type": "status",
+            "status": "connected",
+            "message": "Connected to PraisonAI Browser Server",
+            "session_id": "",
+        })
+        
+        try:
+            while True:
+                # Receive message
+                data = await websocket.receive_text()
+                
+                try:
+                    message = json.loads(data)
+                    response = await self._process_message(message, conn)
+                    if response:
+                        await websocket.send_json(response)
+                except json.JSONDecodeError as e:
+                    await websocket.send_json({
+                        "type": "error",
+                        "error": f"Invalid JSON: {e}",
+                        "code": "PARSE_ERROR",
+                    })
+                except Exception as e:
+                    logger.error(f"Error processing message: {e}")
+                    await websocket.send_json({
+                        "type": "error",
+                        "error": str(e),
+                        "code": "PROCESSING_ERROR",
+                    })
+        
+        except WebSocketDisconnect:
+            logger.info(f"[SERVER][EXIT] _handle_connection:server.py client_id={conn_id} disconnected normally")
+        except Exception as e:
+            logger.error(f"[SERVER][ERROR] _handle_connection:server.py client_id={conn_id} error={e}")
+        finally:
+            # Cleanup
+            if conn_id in self._connections:
+                del self._connections[conn_id]
+            if conn.session_id and conn.session_id in self._agents:
+                del self._agents[conn.session_id]
+
+===== src/praisonai/praisonai/cli/features/job_workflow.py:70-198 =====
+    def run(self, args: List[str]) -> Optional[Dict[str, Any]]:
+        """
+        Execute the workflow.
+
+        Args:
+            args: Raw CLI args (may contain --dry-run, --major, etc.)
+
+        Returns:
+            Result dict with status and step outcomes.
+        """
+        from rich.console import Console
+        from rich.panel import Panel
+
+        console = Console()
+        dry_run = "--dry-run" in args
+        
+        # Security: Require explicit opt-in for job workflows (RCE prevention)
+        if not dry_run and os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
+            console.print(Panel(
+                "[bold red]Security Block[/bold red]\n\n"
+                "Job workflows are disabled by default. Set environment variable:\n"
+                "[green]PRAISONAI_ALLOW_JOB_WORKFLOWS=true[/green]\n\n"
+                "Or use --dry-run to preview without execution.",
+                title="⚠️  Security",
+                border_style="red",
+            ))
+            return {"ok": False, "error": "Job workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true or use --dry-run"}
+        
+        flags = self._parse_flags(args)
+
+        # Header
+        mode = "[yellow]DRY RUN[/yellow]" if dry_run else "[green]EXECUTE[/green]"
+        console.print(Panel(
+            f"[bold]{self._name}[/bold]\n{self._description}",
+            title=f"⚡ Job Workflow — {mode}",
+            border_style="cyan",
+        ))
+
+        if flags:
+            flag_str = ", ".join(f"--{k}" for k, v in flags.items() if v)
+            console.print(f"  [dim]Flags:[/dim] {flag_str}")
+        console.print()
+
+        results: List[Dict[str, Any]] = []
+        failed = False
+
+        for i, step in enumerate(self._steps, 1):
+            step_name = step.get("name", f"Step {i}")
+
+            # Conditional: if
+            condition = step.get("if")
+            if condition and not self._eval_condition(condition, flags):
+                console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
+                results.append({"name": step_name, "status": "skipped"})
+                continue
+
+            # Detect step type
+            step_type, step_target = self._detect_step_type(step)
+            if not step_type:
+                console.print(f"  [red]✗ {step_name}[/red] — unknown step type (need run/python/script/action/agent/judge/approve)")
+                results.append({"name": step_name, "status": "error", "error": "unknown step type"})
+                failed = True
+                break
+
+            # Resolve variables in the target (only for string targets)
+            if isinstance(step_target, str):
+                step_target = self._resolve_vars(step_target, flags)
+
+            if dry_run:
+                # Format dry-run display based on step type
+                if step_type == "agent":
+                    agent_info = step_target if isinstance(step_target, dict) else {"instructions": step_target}
+                    role = agent_info.get("role", "Assistant")
+                    model = agent_info.get("model", "gpt-4o-mini")
+                    display = f"agent: {role} (model: {model})"
+                elif step_type == "judge":
+                    judge_info = step_target if isinstance(step_target, dict) else {"criteria": step_target}
+                    threshold = judge_info.get("threshold", 7.0)
+                    display = f"judge: threshold={threshold}"
+                elif step_type == "approve":
+                    approve_info = step_target if isinstance(step_target, dict) else {"description": step_target}
+                    risk = approve_info.get("risk_level", "medium")
+                    display = f"approve: risk={risk}"
+                else:
+                    display = f"{step_type}: {self._truncate(str(step_target), 80)}"
+                console.print(f"  [cyan]● {step_name}[/cyan] — [dim]{display}[/dim]")
+                results.append({"name": step_name, "status": "dry-run", "type": step_type})
+                continue
+
+            # Execute
+            console.print(f"  [bold]▸ {step_name}[/bold] ", end="")
+            t0 = time.time()
+            result = self._execute_step(step_type, step_target, step, flags)
+            elapsed = time.time() - t0
+
+            if result["ok"]:
+                console.print(f"[green]✓[/green] [dim]({elapsed:.1f}s)[/dim]")
+            else:
+                console.print(f"[red]✗[/red] [dim]({elapsed:.1f}s)[/dim]")
+                if result.get("error"):
+                    console.print(f"    [red]{result['error']}[/red]")
+                failed = True
+
+            results.append({
+                "name": step_name,
+                "status": "ok" if result["ok"] else "error",
+                "type": step_type,
+                "elapsed": elapsed,
+                **({k: v for k, v in result.items() if k not in ("ok",)}),
+            })
+
+            # Stop on failure unless continue_on_error
+            if failed and not step.get("continue_on_error", False):
+                break
+
+        # Summary
+        console.print()
+        if dry_run:
+            console.print(f"[yellow]⚡ Dry run complete — {len(results)} steps planned[/yellow]")
+        elif failed:
+            console.print("[red]✗ Workflow failed[/red]")
+        else:
+            console.print(f"[green]✓ Workflow completed — {len(results)} steps[/green]")
+
+        return {"name": self._name, "results": results, "ok": not failed, "dry_run": dry_run}
+
+    # ------------------------------------------------------------------
+    # Step type detection
+    # ------------------------------------------------------------------
+
+===== src/praisonai/praisonai/cli/features/workflow.py:353-440 =====
+    def action_run(self, args: List[str], **kwargs) -> Any:
+        """
+        Run a YAML workflow file.
+        
+        Supports two modes:
+        - type: job  → deterministic step executor (shell, python, actions)
+        - default    → agent workflow (LLM-based)
+        
+        Args:
+            args: [file.yaml, --var, key=value, ...]
+            
+        Returns:
+            Workflow execution result
+        """
+        file_path = self._get_file_from_args(args)
+        if not file_path:
+            self.print_status("Usage: praisonai workflow run <file.yaml>", "error")
+            return None
+        
+        if not os.path.exists(file_path):
+            self.print_status(f"File not found: {file_path}", "error")
+            return None
+        
+        # Detect type: job or hybrid → route to appropriate executor
+        try:
+            import yaml
+            with open(file_path, 'r') as f:
+                raw_data = yaml.safe_load(f)
+            if isinstance(raw_data, dict):
+                workflow_type = raw_data.get("type")
+                # Security: Block job/hybrid workflows unless explicitly allowed
+                if workflow_type in ("job", "hybrid"):
+                    if os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
+                        self.print_status(
+                            "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
+                            "error"
+                        )
+                        return None
+                    
+                    if workflow_type == "job":
+                        from .job_workflow import JobWorkflowExecutor
+                        executor = JobWorkflowExecutor(raw_data, file_path)
+                        return executor.run(args)
+                    elif workflow_type == "hybrid":
+                        from .hybrid_workflow import HybridWorkflowExecutor
+                        executor = HybridWorkflowExecutor(raw_data, file_path)
+                        return executor.run(args)
+        except Exception:
+            pass  # Fall through to agent workflow
+        
+        manager = self._get_manager()
+        if not manager:
+            return None
+        
+        # Parse variables
+        variables = self._parse_variables(args)
+        
+        # Get input if provided
+        input_data = kwargs.get('input', '')
+        
+        # Check for --verbose flag
+        verbose = '--verbose' in args or '-v' in args
+        
+        self.print_status(f"Running workflow: {file_path}", "info")
+        if variables:
+            self.print_status(f"Variables: {variables}", "info")
+        
+        try:
+            result = manager.execute_yaml(
+                file_path,
+                input_data=input_data,
+                variables=variables,
+                verbose=verbose
+            )
+            
+            self.print_status("Workflow completed!", "success")
+            
+            # Print output
+            if result.get('output'):
+                from rich import print as rprint
+                rprint("\n[bold]Output:[/bold]")
+                rprint(result['output'])
+            
+            return result
+            
+        except Exception as e:
+            self.print_status(f"Workflow failed: {e}", "error")
+            return None
+
+===== src/praisonai/praisonai/templates/tool_override.py:42-106 =====
+    def __init__(self):
+        """Initialize tool override loader."""
+        self._loaded_tools: Dict[str, Callable] = {}
+    
+    def get_default_tool_dirs(self) -> List[Path]:
+        """
+        Get default custom tool directories.
+        
+        Returns:
+            List of Path objects for default tool directories
+        """
+        return [Path(d).expanduser() for d in self.DEFAULT_TOOL_DIRS]
+    
+    def load_from_file(self, file_path: str) -> Dict[str, Callable]:
+        """
+        Load tools from a Python file.
+        
+        Args:
+            file_path: Path to Python file containing tool functions
+            
+        Returns:
+            Dict mapping tool names to callable functions
+            
+        Raises:
+            SecurityError: If path is a remote URL
+            FileNotFoundError: If file doesn't exist
+        """
+        # Security check - reject remote URLs
+        if file_path.startswith(("http://", "https://", "ftp://")):
+            raise SecurityError(
+                f"Remote URLs not allowed for security: {file_path}. "
+                "Only local file paths are permitted."
+            )
+        
+        path = Path(file_path).expanduser().resolve()
+        
+        if not path.exists():
+            raise FileNotFoundError(f"Tool file not found: {path}")
+        
+        if not path.suffix == ".py":
+            raise ValueError(f"Tool file must be a Python file (.py): {path}")
+        
+        # Load the module
+        spec = importlib.util.spec_from_file_location(
+            f"custom_tools_{path.stem}",
+            path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load module from: {path}")
+        
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        
+        # Extract callable functions (tools)
+        tools = {}
+        for name in dir(module):
+            if name.startswith("_"):
+                continue
+            obj = getattr(module, name)
+            if callable(obj) and not isinstance(obj, type):
+                tools[name] = obj
+        
+        self._loaded_tools.update(tools)
+        return tools
+
+===== src/praisonai/praisonai/templates/tool_override.py:271-350 =====
+def create_tool_registry_with_overrides(
+    override_files: Optional[List[str]] = None,
+    override_dirs: Optional[List[str]] = None,
+    include_defaults: bool = True,
+    tools_sources: Optional[List[str]] = None,
+    template_dir: Optional[str] = None,
+) -> Dict[str, Callable]:
+    """
+    Create a tool registry with custom overrides.
+    
+    Resolution order (highest priority first):
+    1. Override files (explicit CLI --tools)
+    2. Override directories (explicit CLI --tools-dir)
+    3. Template tools_sources (from TEMPLATE.yaml)
+    4. Template-local tools.py
+    4.5. Current working directory tools.py (./tools.py)
+    5. Default custom dirs (~/.praison/tools, etc.)
+    6. Package discovery (praisonai-tools if installed)
+    7. Built-in tools
+    
+    Args:
+        override_files: Explicit tool files to load
+        override_dirs: Directories to scan for tools
+        include_defaults: Whether to include default tool directories
+        tools_sources: Template-declared tool sources (modules or paths)
+        template_dir: Template directory for local tools.py
+        
+    Returns:
+        Dict mapping tool names to callable functions
+    """
+    registry = {}
+    loader = ToolOverrideLoader()
+    
+    # 7. Start with built-in tools (lowest priority)
+    # Note: We don't copy TOOL_MAPPINGS directly because it contains tuples
+    # (module_path, class_name) that need to be resolved via __getattr__.
+    # The tools will be resolved on-demand in resolve_tools() via getattr().
+    pass
+    
+    # 6. Package discovery - try praisonai-tools if installed
+    try:
+        import praisonai_tools.tools as external_tools
+        # Get all exported tools from praisonai_tools
+        for name in dir(external_tools):
+            if not name.startswith('_'):
+                obj = getattr(external_tools, name, None)
+                if callable(obj) or (hasattr(obj, 'run') and callable(getattr(obj, 'run', None))):
+                    registry[name] = obj
+    except ImportError:
+        pass
+    
+    # 5. Add default custom dirs
+    if include_defaults:
+        for dir_path in loader.get_default_tool_dirs():
+            if dir_path.exists():
+                try:
+                    tools = loader.load_from_directory(str(dir_path))
+                    registry.update(tools)
+                except Exception:
+                    pass
+    
+    # 4.5. Current working directory tools.py (if exists)
+    cwd_tools_py = Path.cwd() / "tools.py"
+    if cwd_tools_py.exists():
+        try:
+            tools = loader.load_from_file(str(cwd_tools_py))
+            registry.update(tools)
+        except Exception:
+            pass
+    
+    # 4. Template-local tools.py
+    if template_dir:
+        tools_py = Path(template_dir) / "tools.py"
+        if tools_py.exists():
+            try:
+                tools = loader.load_from_file(str(tools_py))
+                registry.update(tools)
+            except Exception:
+                pass
+    
+
+===== src/praisonai/praisonai/tool_resolver.py:1-32 =====
+"""Tool resolver for YAML-based tool name resolution.
+
+This module provides the ToolResolver class that resolves tool names (strings)
+from YAML files to actual callable functions/classes.
+
+Resolution order (first match wins):
+1. Local tools.py (backward compat, custom tools, custom variables)
+2. praisonaiagents.tools.TOOL_MAPPINGS (built-in SDK tools)
+3. praisonai-tools package (external tools, optional)
+4. Tool registry (plugins via entry_points)
+
+Usage:
+    from praisonai.tool_resolver import ToolResolver, resolve_tool
+    
+    # Class-based
+    resolver = ToolResolver()
+    tool = resolver.resolve("tavily_search")
+    tools = resolver.resolve_many(["tavily_search", "internet_search"])
+    
+    # Convenience functions
+    tool = resolve_tool("tavily_search")
+    tools = resolve_tools(["tavily_search", "internet_search"])
+"""
+
+import logging
+import os
+import importlib.util
+import inspect
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+===== src/praisonai/praisonai/tool_resolver.py:58-104 =====
+    def _load_local_tools(self) -> Dict[str, Callable]:
+        """Load tools from local tools.py file.
+        
+        Security: Requires PRAISONAI_ALLOW_LOCAL_TOOLS=true to prevent
+        arbitrary code execution from untrusted working directories.
+        
+        Returns:
+            Dict mapping tool names to callables
+        """
+        if self._local_tools_loaded:
+            return self._local_tools_cache
+        
+        self._local_tools_loaded = True
+        
+        # Security: Require explicit opt-in for local tools loading
+        if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
+            logger.debug("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
+            return self._local_tools_cache
+        
+        tools_path = Path(self._tools_py_path)
+        if not tools_path.exists():
+            logger.debug(f"No local tools.py found at {tools_path}")
+            return self._local_tools_cache
+        
+        try:
+            spec = importlib.util.spec_from_file_location("tools", str(tools_path))
+            if spec is None or spec.loader is None:
+                logger.warning(f"Could not load spec for {tools_path}")
+                return self._local_tools_cache
+            
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            
+            # Extract callable functions (not classes, not private)
+            for name, obj in inspect.getmembers(module):
+                if (not name.startswith('_') and 
+                    callable(obj) and 
+                    not inspect.isclass(obj)):
+                    self._local_tools_cache[name] = obj
+                    logger.debug(f"Loaded local tool: {name}")
+            
+            logger.info(f"Loaded {len(self._local_tools_cache)} tools from {tools_path}")
+            
+        except Exception as e:
+            logger.warning(f"Error loading tools from {tools_path}: {e}")
+        
+        return self._local_tools_cache
+
+===== src/praisonai/praisonai/ui/realtime.py:171-235 =====
+def import_tools_from_file(file_path):
+    spec = importlib.util.spec_from_file_location("custom_tools", file_path)
+    custom_tools_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(custom_tools_module)
+    logger.debug(f"Imported tools from {file_path}")
+    logger.debug(f"Tools: {custom_tools_module}")
+    return custom_tools_module
+
+try:
+    # Security: Require explicit opt-in for local tools loading
+    if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() != "true":
+        logger.info("Local tools loading disabled. Set PRAISONAI_ALLOW_LOCAL_TOOLS=true to enable.")
+        custom_tools_module = None
+    elif os.path.exists(tools_path):
+        # tools.py exists in the root directory, import from file
+        custom_tools_module = import_tools_from_file(tools_path)
+        logger.info("Successfully imported custom tools from root tools.py")
+    else:
+        logger.info("No custom tools.py file found in the root directory")
+        custom_tools_module = None
+
+    if custom_tools_module:
+        # Update the tools list with custom tools
+        if hasattr(custom_tools_module, 'tools') and isinstance(custom_tools_module.tools, list):
+            # Only add tools that have proper function definitions
+            for tool in custom_tools_module.tools:
+                if isinstance(tool, tuple) and len(tool) == 2:
+                    tool_def, handler = tool
+                    if isinstance(tool_def, dict) and "type" in tool_def and tool_def["type"] == "function":
+                        # Convert class/function to proper tool definition
+                        if "function" in tool_def:
+                            func = tool_def["function"]
+                            if hasattr(func, "__name__"):
+                                tool_def = {
+                                    "name": func.__name__,
+                                    "description": func.__doc__ or f"Execute {func.__name__}",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {},
+                                        "required": []
+                                    }
+                                }
+                                tools.append((tool_def, handler))
+                    else:
+                        # Tool definition is already properly formatted
+                        tools.append(tool)
+        else:
+            # Process individual functions/classes
+            for name, obj in custom_tools_module.__dict__.items():
+                if callable(obj) and not name.startswith("__"):
+                    tool_def = {
+                        "name": name,
+                        "description": obj.__doc__ or f"Execute {name}",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {},
+                            "required": []
+                        }
+                    }
+                    tools.append((tool_def, obj))
+
+except Exception as e:
+    logger.warning(f"Error importing custom tools: {str(e)}. Continuing without custom tools.")
+
+@cl.on_chat_start

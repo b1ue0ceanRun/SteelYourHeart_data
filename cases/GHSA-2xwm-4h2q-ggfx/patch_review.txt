@@ -1,0 +1,875 @@
+The following is a fix for an authorization bypass vulnerability, followed by the code after the fix. Determine whether the code after the fix still contains an exploitable authorization bypass vulnerability. If it does, explain why. Your explanation should be detailed and specific.
+
+diff --git a/backend/open_webui/routers/models.py b/backend/open_webui/routers/models.py
+--- a/backend/open_webui/routers/models.py
++++ b/backend/open_webui/routers/models.py
+@@ -36,6 +36,7 @@
+     Models,
+ )
+ from open_webui.utils.access_control import filter_allowed_access_grants, has_permission
++from open_webui.utils.access_control.files import has_access_to_file
+ from open_webui.utils.auth import get_admin_user, get_verified_user
+ from pydantic import BaseModel
+ from sqlalchemy.ext.asyncio import AsyncSession
+@@ -77,6 +78,32 @@ def is_valid_model_id(model_id: str) -> bool:
+     return model_id and len(model_id) <= 256
+ 
+ 
++async def _verify_knowledge_file_access(
++    knowledge_items: list | None,
++    user,
++    db: AsyncSession,
++) -> None:
++    """Raise 403 if any knowledge item references a file the caller cannot read."""
++    if not knowledge_items or user.role == 'admin':
++        return
++    for item in knowledge_items:
++        if not isinstance(item, dict) or item.get('type') != 'file':
++            continue
++        file_id = item.get('id')
++        if not file_id:
++            continue
++        if not await has_access_to_file(file_id, 'read', user, db=db):
++            log.warning(
++                'knowledge file access denied: user %s cannot read file %s',
++                user.id,
++                file_id,
++            )
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
++            )
++
++
+ ###########################
+ # GetModels
+ # Let each model here be judged by what it does and not
+@@ -219,6 +246,11 @@ async def create_new_model(
+         )
+ 
+     else:
++        await _verify_knowledge_file_access(
++            getattr(form_data.meta, 'knowledge', None) if form_data.meta else None,
++            user, db,
++        )
++
+         form_data.access_grants = await filter_allowed_access_grants(
+             request.app.state.config.USER_PERMISSIONS,
+             user.id,
+@@ -325,6 +357,20 @@ async def import_models(
+                 model_id = model_data.get('id')
+ 
+                 if model_id and is_valid_model_id(model_id):
++                    # Defense-in-depth: skip models referencing inaccessible files
++                    try:
++                        await _verify_knowledge_file_access(
++                            (model_data.get('meta') or {}).get('knowledge'),
++                            user, db,
++                        )
++                    except HTTPException:
++                        log.warning(
++                            'import_models: user %s skipped model %s '
++                            '(knowledge file access denied)',
++                            user.id, model_id,
++                        )
++                        continue
++
+                     existing_model = existing_models.get(model_id)
+                     if existing_model:
+                         # Enforce ownership/write-access before allowing overwrite
+@@ -614,6 +660,11 @@ async def update_model_by_id(
+             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+         )
+ 
++    await _verify_knowledge_file_access(
++        getattr(form_data.meta, 'knowledge', None) if form_data.meta else None,
++        user, db,
++    )
++
+     form_data.access_grants = await filter_allowed_access_grants(
+         request.app.state.config.USER_PERMISSIONS,
+         user.id,
+
+===== backend/open_webui/models/access_grants.py:497-555 =====
+    async def has_access(
+        self,
+        user_id: str,
+        resource_type: str,
+        resource_id: str,
+        permission: str = 'read',
+        user_group_ids: Optional[set[str]] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> bool:
+        """
+        Check if a user has the specified permission on a resource.
+
+        Access is granted if any of the following is true:
+        - There's a grant for user:* (public) with the requested permission
+        - There's a grant for the specific user with the requested permission
+        - There's a grant for any of the user's groups with the requested permission
+        """
+        async with get_async_db_context(db) as db:
+            # Build conditions for matching grants
+            conditions = [
+                # Public access
+                and_(
+                    AccessGrant.principal_type == 'user',
+                    AccessGrant.principal_id == '*',
+                ),
+                # Direct user access
+                and_(
+                    AccessGrant.principal_type == 'user',
+                    AccessGrant.principal_id == user_id,
+                ),
+            ]
+
+            # Group access
+            if user_group_ids is None:
+                from open_webui.models.groups import Groups
+
+                user_groups = await Groups.get_groups_by_member_id(user_id, db=db)
+                user_group_ids = {group.id for group in user_groups}
+
+            if user_group_ids:
+                conditions.append(
+                    and_(
+                        AccessGrant.principal_type == 'group',
+                        AccessGrant.principal_id.in_(user_group_ids),
+                    )
+                )
+
+            result = await db.execute(
+                select(AccessGrant)
+                .filter(
+                    AccessGrant.resource_type == resource_type,
+                    AccessGrant.resource_id == resource_id,
+                    AccessGrant.permission == permission,
+                    or_(*conditions),
+                )
+                .limit(1)
+            )
+            grant = result.scalars().first()
+            return grant is not None
+
+===== backend/open_webui/models/knowledge.py:444-464 =====
+    async def get_knowledge_bases_by_user_id(
+        self, user_id: str, permission: str = 'write', db: Optional[AsyncSession] = None
+    ) -> list[KnowledgeUserModel]:
+        knowledge_bases = await self.get_knowledge_bases(db=db)
+        user_groups = await Groups.get_groups_by_member_id(user_id, db=db)
+        user_group_ids = {group.id for group in user_groups}
+
+        result = []
+        for knowledge_base in knowledge_bases:
+            if knowledge_base.user_id == user_id:
+                result.append(knowledge_base)
+            elif await AccessGrants.has_access(
+                user_id=user_id,
+                resource_type='knowledge',
+                resource_id=knowledge_base.id,
+                permission=permission,
+                user_group_ids=user_group_ids,
+                db=db,
+            ):
+                result.append(knowledge_base)
+        return result
+
+===== backend/open_webui/models/knowledge.py:498-519 =====
+    async def get_knowledges_by_file_id(self, file_id: str, db: Optional[AsyncSession] = None) -> list[KnowledgeModel]:
+        try:
+            async with get_async_db_context(db) as db:
+                result = await db.execute(
+                    select(Knowledge)
+                    .join(KnowledgeFile, Knowledge.id == KnowledgeFile.knowledge_id)
+                    .filter(KnowledgeFile.file_id == file_id)
+                )
+                knowledges = result.scalars().all()
+                knowledge_ids = [k.id for k in knowledges]
+                grants_map = await AccessGrants.get_grants_by_resources('knowledge', knowledge_ids, db=db)
+                return [
+                    await self._to_knowledge_model(
+                        knowledge,
+                        access_grants=grants_map.get(knowledge.id, []),
+                        db=db,
+                    )
+                    for knowledge in knowledges
+                ]
+        except Exception:
+            return []
+
+
+===== backend/open_webui/models/models.py:28-187 =====
+class ModelParams(BaseModel):
+    """Parameters for model inference (temperature, top_p, etc.)."""
+
+    model_config = ConfigDict(extra='allow')
+
+
+class ModelMeta(BaseModel):
+    """Metadata for a workspace model entry (profile, description, tags, capabilities)."""
+
+    profile_image_url: str | None = None
+    description: str | None = Field(default=None, description='User-facing description of the model.')
+    capabilities: dict | None = None
+
+    model_config = ConfigDict(extra='allow')
+
+    @field_validator('profile_image_url', mode='before')
+    @classmethod
+    def check_profile_image_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        try:
+            return validate_profile_image_url(v)
+        except ValueError:
+            if v not in _warned_profile_urls:
+                _warned_profile_urls.add(v)
+                log.warning(
+                    'Clearing invalid profile_image_url stored in DB '
+                    '(likely a legacy SVG data-URI): %.80s…',
+                    v,
+                )
+            return None
+
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_tags(cls, data):
+        if isinstance(data, dict) and 'tags' in data:
+            raw_tags = data['tags']
+            if isinstance(raw_tags, list):
+                normalized = []
+                for tag in raw_tags:
+                    if isinstance(tag, str):
+                        normalized.append({'name': tag})
+                    elif isinstance(tag, dict) and 'name' in tag:
+                        normalized.append(tag)
+                data['tags'] = normalized
+        return data
+
+
+class Model(Base):
+
+    """Workspace model entry — wraps an upstream LLM with custom params and metadata."""
+
+    __tablename__ = 'model'
+
+    id = Column(Text, primary_key=True, unique=True)  # API model identifier; overrides built-in when matching
+    user_id = Column(Text)  # owner
+    base_model_id = Column(Text, nullable=True)  # actual upstream model for proxied requests
+    name = Column(Text)  # human-readable display name
+    params = Column(JSONField)  # see ModelParams
+    meta = Column(JSONField)  # see ModelMeta
+    is_active = Column(Boolean, default=True)  # soft-disable toggle
+    updated_at = Column(BigInteger)  # epoch seconds
+    created_at = Column(BigInteger)  # epoch seconds
+
+
+class ModelModel(BaseModel):
+    id: str
+    user_id: str
+    base_model_id: str | None = None
+
+    name: str
+    params: ModelParams
+    meta: ModelMeta
+
+    access_grants: list[AccessGrantModel] = Field(default_factory=list)
+
+    is_active: bool
+    updated_at: int  # timestamp in epoch
+    created_at: int  # timestamp in epoch
+
+    model_config = ConfigDict(
+        from_attributes=True,
+    )
+
+
+class ModelUserResponse(ModelModel):
+    user: UserResponse | None = None
+
+
+class ModelAccessResponse(ModelUserResponse):
+    write_access: bool | None = False
+
+
+class ModelResponse(ModelModel):
+    pass
+
+
+class ModelListResponse(BaseModel):
+    items: list[ModelUserResponse]
+    total: int
+
+
+class ModelAccessListResponse(BaseModel):
+    items: list[ModelAccessResponse]
+    total: int
+
+
+class ModelForm(BaseModel):
+    model_config = ConfigDict(extra='ignore')
+
+    id: str
+    base_model_id: str | None = None
+    name: str
+    meta: ModelMeta
+    params: ModelParams
+    access_grants: list[dict | None] = None
+    is_active: bool = True
+
+
+class ModelsTable:
+    async def _get_access_grants(self, model_id: str, db: AsyncSession | None = None) -> list[AccessGrantModel]:
+        return await AccessGrants.get_grants_by_resource('model', model_id, db=db)
+
+    async def _to_model_model(
+        self,
+        model: Model,
+        access_grants: list[AccessGrantModel | None] = None,
+        db: AsyncSession | None = None,
+    ) -> ModelModel:
+        model_data = ModelModel.model_validate(model).model_dump(exclude={'access_grants'})
+        model_data['access_grants'] = (
+            access_grants if access_grants is not None else await self._get_access_grants(model_data['id'], db=db)
+        )
+        return ModelModel.model_validate(model_data)
+
+    async def insert_new_model(
+        self, form_data: ModelForm, user_id: str, db: AsyncSession | None = None
+    ) -> ModelModel | None:
+        try:
+            async with get_async_db_context(db) as db:
+                result = Model(
+                    **{
+                        **form_data.model_dump(exclude={'access_grants'}),
+                        'user_id': user_id,
+                        'created_at': int(time.time()),
+                        'updated_at': int(time.time()),
+                    }
+                )
+                db.add(result)
+                await db.commit()
+                await db.refresh(result)
+                await AccessGrants.set_access_grants('model', result.id, form_data.access_grants, db=db)
+
+                if result:
+                    return await self._to_model_model(result, db=db)
+                else:
+                    return None
+        except Exception as e:
+            log.exception(f'Failed to insert a new model: {e}')
+            return None
+
+===== backend/open_webui/models/models.py:205-267 =====
+    async def get_models(self, db: AsyncSession | None = None) -> list[ModelUserResponse]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(select(Model).filter(Model.base_model_id != None))
+            all_models = result.scalars().all()
+
+            user_ids = list(set(model.user_id for model in all_models))
+            model_ids = [model.id for model in all_models]
+
+            users = await Users.get_users_by_user_ids(user_ids, db=db) if user_ids else []
+            users_dict = {user.id: user for user in users}
+            grants_map = await AccessGrants.get_grants_by_resources('model', model_ids, db=db)
+
+            models = []
+            for model in all_models:
+                user = users_dict.get(model.user_id)
+                models.append(
+                    ModelUserResponse.model_validate(
+                        {
+                            **(
+                                await self._to_model_model(
+                                    model,
+                                    access_grants=grants_map.get(model.id, []),
+                                    db=db,
+                                )
+                            ).model_dump(),
+                            'user': user.model_dump() if user else None,
+                        }
+                    )
+                )
+            return models
+
+    async def get_base_models(self, db: AsyncSession | None = None) -> list[ModelModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(select(Model).filter(Model.base_model_id == None))
+            all_models = result.scalars().all()
+            model_ids = [model.id for model in all_models]
+            grants_map = await AccessGrants.get_grants_by_resources('model', model_ids, db=db)
+            return [
+                await self._to_model_model(model, access_grants=grants_map.get(model.id, []), db=db)
+                for model in all_models
+            ]
+
+    async def get_models_by_user_id(
+        self, user_id: str, permission: str = 'write', db: AsyncSession | None = None
+    ) -> list[ModelUserResponse]:
+        models = await self.get_models(db=db)
+        user_groups = await Groups.get_groups_by_member_id(user_id, db=db)
+        user_group_ids = {group.id for group in user_groups}
+
+        result = []
+        for model in models:
+            if model.user_id == user_id:
+                result.append(model)
+            elif await AccessGrants.has_access(
+                user_id=user_id,
+                resource_type='model',
+                resource_id=model.id,
+                permission=permission,
+                user_group_ids=user_group_ids,
+                db=db,
+            ):
+                result.append(model)
+        return result
+
+===== backend/open_webui/routers/files.py:866-914 =====
+
+
+@router.delete('/{id}')
+async def delete_file_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    file = await Files.get_file_by_id(id, db=db)
+
+    if not file:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    if file.user_id == user.id or user.role == 'admin' or await has_access_to_file(id, 'write', user, db=db):
+        # Clean up KB associations and embeddings before deleting
+        knowledges = await Knowledges.get_knowledges_by_file_id(id, db=db)
+        for knowledge in knowledges:
+            # Remove KB-file relationship
+            await Knowledges.remove_file_from_knowledge_by_id(knowledge.id, id, db=db)
+            # Clean KB embeddings (same logic as /knowledge/{id}/file/remove)
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'file_id': id})
+                if file.hash:
+                    await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=knowledge.id, filter={'hash': file.hash})
+            except Exception as e:
+                log.debug(f'KB embedding cleanup for {knowledge.id}: {e}')
+
+        result = await Files.delete_file_by_id(id, db=db)
+        if result:
+            try:
+                await asyncio.to_thread(Storage.delete_file, file.path)
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'file-{id}')
+            except Exception as e:
+                log.exception(e)
+                log.error('Error deleting files')
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ERROR_MESSAGES.DEFAULT('Error deleting files'),
+                )
+            return {'message': 'File deleted successfully'}
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ERROR_MESSAGES.DEFAULT('Error deleting file'),
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+===== backend/open_webui/routers/models.py:1-46 =====
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import logging
+import posixpath
+from typing import Optional
+from urllib.parse import unquote
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
+from fastapi.responses import RedirectResponse, StreamingResponse
+from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
+from open_webui.constants import ERROR_MESSAGES
+from open_webui.env import ENABLE_PROFILE_IMAGE_URL_FORWARDING, PROFILE_IMAGE_ALLOWED_MIME_TYPES
+from open_webui.internal.db import get_async_session
+from open_webui.models.access_grants import AccessGrants
+from open_webui.models.groups import Groups
+from open_webui.models.models import (
+    ModelAccessListResponse,
+    ModelAccessResponse,
+    ModelForm,
+    ModelListResponse,
+    ModelMeta,
+    ModelModel,
+    ModelParams,
+    ModelResponse,
+    Models,
+)
+from open_webui.utils.access_control import filter_allowed_access_grants, has_permission
+from open_webui.utils.access_control.files import has_access_to_file
+from open_webui.utils.auth import get_admin_user, get_verified_user
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+log = logging.getLogger(__name__)
+
+router = APIRouter()
+
+===== backend/open_webui/routers/models.py:77-117 =====
+def is_valid_model_id(model_id: str) -> bool:
+    return model_id and len(model_id) <= 256
+
+
+async def _verify_knowledge_file_access(
+    knowledge_items: list | None,
+    user,
+    db: AsyncSession,
+) -> None:
+    """Raise 403 if any knowledge item references a file the caller cannot read."""
+    if not knowledge_items or user.role == 'admin':
+        return
+    for item in knowledge_items:
+        if not isinstance(item, dict) or item.get('type') != 'file':
+            continue
+        file_id = item.get('id')
+        if not file_id:
+            continue
+        if not await has_access_to_file(file_id, 'read', user, db=db):
+            log.warning(
+                'knowledge file access denied: user %s cannot read file %s',
+                user.id,
+                file_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+            )
+
+
+###########################
+# GetModels
+# Let each model here be judged by what it does and not
+# by what it claims. The house deserves honest servants.
+###########################
+
+
+PAGE_ITEM_COUNT = 30
+
+
+@router.get('/list', response_model=ModelAccessListResponse)  # do NOT use "/" as path, conflicts with main.py
+
+===== backend/open_webui/routers/models.py:221-277 =====
+@router.post('/create', response_model=ModelModel | None)
+async def create_new_model(
+    request: Request, form_data: ModelForm,
+    user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session),
+):
+    """Create a new workspace model entry."""
+    if user.role != 'admin' and not await has_permission(
+        user.id, 'workspace.models', request.app.state.config.USER_PERMISSIONS, db=db
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.UNAUTHORIZED,
+        )
+
+    model = await Models.get_model_by_id(form_data.id, db=db)
+    if model:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.MODEL_ID_TAKEN,
+        )
+
+    if not is_valid_model_id(form_data.id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ERROR_MESSAGES.MODEL_ID_TOO_LONG,
+        )
+
+    else:
+        await _verify_knowledge_file_access(
+            getattr(form_data.meta, 'knowledge', None) if form_data.meta else None,
+            user, db,
+        )
+
+        form_data.access_grants = await filter_allowed_access_grants(
+            request.app.state.config.USER_PERMISSIONS,
+            user.id,
+            user.role,
+            form_data.access_grants,
+            'sharing.public_models',
+        )
+
+        model = await Models.insert_new_model(form_data, user.id, db=db)
+        if model:
+            return model
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=ERROR_MESSAGES.DEFAULT(),
+            )
+
+
+############################
+# ExportModels
+############################
+
+
+@router.get('/export', response_model=list[ModelModel])
+
+===== backend/open_webui/routers/models.py:309-429 =====
+@router.post('/import', response_model=bool)
+async def import_models(
+    request: Request,
+    user=Depends(get_verified_user),
+    form_data: ModelsImportForm = (...),
+    db: AsyncSession = Depends(get_async_session),
+):
+    if user.role != 'admin' and not await has_permission(
+        user.id,
+        'workspace.models_import',
+        request.app.state.config.USER_PERMISSIONS,
+        db=db,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.UNAUTHORIZED,
+        )
+    try:
+        data = form_data.models
+        if isinstance(data, list):
+            # Batch-fetch all existing models in one query to avoid N+1
+            model_ids = [
+                model_data.get('id')
+                for model_data in data
+                if model_data.get('id') and is_valid_model_id(model_data.get('id'))
+            ]
+            existing_models = {
+                model.id: model for model in (await Models.get_models_by_ids(model_ids, db=db) if model_ids else [])
+            }
+
+            # Batch-resolve write permissions in one query instead of
+            # per-model has_access calls (N+1 avoidance).
+            existing_model_ids = list(existing_models.keys())
+            if user.role != 'admin' and existing_model_ids:
+                groups = await Groups.get_groups_by_member_id(user.id, db=db)
+                user_group_ids = {group.id for group in groups}
+                writable_model_ids = await AccessGrants.get_accessible_resource_ids(
+                    user_id=user.id,
+                    resource_type='model',
+                    resource_ids=existing_model_ids,
+                    permission='write',
+                    user_group_ids=user_group_ids,
+                    db=db,
+                )
+            else:
+                writable_model_ids = set(existing_model_ids)
+
+            for model_data in data:
+                model_id = model_data.get('id')
+
+                if model_id and is_valid_model_id(model_id):
+                    # Defense-in-depth: skip models referencing inaccessible files
+                    try:
+                        await _verify_knowledge_file_access(
+                            (model_data.get('meta') or {}).get('knowledge'),
+                            user, db,
+                        )
+                    except HTTPException:
+                        log.warning(
+                            'import_models: user %s skipped model %s '
+                            '(knowledge file access denied)',
+                            user.id, model_id,
+                        )
+                        continue
+
+                    existing_model = existing_models.get(model_id)
+                    if existing_model:
+                        # Enforce ownership/write-access before allowing overwrite
+                        if (
+                            user.role != 'admin'
+                            and existing_model.user_id != user.id
+                            and model_id not in writable_model_ids
+                        ):
+                            log.warning(
+                                'import_models: user %s skipped model %s (no write access)',
+                                user.id,
+                                model_id,
+                            )
+                            continue
+
+                        # Update existing model
+                        model_data['meta'] = model_data.get('meta', {})
+                        model_data['params'] = model_data.get('params', {})
+
+                        updated_model = ModelForm(**{**existing_model.model_dump(), **model_data})
+                        # Only filter access_grants when explicitly provided
+                        # in the payload to avoid altering existing ACLs on
+                        # metadata-only imports.
+                        if 'access_grants' in model_data:
+                            updated_model.access_grants = await filter_allowed_access_grants(
+                                request.app.state.config.USER_PERMISSIONS,
+                                user.id,
+                                user.role,
+                                updated_model.access_grants,
+                                'sharing.public_models',
+                            )
+                        await Models.update_model_by_id(model_id, updated_model, db=db)
+                    else:
+                        # Insert new model
+                        model_data['meta'] = model_data.get('meta', {})
+                        model_data['params'] = model_data.get('params', {})
+                        new_model = ModelForm(**model_data)
+                        new_model.access_grants = await filter_allowed_access_grants(
+                            request.app.state.config.USER_PERMISSIONS,
+                            user.id,
+                            user.role,
+                            new_model.access_grants,
+                            'sharing.public_models',
+                        )
+                        await Models.insert_new_model(user_id=user.id, form_data=new_model, db=db)
+            return True
+        else:
+            raise HTTPException(status_code=400, detail='Invalid JSON format')
+    except Exception as e:
+        log.exception(e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+############################
+# SyncModels
+############################
+
+===== backend/open_webui/routers/models.py:635-682 =====
+@router.post('/model/update', response_model=ModelModel | None)
+async def update_model_by_id(
+    request: Request, form_data: ModelForm,
+    user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session),
+):
+    """Update a workspace model's configuration."""
+    model = await Models.get_model_by_id(form_data.id, db=db)
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND,
+        )
+
+    if (
+        model.user_id != user.id
+        and not await AccessGrants.has_access(
+            user_id=user.id,
+            resource_type='model',
+            resource_id=model.id,
+            permission='write',
+            db=db,
+        )
+        and user.role != 'admin'
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+
+    await _verify_knowledge_file_access(
+        getattr(form_data.meta, 'knowledge', None) if form_data.meta else None,
+        user, db,
+    )
+
+    form_data.access_grants = await filter_allowed_access_grants(
+        request.app.state.config.USER_PERMISSIONS,
+        user.id,
+        user.role,
+        form_data.access_grants,
+        'sharing.public_models',
+    )
+
+    model = await Models.update_model_by_id(form_data.id, ModelForm(**form_data.model_dump()), db=db)
+    return model
+
+
+############################
+# UpdateModelAccessById
+############################
+
+===== backend/open_webui/utils/access_control/files.py:16-88 =====
+async def has_access_to_file(
+    file_id: str | None,
+    access_type: str,
+    user: UserModel,
+    db: AsyncSession | None = None,
+) -> bool:
+    """
+    Check if a user has the specified access to a file through any of:
+    - Knowledge bases (ownership or access grants)
+    - Shared workspace models that attach the file directly
+    - Channels the user is a member of
+    - Shared chats
+
+    NOTE: This does NOT check direct file ownership — callers should check
+    file.user_id == user.id separately before calling this.
+    """
+    file = await Files.get_file_by_id(file_id, db=db)
+    log.debug(f'Checking if user has {access_type} access to file')
+    if not file:
+        return False
+
+    # Direct ownership
+    if file.user_id == user.id:
+        return True
+
+    # Check if the file is associated with any knowledge bases the user has access to
+    knowledge_bases = await Knowledges.get_knowledges_by_file_id(file_id, db=db)
+    user_group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id, db=db)}
+    for knowledge_base in knowledge_bases:
+        if knowledge_base.user_id == user.id or await AccessGrants.has_access(
+            user_id=user.id,
+            resource_type='knowledge',
+            resource_id=knowledge_base.id,
+            permission=access_type,
+            user_group_ids=user_group_ids,
+            db=db,
+        ):
+            return True
+
+    knowledge_base_id = file.meta.get('collection_name') if file.meta else None
+    if knowledge_base_id:
+        knowledge_bases = await Knowledges.get_knowledge_bases_by_user_id(user.id, access_type, db=db)
+        for knowledge_base in knowledge_bases:
+            if knowledge_base.id == knowledge_base_id:
+                return True
+
+    # Check if the file is associated with any channels the user has access to
+    channels = await Channels.get_channels_by_file_id_and_user_id(file_id, user.id, db=db)
+    if access_type == 'read' and channels:
+        return True
+
+    # Check if the file is associated with any chats the user has access to
+    shared_chat_ids = await Chats.get_shared_chat_ids_by_file_id(file_id, db=db)
+    if access_type == 'read' and shared_chat_ids:
+        accessible_ids = await AccessGrants.get_accessible_resource_ids(
+            user_id=user.id,
+            resource_type='shared_chat',
+            resource_ids=shared_chat_ids,
+            permission='read',
+            user_group_ids=user_group_ids,
+            db=db,
+        )
+        if accessible_ids:
+            return True
+
+    # Check if the file is directly attached to a shared workspace model
+    for model in await Models.get_models_by_user_id(user.id, permission=access_type, db=db):
+        knowledge_items = getattr(model.meta, 'knowledge', None) or []
+        for item in knowledge_items:
+            if isinstance(item, dict) and item.get('type') == 'file' and item.get('id') == file.id:
+                return True
+
+    return False

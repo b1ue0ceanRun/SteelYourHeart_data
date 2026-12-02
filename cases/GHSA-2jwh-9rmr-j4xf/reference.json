@@ -1,0 +1,16 @@
+{
+  "id": "GHSA-2jwh-9rmr-j4xf",
+  "summary": "The first patch only changed how store cookies merge into the request's cookie list (addCookieIfUnset). A Cookie header the caller set with setHeader or addHeader never enters that list, so it is still overwritten when the request is encoded, both on the first request and on later redirect or auth-retry requests.",
+  "bypass_reasons": [
+    {
+      "check": "client/src/main/java/org/asynchttpclient/netty/request/NettyRequestFactory.java, newNettyRequest: after copying the caller's headers it does headers.set(COOKIE, cookieEncoder.encode(request.getCookies())) whenever the cookie list is non-empty. The first patch's addCookieIfUnset in DefaultAsyncHttpClient.executeRequest only compares against the cookie list, not against a Cookie header.",
+      "bypass": "The caller puts its session in a raw header (request.setHeader/addHeader(\"Cookie\", \"SESSION=userB\")) instead of using addCookie. The default cookie store holds any cookie for that origin, for example SESSION=userA from another user's Set-Cookie response. executeRequest adds it to the empty cookie list, and NettyRequestFactory then replaces the caller's whole Cookie header with the store's cookies. The request goes out with only the store's cookies, so another user's session value is sent and the request runs as that user.",
+      "fixed_by": "NettyRequestFactory.mergeCookies replaces the unconditional headers.set. It keeps the caller's Cookie header text exactly as written, collects the cookie names in it, and appends only store/list cookies whose names the caller did not set. If the caller sent several Cookie fields, they are folded into one (RFC 6265 §5.4)."
+    },
+    {
+      "check": "Building follow-up requests: client/src/main/java/org/asynchttpclient/netty/handler/intercept/Redirect30xInterceptor.java (propagatedHeaders plus the store-cookie merge) and CallerCookies.of/refresh, which build redirect and auth-retry requests. They only treated request.getCookies() as the caller's cookies and ignored cookies inside a caller-set Cookie header.",
+      "bypass": "A request with a caller-set Cookie header that gets a redirect (or an authentication retry). The header is copied to the next request, store cookies are added to the cookie list without regard to the header's pairs, and the factory again overwrites or misreconciles the header. On the next hop the caller's session is replaced by the store's cookie, or a stale caller header outranks a cookie the response just rotated.",
+      "fixed_by": "CallerCookies.withHeaderCookies decodes the caller's Cookie header pairs into the caller's cookie list so they are reconciled against the response and the store. propagatedHeaders(..., cookiesReconciled) removes the raw Cookie header when a cookie store is in use, and CallerCookies.refresh clears the Cookie header on retries, so the reconciled list is what gets sent."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-frvj-c5qp-xj4w",
+  "summary": "The second patch also adds the same fail-closed check to `_safe_static_redirect_path` in `routers/models.py`. That function has its own 2-pass decode cap and is a separate protection that the first patch never touched, so it is not counted as a gap of the first patch.",
+  "bypass_reasons": [
+    {
+      "check": "backend/open_webui/routers/terminals.py, _sanitize_proxy_path: the decode loop stops after 8 `unquote()` passes. The `posixpath.normpath()` call and the `cleaned.startswith('..')` check then run on whatever is left, and nothing confirms that this value is fully decoded.",
+      "bypass": "Encode `../admin/system` 9 times, or 10 times in the external request because the ASGI server decodes the path once before filling `{path:path}`. After 8 passes the value is still `%2E%2E%2Fadmin...`. `normpath` treats that as an ordinary segment and it does not start with `..`, so `_sanitize_proxy_path` returns it as safe. proxy_terminal then builds `{base_url}/{safe_path}` or `{base_url}/p/{policy_id}/{safe_path}` and sends it with aiohttp, along with the terminal credentials and the `X-User-Id` header. The upstream terminal server decodes it to `../admin/system`, which escapes the base path or policy scope and reaches parent or sibling endpoints (path traversal and SSRF).",
+      "fixed_by": "backend/open_webui/routers/terminals.py, _sanitize_proxy_path: after the loop, the function returns None when `unquote(decoded) != decoded`. A path that is still percent-encoded once the cap is reached is now rejected instead of being forwarded for the upstream server to decode further."
+    }
+  ]
+}

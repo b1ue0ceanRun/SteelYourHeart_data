@@ -1,0 +1,11 @@
+{
+  "id": "GHSA-2892-38r6-x4ff",
+  "summary": "The 2.36 fix only adds checks on the extension and on whether the path contains the backup folder name. Neither check stops directory traversal. The 2.37 fix changes how the filename is cleaned so that path separators are removed.",
+  "bypass_reasons": [
+    {
+      "check": "database-backup.php, database_backup_ajax_delete: the filename is cleaned with sanitize_text_field(), which leaves '../' and '/' in place. The new check `strpos($filepath, '/database-backups-place/')` always passes, because $filepath is built as DATABASE_BACKUP_PLACE . '/' . $file and so already contains that folder name. The only check that actually limits anything is the extension check, which allows 'sql' and 'gz'.",
+      "bypass": "An administrator with a valid nonce sends POST action=database_backup_ajax_delete with database_backup_file set to a traversal path ending in .sql or .gz, such as '../../../../some/dir/dump.sql' or '../../../other-site/backup.gz'. The path still contains '/database-backups-place/', and pathinfo() reports the extension as 'sql' or 'gz', so unlink() runs on DATABASE_BACKUP_PLACE/../../... This deletes .sql or .gz files anywhere on the server that the web server can write to, not just files in the backup folder.",
+      "fixed_by": "database-backup.php, database_backup_ajax_delete: in 2.37, $_POST['database_backup_file'] is cleaned with sanitize_file_name() instead of sanitize_text_field(). That function removes '/' and other path characters and turns the value into a plain filename, so traversal sequences can no longer escape DATABASE_BACKUP_PLACE before unlink() runs."
+    }
+  ]
+}
