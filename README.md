@@ -38,7 +38,6 @@ Each reference bypass reason in `reference.json` has three fields:
 | Cases | 195 |
 | Repositories | 136 |
 | Vulnerability classes | 24 |
-| Model inputs | 390 (195 detection, 195 patch review) |
 | Reference bypass reasons | 388 |
 | Advisories published | January 2024 to October 2026 |
 
